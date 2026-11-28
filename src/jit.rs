@@ -143,13 +143,18 @@ impl SharedJitState {
             }
             match maybe_mod {
                 Some(module) => {
-                    let func = instantiate_jit_module(&mut store, engine, memory, table, &module)?;
-                    if !task_jit.saved_originals.contains_key(&slot) {
-                        if let Some(orig) = table.get(&mut store, idx) {
-                            task_jit.saved_originals.insert(slot, orig);
+                    // JIT is an optional speedup: if instantiation fails (e.g. Store instance cap),
+                    // keep the safe interpreter fallback entry rather than trapping the kernel task.
+                    if let Ok(func) =
+                        instantiate_jit_module(&mut store, engine, memory, table, &module)
+                    {
+                        if !task_jit.saved_originals.contains_key(&slot) {
+                            if let Some(orig) = table.get(&mut store, idx) {
+                                task_jit.saved_originals.insert(slot, orig);
+                            }
                         }
+                        let _ = table.set(&mut store, idx, Ref::Func(Some(func)));
                     }
-                    table.set(&mut store, idx, Ref::Func(Some(func)))?;
                 }
                 None => {
                     if let Some(orig) = task_jit.saved_originals.remove(&slot) {

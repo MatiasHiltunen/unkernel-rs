@@ -13,6 +13,7 @@ pub struct UnpackedBundle {
     pub smp_wasm: Vec<u8>,
     pub initrd: Vec<u8>,
     pub cmdline: String,
+    pub datadisk: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -551,6 +552,7 @@ pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
     let mut extra_sections: Vec<&[u8]> = Vec::new();
     let mut smp_patch: Option<&[u8]> = None;
     let mut initrd = Vec::new();
+    let mut datadisk = Vec::new();
     let mut cmdline = "console=hvc0 rdinit=/init".to_string();
 
     for s in sections {
@@ -562,6 +564,8 @@ pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
             }
             if name == "unkernel.initrd" {
                 initrd = bundle[data..s.end].to_vec();
+            } else if name == "unkernel.datadisk" {
+                datadisk = bundle[data..s.end].to_vec();
             } else if name == "unkernel.cmdline" {
                 if let Ok(text) = std::str::from_utf8(&bundle[data..s.end]) {
                     cmdline = text.to_string();
@@ -583,7 +587,7 @@ pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
         smp_wasm.extend_from_slice(sec);
     }
 
-    Ok(UnpackedBundle { smp_wasm, initrd, cmdline })
+    Ok(UnpackedBundle { smp_wasm, initrd, cmdline, datadisk })
 }
 
 #[cfg(test)]

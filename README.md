@@ -10,8 +10,10 @@ Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pit
 - **Zero-Node bootstrap:** Native Rust `KWP1` kernel patch unpacker ([`src/kwpatch.rs`](src/kwpatch.rs)), pinned HTTPS artifact fetch with SHA-256 verification ([`src/cache.rs`](src/cache.rs)), and version-keyed `.cwasm` AOT precompilation cache (**~5 ms** cached load).
 - **Structured `exec`, interactive PTY, and NDJSON daemon:** Full host virtio-vsock bridge ([`src/vsock.rs`](src/vsock.rs)) speaking `kwtty` ([`src/kwtty.rs`](src/kwtty.rs)) for separated stdout/stderr/exit codes, fake-root (`uid=0`), interactive shells, and a long-lived `serve` mode for AI coding agents.
 - **Scoped 9P2000.L host mounts:** Mount host directories into the guest (`--mount ./work:/workspace[:ro]`) with strict canonical root confinement (blocks `..` and symlink escapes outside the mount) and `EROFS` enforcement ([`src/fs9p.rs`](src/fs9p.rs)).
+- **Persistent ext4 disks & golden COW snapshots (`--disk`):** Auto-unpacks the bundled 4 GiB sparse ext4 overlay template (`unkernel.datadisk` / `KWSPARS1`) so `apk add` / `apt-get install` persist across restarts, or boot immutable golden images with `--disk-snapshot` in-memory COW ([`src/disk.rs`](src/disk.rs)).
+- **Opt-in user-space NAT networking (`--net`):** Air-gapped by default. When `--net` is passed, provides ARP/DHCP/ICMP/DNS/TCP NAT (`10.0.2.15/24`) over host sockets with **SSRF/LAN protection** (blocks loopback & RFC1918/homelab ranges by default unless `--allow-lan`) and optional **`--allow-host <domain>`** allowlisting enforced on both DNS and TCP ([`src/net.rs`](src/net.rs)).
 - **Cranelift guest JIT (`kw_host_jit_*`):** Compiles guest-emitted `aarch64` basic-block Wasm modules via Cranelift and syncs `__indirect_function_table` slots across per-task `Store`s via a lock-free atomic `jit_epoch` check ([`src/jit.rs`](src/jit.rs)).
-- **Defense-in-depth sandboxing:** Air-gapped by default (no network or host FS imports exposed), `wasmtime` `StoreLimits` + `epoch_interruption` hard VM timeouts, and optional outer Linux **Landlock (ABI v1–v4) + `PR_SET_NO_NEW_PRIVS`** self-sandboxing blocking all host paths outside explicit mounts and blocking host TCP bind/connect on ABI v4+ ([`src/sandbox.rs`](src/sandbox.rs)).
+- **Defense-in-depth sandboxing:** Air-gapped by default (no network or host FS imports exposed), `wasmtime` `StoreLimits` + `epoch_interruption` hard VM timeouts, and optional outer Linux **Landlock (ABI v1–v4) + `PR_SET_NO_NEW_PRIVS`** self-sandboxing blocking all host paths outside explicit mounts and blocking host TCP bind (and connect when air-gapped) on ABI v4+ ([`src/sandbox.rs`](src/sandbox.rs)).
 
 ---
 
@@ -72,6 +74,18 @@ cargo build --release
 # Fake-root inside the disposable guest overlay rootfs
 ./target/release/unkernel-rs exec --sandbox -u root -- id
 
+# Opt-in networking with domain allowlist + persistent sparse ext4 disk (LAN blocked by default)
+./target/release/unkernel-rs exec --sandbox --net --allow-host alpinelinux.org \
+  --disk ./state.ext4 -u root -- apk add --no-cache jq
+
+# Reuse the persistent disk completely air-gapped in immutable COW snapshot mode
+./target/release/unkernel-rs exec --sandbox --offline \
+  --disk ./state.ext4 --disk-snapshot -- jq --version
+
+# Boot Debian 13 (apt) instead of Alpine
+./target/release/unkernel-rs exec --distro debian --mem 384 --sandbox --net \
+  --allow-host deb.debian.org --disk ./debian.ext4 -u root -- sh -c 'apt-get update && apt-get install -y jq'
+
 # Hard CPU/wall-clock timeout via Wasmtime epoch interruption
 ./target/release/unkernel-rs exec --sandbox --vm-timeout-ms 1500 -- sh -c 'while :; do :; done'
 
@@ -125,7 +139,7 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 - **Where `unkernel-rs` shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or developer machines for short untrusted agent scripts/tools where **73 MiB RAM**, **~270 ms cold boot**, disposable fake `root`, and triple-layered isolation matter more than raw CPU throughput.
 - **Where other tools win:** Userspace binaries run via `kwemu` software `aarch64` emulation (even with Cranelift JIT, CPU-bound workloads are much slower than native). For heavy compilation builds (`cargo build`, `npm ci`), prefer `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`nono` / Landlock).
 - **Upstream ABI coupling:** `unkernel` (`v0.2.0`) is actively evolving; this crate pins and SHA-256-verifies `v0.2.0-261127-3b71fa5`.
-- **Headless scope:** Display/framebuffer, GPU (`virgl`/Vulkan), audio, evdev input, and host networking are intentionally omitted.
+- **Headless scope:** Display/framebuffer, GPU (`virgl`/Vulkan), audio, and evdev input are intentionally omitted.
 
 ---
 
@@ -135,7 +149,7 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 cargo test --release
 ```
 
-Tests verify native `kwpatch` SHA-256 identity, `exec` stdout/stderr/stdin/env/cwd/exit-code, fake-root + air-gap isolation, 9P2000.L read-write/read-only mounts + symlink escape blocking, Cranelift guest JIT block compilation, Wasmtime epoch hard timeout on infinite loops, and Linux Landlock ABI v4 NDJSON `serve` mode.
+Tests verify native `kwpatch` SHA-256 identity, `exec` stdout/stderr/stdin/env/cwd/exit-code, fake-root + air-gap isolation, 9P2000.L read-write/read-only mounts + symlink escape blocking, persistent sparse ext4 disks + immutable `--disk-snapshot` COW overlays, user-space NAT DHCP/ICMP + SSRF/LAN blocking + `--allow-host` domain refusal, Cranelift guest JIT block compilation, Wasmtime epoch hard timeout on infinite loops, and Linux Landlock ABI v4 NDJSON `serve` mode.
 
 ---
 

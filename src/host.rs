@@ -3,18 +3,18 @@
 //! `StoreLimits`, `epoch_interruption`, and optional Landlock self-sandboxing.
 
 use crate::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
+use crate::disk::{BlockDevice, create_disk_from_kwsparse};
 use crate::fs9p::P9Server;
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{ExecOptions, ExecResult, exec_subprocess, run_interactive_pty};
+use crate::net::{NetConfig, NetStack, load_host_resolvers};
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
 use crate::vsock::VsockHost;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
@@ -53,10 +53,13 @@ const EOPNOTSUPP: i32 = 95;
 const OP_READ: u32 = 0;
 const OP_WRITE: u32 = 1;
 const OP_FLUSH: u32 = 2;
+const OP_DISCARD: u32 = 3;
+const OP_WRITE_ZEROES: u32 = 4;
 const REQ_SEGS: usize = 32;
 
 // Host IRQ bits (matching unkernel core.mjs)
 const IRQ_CONSOLE_BIT: u32 = 1 << 1;
+const IRQ_NET_BIT: u32 = 1 << 2;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
 
 /// Specification for mounting a host directory into the guest via 9P2000.L over vsock.
@@ -100,6 +103,15 @@ pub struct VmConfig {
     pub rebuild_cache: bool,
     pub jit: bool,
     pub mounts: Vec<MountSpec>,
+    /// Optional persistent ext4 overlay disk path (`/dev/wdb`), auto-created (sparse 4 GiB) from
+    /// the bundled `unkernel.datadisk` template if it does not yet exist.
+    pub data_disk: Option<PathBuf>,
+    /// Attach `data_disk` read-only.
+    pub data_disk_ro: bool,
+    /// Keep writes to `data_disk` in an in-memory 4 KiB COW overlay (never mutates host file).
+    pub data_disk_snapshot: bool,
+    /// Opt-in outbound user-space networking (air-gapped by default).
+    pub net: NetConfig,
     pub vm_timeout: Option<Duration>,
     pub sandbox: bool,
     pub require_sandbox: bool,
@@ -119,6 +131,10 @@ impl Default for VmConfig {
             rebuild_cache: false,
             jit: true,
             mounts: Vec::new(),
+            data_disk: None,
+            data_disk_ro: false,
+            data_disk_snapshot: false,
+            net: NetConfig::default(),
             vm_timeout: None,
             sandbox: false,
             require_sandbox: false,
@@ -207,11 +223,6 @@ struct OpenFile {
     pos: usize,
 }
 
-struct ReadOnlyDisk {
-    file: File,
-    size: u64,
-}
-
 struct VmState {
     engine: Engine,
     module: Module,
@@ -221,7 +232,7 @@ struct VmState {
     boot_instant: Instant,
     args: Vec<Vec<u8>>,
     initrd: Arc<Vec<u8>>,
-    disk: Option<ReadOnlyDisk>,
+    disks: Vec<BlockDevice>,
     forward_console: bool,
     vm_deadline: Option<Instant>,
 
@@ -242,8 +253,10 @@ struct VmState {
     // Subsystems
     jit: SharedJitState,
     vsock: Mutex<Option<Arc<VsockHost>>>,
+    net: Mutex<Option<Arc<NetStack>>>,
 
     // Shutdown coordination
+    active_kthreads: AtomicUsize,
     exited: AtomicBool,
     timed_out: AtomicBool,
     exit_code: AtomicI32,
@@ -366,6 +379,9 @@ impl VmState {
             if let Some(vsock) = self.vsock.lock().unwrap().as_ref() {
                 vsock.shutdown();
             }
+            if let Some(net) = self.net.lock().unwrap().as_ref() {
+                net.shutdown();
+            }
             self.resumers.lock().unwrap().clear();
             let _g = self.wake_mu.lock().unwrap();
             self.wake_cv.notify_all();
@@ -411,10 +427,18 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             if is_new != 0 {
                 vm.resumers.lock().unwrap().remove(&next);
                 let vm_clone = vm.clone();
-                std::thread::Builder::new()
+                vm_clone.active_kthreads.fetch_add(1, Ordering::SeqCst);
+                let spawned = std::thread::Builder::new()
                     .name(format!("kthread-{next:x}"))
                     .stack_size(2 * 1024 * 1024)
                     .spawn(move || {
+                        struct KthreadGuard(Arc<VmState>);
+                        impl Drop for KthreadGuard {
+                            fn drop(&mut self) {
+                                self.0.active_kthreads.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let _guard = KthreadGuard(vm_clone.clone());
                         if let Err(e) = run_forked_task(vm_clone.clone(), prev, next, saved_globals)
                         {
                             let msg = e.to_string();
@@ -427,8 +451,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                                 vm_clone.trigger_exit(254);
                             }
                         }
-                    })
-                    .context("spawn kthread")?;
+                    });
+                if let Err(e) = spawned {
+                    vm.active_kthreads.fetch_sub(1, Ordering::SeqCst);
+                    return Err(format_err!("spawn kthread: {e}"));
+                }
             } else {
                 let tx = vm.resumers.lock().unwrap().remove(&next);
                 match tx {
@@ -492,21 +519,21 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     })?;
     linker.func_wrap("unkernel", "wasm_driver_console_size", || -> i32 { (120 << 16) | 40 })?;
 
-    // 3. Block disk driver (read-only Alpine/Debian EROFS on dev 0)
+    // 3. Multi-disk block driver (dev 0 = RO distro EROFS, dev 1 = optional RW/COW persistent ext4)
     linker.func_wrap(
         "unkernel",
         "wasm_driver_block_info",
         |caller: Caller<'_, TaskStore>, dev: i32, info_ptr: i64| -> i32 {
             let vm = &caller.data().vm;
-            if dev != 0 {
+            if dev < 0 {
                 return -ENODEV;
             }
-            let Some(disk) = &vm.disk else {
+            let Some(disk) = vm.disks.get(dev as usize) else {
                 return -ENODEV;
             };
             let p = info_ptr as usize;
             vm.mem_write_u64(p, disk.size);
-            vm.mem_write_u32(p + 8, 1); // F_RO
+            vm.mem_write_u32(p + 8, disk.flags());
             vm.mem_write_u32(p + 12, 512);
             0
         },
@@ -517,29 +544,26 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         |caller: Caller<'_, TaskStore>, req_ptr: i64| -> i32 {
             let vm = &caller.data().vm;
             let p = req_ptr as usize;
-            let dev = vm.mem_read_u32(p);
+            let dev = vm.mem_read_u32(p) as usize;
             let op = vm.mem_read_u32(p + 4);
             let off = vm.mem_read_u64(p + 8) * 512;
             let bytes = vm.mem_read_u64(p + 16);
             let nseg = vm.mem_read_u32(p + 24) as usize;
-            if dev != 0 {
-                return -ENODEV;
-            }
-            let Some(disk) = &vm.disk else {
+            let Some(disk) = vm.disks.get(dev) else {
                 return -ENODEV;
             };
+            if op != OP_FLUSH && off.saturating_add(bytes) > disk.size {
+                return -EIO;
+            }
             match op {
                 OP_READ => {
-                    if off.saturating_add(bytes) > disk.size {
-                        return -EIO;
-                    }
                     let mut cur_off = off;
                     let mut scratch = Vec::new();
                     for i in 0..nseg {
                         let a = vm.mem_read_u64(p + REQ_SEGS + 16 * i) as usize;
                         let l = vm.mem_read_u64(p + REQ_SEGS + 16 * i + 8) as usize;
                         scratch.resize(l, 0);
-                        if disk.file.read_exact_at(&mut scratch, cur_off).is_err() {
+                        if disk.read_at(cur_off, &mut scratch).is_err() {
                             return -EIO;
                         }
                         vm.mem_write(a, &scratch);
@@ -547,8 +571,51 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     }
                     0
                 }
-                OP_WRITE => -EROFS_LINUX,
-                OP_FLUSH => 0,
+                OP_WRITE => {
+                    if disk.read_only {
+                        return -EROFS_LINUX;
+                    }
+                    let mut cur_off = off;
+                    let mut scratch = Vec::new();
+                    for i in 0..nseg {
+                        let a = vm.mem_read_u64(p + REQ_SEGS + 16 * i) as usize;
+                        let l = vm.mem_read_u64(p + REQ_SEGS + 16 * i + 8) as usize;
+                        scratch.resize(l, 0);
+                        vm.mem_read(a, &mut scratch);
+                        if disk.write_at(cur_off, &scratch).is_err() {
+                            return -EIO;
+                        }
+                        cur_off += l as u64;
+                    }
+                    0
+                }
+                OP_FLUSH => {
+                    if disk.flush().is_err() {
+                        -EIO
+                    } else {
+                        0
+                    }
+                }
+                OP_DISCARD => {
+                    if disk.read_only {
+                        return -EROFS_LINUX;
+                    }
+                    if disk.discard(off, bytes).is_err() {
+                        -EIO
+                    } else {
+                        0
+                    }
+                }
+                OP_WRITE_ZEROES => {
+                    if disk.read_only {
+                        return -EROFS_LINUX;
+                    }
+                    if disk.write_zeroes(off, bytes).is_err() {
+                        -EIO
+                    } else {
+                        0
+                    }
+                }
                 _ => -EOPNOTSUPP,
             }
         },
@@ -681,10 +748,60 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap("unkernel", "wasm_driver_shm_attach", |_: i32, _: i32, _: i32, _: i64, _: i64, _: i32| {})?;
     linker.func_wrap("unkernel", "wasm_driver_shm_detach", |_: i32| {})?;
 
-    linker.func_wrap("unkernel", "wasm_driver_net_init", |_: i64| -> i64 { -1 })?;
-    linker.func_wrap("unkernel", "wasm_driver_net_rx_len", || -> i64 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_driver_net_recv", |_: i64, _: i64| -> i64 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_driver_net_send", |_: i64, _: i64| -> i64 { -1 })?;
+    // 6b. Opt-in user-space NAT networking (air-gapped when cfg.net.enabled == false)
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_net_init",
+        |caller: Caller<'_, TaskStore>, mac_ptr: i64| -> i64 {
+            let vm = &caller.data().vm;
+            let guard = vm.net.lock().unwrap();
+            let Some(net) = guard.as_ref() else {
+                return -1;
+            };
+            vm.mem_write(mac_ptr as usize, &net.mac());
+            0
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_net_rx_len",
+        |caller: Caller<'_, TaskStore>| -> i64 {
+            let guard = caller.data().vm.net.lock().unwrap();
+            guard.as_ref().map(|n| n.rx_len() as i64).unwrap_or(0)
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_net_recv",
+        |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i64| -> i64 {
+            let vm = &caller.data().vm;
+            let frame = { vm.net.lock().unwrap().as_ref().and_then(|n| n.recv_frame()) };
+            let Some(frame) = frame else {
+                return 0;
+            };
+            if buf_ptr != 0 {
+                let n = frame.len().min(max.max(0) as usize);
+                vm.mem_write(buf_ptr as usize, &frame[..n]);
+            }
+            frame.len() as i64
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_net_send",
+        |caller: Caller<'_, TaskStore>, buf_ptr: i64, len: i64| -> i64 {
+            let vm = &caller.data().vm;
+            let net = { vm.net.lock().unwrap().clone() };
+            let Some(net) = net else {
+                return -1;
+            };
+            let n = len.max(0) as usize;
+            let mut frame = vec![0u8; n];
+            vm.mem_read(buf_ptr as usize, &mut frame);
+            net.send_frame(&frame);
+            len
+        },
+    )?;
 
     linker.func_wrap("unkernel", "wasm_driver_input_init", || -> i64 { -ENODEV as i64 })?;
     linker.func_wrap("unkernel", "wasm_driver_input_read", |_: i64, _: i64| -> i64 { 0 })?;
@@ -1025,9 +1142,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
 
 fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance, GlobalHandles)> {
     let limits = StoreLimitsBuilder::new()
-        .memory_size(vm.memory_bytes + (32 << 20))
-        .tables(16)
-        .instances(1024)
+        .memory_size(vm.memory_bytes + (64 << 20))
+        .tables(64)
+        .instances(32_768)
         .build();
 
     let mut store = Store::new(
@@ -1148,12 +1265,30 @@ impl Vm {
             cfg.rebuild_cache,
         )?;
 
-        let disk = if let Some(dp) = &artifacts.distro_path {
-            let f = File::open(dp).with_context(|| format!("open distro {}", dp.display()))?;
-            let size = f.metadata()?.len();
-            Some(ReadOnlyDisk { file: f, size })
+        let mut disks = Vec::new();
+        if let Some(dp) = &artifacts.distro_path {
+            disks.push(BlockDevice::open_readonly(dp)?);
+        }
+        if let Some(data_path) = &cfg.data_disk {
+            if !data_path.exists() {
+                if cfg.data_disk_ro {
+                    bail!("read-only data disk does not exist: {}", data_path.display());
+                }
+                create_disk_from_kwsparse(data_path, &artifacts.datadisk_template)?;
+            }
+            disks.push(BlockDevice::open_data_disk(
+                data_path,
+                cfg.data_disk_ro,
+                cfg.data_disk_snapshot,
+            )?);
+        }
+
+        // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
+        let net_enabled = cfg.net.enabled || !cfg.net.allow_hosts.is_empty();
+        let host_resolvers = if net_enabled {
+            load_host_resolvers()
         } else {
-            None
+            Vec::new()
         };
 
         // Ensure mounted host directories exist before Landlock locks down filesystem opens
@@ -1179,7 +1314,7 @@ impl Vm {
 
         // Apply optional Linux Landlock self-sandboxing BEFORE booting any Wasm code or spawning kthreads
         let sandbox_status = if cfg.sandbox || cfg.require_sandbox {
-            match apply_landlock(&grants) {
+            match apply_landlock(&grants, net_enabled) {
                 Ok(st) => {
                     if cfg.require_sandbox && !st.enabled {
                         bail!(
@@ -1217,7 +1352,7 @@ impl Vm {
                 format!("{}\0", artifacts.cmdline).into_bytes(),
             ],
             initrd: Arc::new(artifacts.initrd),
-            disk,
+            disks,
             forward_console: cfg.forward_console,
             vm_deadline,
             irq_addr: AtomicUsize::new(0),
@@ -1228,6 +1363,8 @@ impl Vm {
             open_files: Mutex::new(HashMap::new()),
             jit: SharedJitState::new(cfg.jit),
             vsock: Mutex::new(None),
+            net: Mutex::new(None),
+            active_kthreads: AtomicUsize::new(0),
             exited: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
@@ -1238,6 +1375,20 @@ impl Vm {
             state_irq.set_irq_bits(IRQ_VSOCK_BIT);
         }));
         *state.vsock.lock().unwrap() = Some(vsock.clone());
+
+        if net_enabled {
+            let mut net_cfg = cfg.net.clone();
+            net_cfg.enabled = true;
+            let st_net = state.clone();
+            let net = NetStack::new_with_resolvers(
+                net_cfg,
+                host_resolvers,
+                Arc::new(move || {
+                    st_net.set_irq_bits(IRQ_NET_BIT);
+                }),
+            );
+            *state.net.lock().unwrap() = Some(net);
+        }
 
         let p9 = P9Server::attach(&vsock);
 
@@ -1394,15 +1545,21 @@ impl Vm {
         self.state.timed_out.load(Ordering::SeqCst)
     }
 
-    /// Gracefully power off the guest Linux kernel and release host resources.
+    /// Gracefully power off the guest Linux kernel and flush persistent disks.
     pub fn shutdown(&mut self) {
         if !self.state.exited.load(Ordering::SeqCst) {
-            let mut opts = ExecOptions::new("poweroff", Vec::<String>::new());
+            let has_writable_disk = self.state.disks.iter().any(|d| !d.read_only);
+            let mut opts = if has_writable_disk {
+                ExecOptions::shell("sync; poweroff")
+            } else {
+                ExecOptions::new("poweroff", Vec::<String>::new())
+            };
             opts.user = Some("root".to_string());
-            opts.timeout_ms = Some(1500);
+            opts.timeout_ms = Some(if has_writable_disk { 4000 } else { 1500 });
             let _ = exec_subprocess(&self.vsock, &opts);
 
-            let wait_until = Instant::now() + Duration::from_millis(800);
+            let wait_ms = if has_writable_disk { 3000 } else { 800 };
+            let wait_until = Instant::now() + Duration::from_millis(wait_ms);
             while !self.state.exited.load(Ordering::SeqCst) && Instant::now() < wait_until {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1410,6 +1567,13 @@ impl Vm {
         }
         if let Some(h) = self.boot_thread.take() {
             let _ = h.join();
+        }
+        let drain_until = Instant::now() + Duration::from_millis(500);
+        while self.state.active_kthreads.load(Ordering::SeqCst) > 0 && Instant::now() < drain_until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for d in &self.state.disks {
+            let _ = d.flush();
         }
     }
 }

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use unkernel_rs::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
-use unkernel_rs::{ExecOptions, MountSpec, Vm, VmConfig, peak_rss_mib};
+use unkernel_rs::{ExecOptions, MountSpec, NetConfig, Vm, VmConfig, peak_rss_mib};
 use wasmtime::{Config, Engine, Result, bail};
 
 #[derive(Parser, Debug)]
@@ -62,6 +62,30 @@ struct CommonVmArgs {
     #[arg(short = 'm', long = "mount")]
     mounts: Vec<String>,
 
+    /// Attach a persistent ext4 data/overlay disk (/dev/wdb; auto-created sparse 4 GiB if missing)
+    #[arg(long = "disk", alias = "data")]
+    data_disk: Option<PathBuf>,
+
+    /// Attach --disk read-only
+    #[arg(long)]
+    disk_ro: bool,
+
+    /// Keep writes to --disk in an in-memory COW overlay (never modifies the host image)
+    #[arg(long)]
+    disk_snapshot: bool,
+
+    /// Enable opt-in user-space outbound networking (DHCP + DNS + TCP NAT; LAN/loopback blocked by default)
+    #[arg(long)]
+    net: bool,
+
+    /// Restrict outbound DNS & TCP to allowed domain/subdomain(s) (repeatable; implies --net)
+    #[arg(long = "allow-host")]
+    allow_hosts: Vec<String>,
+
+    /// Allow outbound connections to private/LAN/loopback IPv4 ranges when --net is enabled
+    #[arg(long)]
+    allow_lan: bool,
+
     /// Hard VM wall-clock timeout in milliseconds (enforced via Wasmtime epoch interruption)
     #[arg(long)]
     vm_timeout_ms: Option<u64>,
@@ -100,6 +124,14 @@ impl CommonVmArgs {
             rebuild_cache: self.rebuild_cache,
             jit: !self.no_jit,
             mounts,
+            data_disk: self.data_disk.clone(),
+            data_disk_ro: self.disk_ro,
+            data_disk_snapshot: self.disk_snapshot,
+            net: NetConfig {
+                enabled: self.net || !self.allow_hosts.is_empty(),
+                allow_lan: self.allow_lan,
+                allow_hosts: self.allow_hosts.clone(),
+            },
             vm_timeout: self.vm_timeout_ms.map(Duration::from_millis),
             sandbox: self.sandbox,
             require_sandbox: self.require_sandbox,

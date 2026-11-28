@@ -48,12 +48,13 @@ struct DistroEntry {
     sha256: String,
 }
 
-/// Resolved kernel + initrd + cmdline + distro disk ready to boot.
+/// Resolved kernel + initrd + cmdline + datadisk template + distro disk ready to boot.
 pub struct ResolvedArtifacts {
     pub module: Module,
     pub from_cwasm_cache: bool,
     pub load_ms: u64,
     pub initrd: Vec<u8>,
+    pub datadisk_template: Vec<u8>,
     pub cmdline: String,
     pub distro_path: Option<PathBuf>,
     pub cache_dir: PathBuf,
@@ -340,6 +341,7 @@ pub fn prepare_artifacts(
     let t0 = Instant::now();
     let meta_path = ver_dir.join("bundle-meta.json");
     let initrd_path = ver_dir.join("initrd.bin");
+    let datadisk_path = ver_dir.join("datadisk.kwsparse.gz");
 
     // Fast path: if bundle is the default cached bundle (or matches meta), skip re-unpacking 10.8 MiB!
     let cached_meta: Option<BundleMeta> = fs::read_to_string(&meta_path)
@@ -357,10 +359,16 @@ pub fn prepare_artifacts(
         sha256_file(&bundle_path)?
     };
 
-    let (smp_sha, initrd, cmdline, unpacked_smp) = match cached_meta {
-        Some(m) if !rebuild_cache && m.bundle_sha256 == bundle_sha && initrd_path.exists() => {
+    let (smp_sha, initrd, datadisk_template, cmdline, unpacked_smp) = match cached_meta {
+        Some(m)
+            if !rebuild_cache
+                && m.bundle_sha256 == bundle_sha
+                && initrd_path.exists()
+                && datadisk_path.exists() =>
+        {
             let initrd = fs::read(&initrd_path)?;
-            (m.smp_sha256, initrd, m.cmdline, None)
+            let datadisk_template = fs::read(&datadisk_path)?;
+            (m.smp_sha256, initrd, datadisk_template, m.cmdline, None)
         }
         _ => {
             let bundle_bytes = fs::read(&bundle_path)
@@ -368,13 +376,20 @@ pub fn prepare_artifacts(
             let unpacked = unpack_smp_bundle(&bundle_bytes)?;
             let smp_sha = sha256_hex(&unpacked.smp_wasm);
             fs::write(&initrd_path, &unpacked.initrd)?;
+            fs::write(&datadisk_path, &unpacked.datadisk)?;
             let meta = BundleMeta {
                 bundle_sha256: bundle_sha.clone(),
                 smp_sha256: smp_sha.clone(),
                 cmdline: unpacked.cmdline.clone(),
             };
             fs::write(&meta_path, serde_json::to_vec_pretty(&meta)?)?;
-            (smp_sha, unpacked.initrd, unpacked.cmdline, Some(unpacked.smp_wasm))
+            (
+                smp_sha,
+                unpacked.initrd,
+                unpacked.datadisk,
+                unpacked.cmdline,
+                Some(unpacked.smp_wasm),
+            )
         }
     };
 
@@ -433,6 +448,7 @@ pub fn prepare_artifacts(
         from_cwasm_cache,
         load_ms,
         initrd,
+        datadisk_template,
         cmdline,
         distro_path,
         cache_dir: ver_dir,

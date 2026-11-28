@@ -3,11 +3,13 @@
 //! Node.js, zero V8, zero JSPI, and zero `/dev/kvm`.
 
 pub mod cache;
+pub mod disk;
 pub mod fs9p;
 pub mod host;
 pub mod jit;
 pub mod kwpatch;
 pub mod kwtty;
+pub mod net;
 pub mod sandbox;
 pub mod vsock;
 
@@ -18,4 +20,5 @@ pub use cache::{
 pub use host::{BootTimings, MountSpec, Vm, VmConfig};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
+pub use net::NetConfig;
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};

@@ -1,0 +1,268 @@
+//! Block device abstraction (`wda` read-only distro image, `wdb` persistent writable ext4
+//! overlay disk) and native `KWSPARS1` (optional gzip) sparse disk template unpacker.
+
+use flate2::read::GzDecoder;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::Mutex;
+use wasmtime::error::Context;
+use wasmtime::{Result, bail};
+
+pub const F_RO: u32 = 1;
+pub const F_FLUSH: u32 = 2;
+pub const F_DISCARD: u32 = 4;
+pub const F_WRITE_ZEROES: u32 = 8;
+
+const KWSPARSE_MAGIC: &[u8; 8] = b"KWSPARS1";
+const KWSPARSE_HEADER: usize = 24;
+const COW_BLOCK_SIZE: usize = 4096;
+
+/// Create a sparse ext4 disk file at `dest` from a bundled `unkernel.datadisk` (`KWSPARS1`,
+/// gzipped or raw). Written atomically via a temporary sibling file.
+pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
+    if raw_or_gz.is_empty() {
+        bail!("bundle contains no unkernel.datadisk template");
+    }
+    let decoded;
+    let bytes: &[u8] = if raw_or_gz.len() >= 2 && raw_or_gz[0] == 0x1f && raw_or_gz[1] == 0x8b {
+        let mut gz = GzDecoder::new(raw_or_gz);
+        let mut out = Vec::new();
+        gz.read_to_end(&mut out)
+            .context("gunzip unkernel.datadisk")?;
+        decoded = out;
+        &decoded
+    } else {
+        raw_or_gz
+    };
+
+    if bytes.len() < KWSPARSE_HEADER || &bytes[0..8] != KWSPARSE_MAGIC {
+        bail!("not a KWSPARS1 disk template");
+    }
+    let size = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let block_size = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+    let nblocks = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+
+    if block_size < 512 || !block_size.is_power_of_two() {
+        bail!("kwsparse: invalid block size {block_size}");
+    }
+    let data_at = KWSPARSE_HEADER + 8 * nblocks;
+    let expected_len = data_at
+        .checked_add(nblocks * block_size)
+        .ok_or_else(|| wasmtime::format_err!("kwsparse size overflow"))?;
+    if bytes.len() != expected_len {
+        bail!(
+            "kwsparse: {} bytes != expected {} for {} blocks",
+            bytes.len(),
+            expected_len,
+            nblocks
+        );
+    }
+
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("mkdir {}", parent.display()))?;
+        }
+    }
+
+    let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
+    let res = (|| -> Result<()> {
+        let f = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        f.set_len(size)?;
+        let mut prev: i64 = -1;
+        for i in 0..nblocks {
+            let idx = u64::from_le_bytes(
+                bytes[KWSPARSE_HEADER + 8 * i..KWSPARSE_HEADER + 8 * (i + 1)]
+                    .try_into()
+                    .unwrap(),
+            );
+            let off = idx
+                .checked_mul(block_size as u64)
+                .ok_or_else(|| wasmtime::format_err!("kwsparse offset overflow"))?;
+            if (idx as i64) <= prev || off + (block_size as u64) > size {
+                bail!("kwsparse: invalid or unsorted block index {idx}");
+            }
+            prev = idx as i64;
+            let blk = &bytes[data_at + i * block_size..data_at + (i + 1) * block_size];
+            f.write_all_at(blk, off)?;
+        }
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, dest)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()))?;
+    Ok(size)
+}
+
+/// Host block device backing `/dev/wda`, `/dev/wdb`, etc.
+pub struct BlockDevice {
+    file: File,
+    pub size: u64,
+    pub read_only: bool,
+    /// When `Some`, writes go to an in-memory 4 KiB copy-on-write overlay and never mutate `file`.
+    cow: Option<Mutex<HashMap<u64, Box<[u8; COW_BLOCK_SIZE]>>>>,
+}
+
+impl BlockDevice {
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open disk {}", path.display()))?;
+        let size = file.metadata()?.len();
+        Ok(Self {
+            file,
+            size,
+            read_only: true,
+            cow: None,
+        })
+    }
+
+    /// Open a persistent data disk (read-write, read-only, or in-memory snapshot COW).
+    pub fn open_data_disk(path: &Path, read_only: bool, snapshot_cow: bool) -> Result<Self> {
+        if read_only || snapshot_cow {
+            let file = File::open(path).with_context(|| format!("open disk {}", path.display()))?;
+            let size = file.metadata()?.len();
+            Ok(Self {
+                file,
+                size,
+                read_only: read_only && !snapshot_cow,
+                cow: if snapshot_cow {
+                    Some(Mutex::new(HashMap::new()))
+                } else {
+                    None
+                },
+            })
+        } else {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .with_context(|| format!("open writable disk {}", path.display()))?;
+            let size = file.metadata()?.len();
+            Ok(Self {
+                file,
+                size,
+                read_only: false,
+                cow: None,
+            })
+        }
+    }
+
+    pub fn flags(&self) -> u32 {
+        if self.read_only {
+            F_RO
+        } else {
+            F_FLUSH | F_DISCARD | F_WRITE_ZEROES
+        }
+    }
+
+    pub fn read_at(&self, mut off: u64, mut dst: &mut [u8]) -> std::io::Result<()> {
+        if let Some(cow_mu) = &self.cow {
+            let cow = cow_mu.lock().unwrap();
+            while !dst.is_empty() {
+                let blk_idx = off / COW_BLOCK_SIZE as u64;
+                let in_blk = (off % COW_BLOCK_SIZE as u64) as usize;
+                let take = (COW_BLOCK_SIZE - in_blk).min(dst.len());
+                if let Some(blk) = cow.get(&blk_idx) {
+                    dst[..take].copy_from_slice(&blk[in_blk..in_blk + take]);
+                } else {
+                    self.file.read_exact_at(&mut dst[..take], off)?;
+                }
+                off += take as u64;
+                dst = &mut dst[take..];
+            }
+            Ok(())
+        } else {
+            self.file.read_exact_at(dst, off)
+        }
+    }
+
+    pub fn write_at(&self, mut off: u64, mut src: &[u8]) -> std::io::Result<()> {
+        if self.read_only {
+            return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+        }
+        if let Some(cow_mu) = &self.cow {
+            let mut cow = cow_mu.lock().unwrap();
+            while !src.is_empty() {
+                let blk_idx = off / COW_BLOCK_SIZE as u64;
+                let in_blk = (off % COW_BLOCK_SIZE as u64) as usize;
+                let take = (COW_BLOCK_SIZE - in_blk).min(src.len());
+                let entry = match cow.entry(blk_idx) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        let mut buf = Box::new([0u8; COW_BLOCK_SIZE]);
+                        let blk_off = blk_idx * COW_BLOCK_SIZE as u64;
+                        let valid_len = ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
+                        if valid_len > 0 {
+                            self.file.read_exact_at(&mut buf[..valid_len], blk_off)?;
+                        }
+                        v.insert(buf)
+                    }
+                };
+                entry[in_blk..in_blk + take].copy_from_slice(&src[..take]);
+                off += take as u64;
+                src = &src[take..];
+            }
+            Ok(())
+        } else {
+            self.file.write_all_at(src, off)
+        }
+    }
+
+    pub fn flush(&self) -> std::io::Result<()> {
+        if self.read_only || self.cow.is_some() {
+            return Ok(());
+        }
+        self.file.sync_data()
+    }
+
+    pub fn write_zeroes(&self, mut off: u64, mut len: u64) -> std::io::Result<()> {
+        if self.read_only {
+            return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+        }
+        let zeros = [0u8; 65536];
+        while len > 0 {
+            let n = (len as usize).min(zeros.len());
+            self.write_at(off, &zeros[..n])?;
+            off += n as u64;
+            len -= n as u64;
+        }
+        Ok(())
+    }
+
+    pub fn discard(&self, off: u64, len: u64) -> std::io::Result<()> {
+        if self.read_only {
+            return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+        }
+        if self.cow.is_some() {
+            return self.write_zeroes(off, len);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe {
+                libc::fallocate(
+                    self.file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    off as libc::off_t,
+                    len as libc::off_t,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        self.write_zeroes(off, len)
+    }
+}

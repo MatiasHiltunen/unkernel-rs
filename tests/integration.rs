@@ -2,7 +2,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use unkernel_rs::{ExecOptions, MountSpec, Vm, VmConfig};
+use unkernel_rs::{ExecOptions, MountSpec, NetConfig, Vm, VmConfig};
 
 fn test_vm_config() -> VmConfig {
     VmConfig {
@@ -204,4 +204,90 @@ fn cli_serve_ndjson_with_landlock_sandbox() {
     stdin.flush().unwrap();
     let status = child.wait().expect("wait child");
     assert!(status.success());
+}
+
+#[test]
+fn persistent_disk_and_snapshot_cow() {
+    let dir = TempDir::new().expect("tempdir");
+    let disk_path = dir.path().join("state.ext4");
+
+    // 1. Boot with a fresh persistent ext4 disk (auto-created from KWSPARS1 template) and write a file
+    let mut cfg1 = test_vm_config();
+    cfg1.data_disk = Some(disk_path.clone());
+    let mut vm1 = Vm::boot(cfg1).expect("boot VM 1 with fresh data disk");
+    let mut w = ExecOptions::shell("echo persisted-marker > /etc/unkernel_persist_test && sync");
+    w.user = Some("root".into());
+    let r1 = vm1.exec(&w).expect("write persisted file");
+    assert_eq!(r1.exit_code, Some(0), "stderr: {}", r1.stderr_lossy());
+    vm1.shutdown();
+    assert!(disk_path.exists());
+
+    // Snapshot host disk SHA-256 before step 2 to prove --disk-snapshot leaves it byte-for-byte identical
+    let sha_before = unkernel_rs::cache::sha256_file(&disk_path).expect("hash before cow");
+
+    // 2. Reboot with --disk-snapshot (in-memory COW): reads persisted file, writes ephemeral file
+    let mut cfg2 = test_vm_config();
+    cfg2.data_disk = Some(disk_path.clone());
+    cfg2.data_disk_snapshot = true;
+    let mut vm2 = Vm::boot(cfg2).expect("boot VM 2 in COW snapshot mode");
+    let mut r_opts = ExecOptions::shell(
+        "cat /etc/unkernel_persist_test && echo cow-only > /etc/unkernel_cow_only && cat /etc/unkernel_cow_only",
+    );
+    r_opts.user = Some("root".into());
+    let r2 = vm2.exec(&r_opts).expect("read persisted + write COW");
+    assert_eq!(r2.exit_code, Some(0), "stderr: {}", r2.stderr_lossy());
+    assert_eq!(r2.stdout_lossy(), "persisted-marker\ncow-only\n");
+    vm2.shutdown();
+
+    let sha_after = unkernel_rs::cache::sha256_file(&disk_path).expect("hash after cow");
+    assert_eq!(sha_before, sha_after, "--disk-snapshot must never modify host ext4 image");
+
+    // 3. Reboot again in COW snapshot mode: persisted-marker exists, cow-only does NOT exist!
+    let mut cfg3 = test_vm_config();
+    cfg3.data_disk = Some(disk_path);
+    cfg3.data_disk_snapshot = true;
+    let mut vm3 = Vm::boot(cfg3).expect("boot VM 3 with clean COW snapshot");
+    let r3 = vm3
+        .exec(&ExecOptions::shell(
+            "cat /etc/unkernel_persist_test && test ! -e /etc/unkernel_cow_only && echo COW_CLEAN",
+        ))
+        .expect("verify COW immutability");
+    assert_eq!(r3.exit_code, Some(0), "stderr: {}", r3.stderr_lossy());
+    assert_eq!(r3.stdout_lossy(), "persisted-marker\nCOW_CLEAN\n");
+    vm3.shutdown();
+}
+
+#[test]
+fn net_dhcp_icmp_and_ssrf_allowlist_blocking() {
+    let mut cfg = test_vm_config();
+    cfg.net = NetConfig {
+        enabled: true,
+        allow_lan: false,
+        allow_hosts: vec!["only-allowlisted.invalid".into()],
+    };
+    let mut vm = Vm::boot(cfg).expect("boot VM with --net");
+
+    // Wait briefly for DHCP lease on eth0 (10.0.2.15) and ping gateway (10.0.2.2 as root for raw ICMP)
+    let mut ping_opts = ExecOptions::shell(
+        "for i in 1 2 3 4 5 6 7 8 9 10; do ip addr show eth0 | grep -q 10.0.2.15 && break; sleep 0.1; done; \
+         ip addr show eth0 | grep 10.0.2.15 && ping -c 1 -W 2 10.0.2.2 >/dev/null && echo GW_PING_OK",
+    );
+    ping_opts.user = Some("root".into());
+    let net_check = vm.exec(&ping_opts).expect("dhcp + ping gw");
+    assert_eq!(net_check.exit_code, Some(0), "stderr: {}", net_check.stderr_lossy());
+    assert!(net_check.stdout_lossy().contains("GW_PING_OK"));
+
+    // Non-allowlisted domain must be refused at DNS level
+    let dns_block = vm
+        .exec(&ExecOptions::shell("wget -q -T 2 -O - http://example.com 2>&1; echo RC=$?"))
+        .expect("blocked domain probe");
+    assert!(!dns_block.stdout_lossy().contains("RC=0"));
+
+    // Private/LAN IP must be refused with TCP RST
+    let lan_block = vm
+        .exec(&ExecOptions::shell("wget -q -T 2 -O - http://192.168.1.1 2>&1; echo RC=$?"))
+        .expect("blocked LAN probe");
+    assert!(!lan_block.stdout_lossy().contains("RC=0"));
+
+    vm.shutdown();
 }

@@ -131,9 +131,13 @@ pub fn fill_random(dst: &mut [u8]) {
 ///
 /// Once applied:
 /// - No host filesystem path can be opened except the explicitly granted `paths` (e.g. 9p mounts).
-/// - On Landlock ABI v4+ (Linux >= 6.7), all host TCP bind/connect syscalls are also blocked.
+/// - On Landlock ABI v4+ (Linux >= 6.7), host TCP bind is always blocked; host TCP connect is also
+///   blocked unless `allow_outbound_tcp == true` (for opt-in `--net`).
 #[cfg(target_os = "linux")]
-pub fn apply_landlock(paths: &[SandboxPathGrant]) -> Result<SandboxStatus, String> {
+pub fn apply_landlock(
+    paths: &[SandboxPathGrant],
+    allow_outbound_tcp: bool,
+) -> Result<SandboxStatus, String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -218,10 +222,12 @@ pub fn apply_landlock(paths: &[SandboxPathGrant]) -> Result<SandboxStatus, Strin
     }
 
     let (handled_net, attr_size) = if abi >= 4 {
-        (
-            ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP,
-            std::mem::size_of::<LandlockRulesetAttr>(),
-        )
+        let net_mask = if allow_outbound_tcp {
+            ACCESS_NET_BIND_TCP
+        } else {
+            ACCESS_NET_BIND_TCP | ACCESS_NET_CONNECT_TCP
+        };
+        (net_mask, std::mem::size_of::<LandlockRulesetAttr>())
     } else {
         (0u64, std::mem::size_of::<u64>())
     };
@@ -321,13 +327,16 @@ pub fn apply_landlock(paths: &[SandboxPathGrant]) -> Result<SandboxStatus, Strin
     Ok(SandboxStatus {
         enabled: true,
         landlock_abi: Some(abi),
-        net_blocked: abi >= 4,
+        net_blocked: abi >= 4 && !allow_outbound_tcp,
         reason: None,
     })
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn apply_landlock(_paths: &[SandboxPathGrant]) -> Result<SandboxStatus, String> {
+pub fn apply_landlock(
+    _paths: &[SandboxPathGrant],
+    _allow_outbound_tcp: bool,
+) -> Result<SandboxStatus, String> {
     Ok(SandboxStatus {
         enabled: false,
         landlock_abi: None,
