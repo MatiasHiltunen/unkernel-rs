@@ -174,6 +174,22 @@ While commands execute asynchronously in worker threads, `serve` streams real-ti
 
 The same controls are exposed directly on the Rust [`Vm`](src/host.rs) struct via `vm.pause()`, `vm.resume()`, `vm.is_paused()`, `vm.pending_approvals()`, `vm.resolve_approval(...)`, and [`MonitorConfig`](src/monitor.rs).
 
+### Interactive WebUI Demo: "Catch Me If You Can"
+
+Try a live Red-Team vs. Blue-Team browser demonstrator ([`examples/catch_me_if_you_can.rs`](examples/catch_me_if_you_can.rs)) with zero extra dependencies:
+
+```bash
+# Local solo split-screen demo (http://127.0.0.1:8787/)
+cargo run --release --example catch_me_if_you_can
+
+# Two-player LAN mode (prints separate /red and token-protected /blue URLs)
+cargo run --release --example catch_me_if_you_can -- --bind 0.0.0.0:8787
+```
+
+- **`/` (Split View):** Left pane runs a live guest Linux shell seeded with fake canary secrets (`/workspace/.env`, `.npmrc`, `.ssh/id_ed25519`, `app.js`) and one-click Shai-Hulud / SSRF / DNS probes; right pane shows the untamperable host SOC monitor with real-time SSE audit telemetry, taint status, whole-VM **Freeze / Resume**, forensic guest inspection, and **Allow / Deny** approval cards.
+- **`/red` & `/blue?token=...`:** Separate 2-player views where Player 1 operates blindly inside the guest VM while Player 2 audits, freezes, and blocks attacks from outside (and in LAN mode Red cannot self-approve).
+- **Optional AI Blue-Team Auto-Judge:** Toggle **AI Judge** in the Blue Team bar (or pass `--ai-endpoint` + `--ai-model`, e.g., local Ollama `http://127.0.0.1:11434/v1/chat/completions`) to let an external LLM inspect the structured audit timeline and decide approvals automatically while the VM stays frozen.
+
 ---
 
 ## Benchmarks (2026-11-28, Linux x86_64 host, Alpine 3.24.4 / Linux 7.3.4+ `aarch64`, 128 MiB guest)
