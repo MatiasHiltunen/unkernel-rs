@@ -74,9 +74,26 @@ pub struct MountSpec {
 }
 
 impl MountSpec {
-    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw]`.
+    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw]` (supports Windows drive letters like `C:\work:/workspace:ro`).
     pub fn parse(spec: &str) -> Result<Self> {
-        let parts: Vec<&str> = spec.split(':').collect();
+        let bytes = spec.as_bytes();
+        let prefix_len = if bytes.len() >= 6
+            && &bytes[..4] == b"\\\\?\\"
+            && bytes[4].is_ascii_alphabetic()
+            && bytes[5] == b':'
+        {
+            6
+        } else if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            2
+        } else {
+            0
+        };
+
+        let parts: Vec<&str> = spec[prefix_len..].split(':').collect();
         if parts.len() < 2 || parts.len() > 3 {
             bail!("invalid mount spec {spec:?} (expected HOST_DIR:GUEST_PATH[:ro|rw])");
         }
@@ -85,8 +102,9 @@ impl MountSpec {
             Some("ro") => true,
             Some(other) => bail!("invalid mount mode {other:?} (expected 'ro' or 'rw')"),
         };
+        let host_path = format!("{}{}", &spec[..prefix_len], parts[0]);
         Ok(Self {
-            host_path: PathBuf::from(parts[0]),
+            host_path: PathBuf::from(host_path),
             guest_path: parts[1].to_string(),
             read_only,
         })
@@ -1802,7 +1820,23 @@ mod tests {
         assert!(ro.read_only);
         assert_eq!(ro.guest_path, "/mnt/src");
 
+        let win_rw = MountSpec::parse(r"C:\work:/workspace").unwrap();
+        assert_eq!(win_rw.host_path, PathBuf::from(r"C:\work"));
+        assert_eq!(win_rw.guest_path, "/workspace");
+        assert!(!win_rw.read_only);
+
+        let win_ro = MountSpec::parse("C:/Users/me/repo:/workspace:ro").unwrap();
+        assert_eq!(win_ro.host_path, PathBuf::from("C:/Users/me/repo"));
+        assert_eq!(win_ro.guest_path, "/workspace");
+        assert!(win_ro.read_only);
+
+        let win_verbatim = MountSpec::parse(r"\\?\C:\work:/workspace:rw").unwrap();
+        assert_eq!(win_verbatim.host_path, PathBuf::from(r"\\?\C:\work"));
+        assert_eq!(win_verbatim.guest_path, "/workspace");
+        assert!(!win_verbatim.read_only);
+
         assert!(MountSpec::parse("/only-one").is_err());
         assert!(MountSpec::parse("a:b:invalid").is_err());
+        assert!(MountSpec::parse(r"C:\only-drive").is_err());
     }
 }

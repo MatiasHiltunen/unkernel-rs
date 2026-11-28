@@ -4,12 +4,102 @@
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::FileExt;
+use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Mutex;
 use wasmtime::error::Context;
 use wasmtime::{Result, bail};
+
+fn file_read_exact_at(file: &File, dst: &mut [u8], off: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(dst, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut pos = 0usize;
+        while pos < dst.len() {
+            let n = file.seek_read(&mut dst[pos..], off + pos as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "unexpected EOF reading block device",
+                ));
+            }
+            pos += n;
+        }
+        Ok(())
+    }
+}
+
+fn file_write_all_at(file: &File, src: &[u8], off: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(src, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut pos = 0usize;
+        while pos < src.len() {
+            let n = file.seek_write(&src[pos..], off + pos as u64)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write to block device",
+                ));
+            }
+            pos += n;
+        }
+        Ok(())
+    }
+}
+
+fn erofs_error() -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::EROFS)
+    }
+    #[cfg(not(unix))]
+    {
+        io::Error::new(io::ErrorKind::ReadOnlyFilesystem, "read-only disk")
+    }
+}
+
+#[cfg(windows)]
+fn mark_sparse(file: &File) {
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            h_device: *mut core::ffi::c_void,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        );
+    }
+}
 
 pub const F_RO: u32 = 1;
 pub const F_FLUSH: u32 = 2;
@@ -75,6 +165,8 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
             .write(true)
             .open(&tmp)
             .with_context(|| format!("create {}", tmp.display()))?;
+        #[cfg(windows)]
+        mark_sparse(&f);
         f.set_len(size)?;
         let mut prev: i64 = -1;
         for i in 0..nblocks {
@@ -91,7 +183,7 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
             }
             prev = idx as i64;
             let blk = &bytes[data_at + i * block_size..data_at + (i + 1) * block_size];
-            f.write_all_at(blk, off)?;
+            file_write_all_at(&f, blk, off)?;
         }
         f.sync_all()?;
         Ok(())
@@ -100,6 +192,10 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
+    }
+    #[cfg(windows)]
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
     }
     fs::rename(&tmp, dest)
         .with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()))?;
@@ -176,20 +272,20 @@ impl BlockDevice {
                 if let Some(blk) = cow.get(&blk_idx) {
                     dst[..take].copy_from_slice(&blk[in_blk..in_blk + take]);
                 } else {
-                    self.file.read_exact_at(&mut dst[..take], off)?;
+                    file_read_exact_at(&self.file, &mut dst[..take], off)?;
                 }
                 off += take as u64;
                 dst = &mut dst[take..];
             }
             Ok(())
         } else {
-            self.file.read_exact_at(dst, off)
+            file_read_exact_at(&self.file, dst, off)
         }
     }
 
     pub fn write_at(&self, mut off: u64, mut src: &[u8]) -> std::io::Result<()> {
         if self.read_only {
-            return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+            return Err(erofs_error());
         }
         if let Some(cow_mu) = &self.cow {
             let mut cow = cow_mu.lock().unwrap();
@@ -205,7 +301,7 @@ impl BlockDevice {
                         let valid_len =
                             ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
                         if valid_len > 0 {
-                            self.file.read_exact_at(&mut buf[..valid_len], blk_off)?;
+                            file_read_exact_at(&self.file, &mut buf[..valid_len], blk_off)?;
                         }
                         v.insert(buf)
                     }
@@ -216,7 +312,7 @@ impl BlockDevice {
             }
             Ok(())
         } else {
-            self.file.write_all_at(src, off)
+            file_write_all_at(&self.file, src, off)
         }
     }
 
@@ -229,7 +325,7 @@ impl BlockDevice {
 
     pub fn write_zeroes(&self, mut off: u64, mut len: u64) -> std::io::Result<()> {
         if self.read_only {
-            return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+            return Err(erofs_error());
         }
         let zeros = [0u8; 65536];
         while len > 0 {
@@ -243,7 +339,7 @@ impl BlockDevice {
 
     pub fn discard(&self, off: u64, len: u64) -> std::io::Result<()> {
         if self.read_only {
-            return Err(std::io::Error::from_raw_os_error(libc::EROFS));
+            return Err(erofs_error());
         }
         if self.cow.is_some() {
             return self.write_zeroes(off, len);

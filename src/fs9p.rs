@@ -10,7 +10,6 @@ use crate::vsock::{VsockHost, VsockStream};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -377,7 +376,7 @@ impl P9ConnSession {
                 },
             );
             let mut w = Writer::new(24);
-            w.qid(&meta);
+            w.qid(&meta, Path::new(""));
             return Ok(w);
         }
 
@@ -451,7 +450,7 @@ impl P9ConnSession {
                     };
                     match fs::symlink_metadata(&host_path) {
                         Ok(meta) => {
-                            qids.push(meta_to_qid(&meta));
+                            qids.push(meta_to_qid(&meta, &next_rel));
                             cur_is_dir = meta.is_dir();
                             cur_rel = next_rel;
                         }
@@ -542,14 +541,10 @@ impl P9ConnSession {
                     if write || truncate {
                         self.gate_fs_write(&exp, "open_write", &rel_path, None)?;
                     }
-                    let file = OpenOptions::new()
-                        .read(read)
-                        .write(write)
-                        .truncate(truncate)
-                        .append(append)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(&host_path)
-                        .map_err(io_to_errno)?;
+                    let mut oo = OpenOptions::new();
+                    oo.read(read).write(write).truncate(truncate).append(append);
+                    configure_open_options(&mut oo, None);
+                    let file = open_nofollow(&oo, &host_path)?;
                     let m2 = file.metadata().map_err(io_to_errno)?;
                     let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
                     f.is_dir = false;
@@ -569,7 +564,7 @@ impl P9ConnSession {
                         "allow",
                     );
                     let mut w = Writer::new(32);
-                    w.qid(&m2);
+                    w.qid(&m2, &rel_path);
                     w.u32(0);
                     return Ok(w);
                 }
@@ -577,7 +572,7 @@ impl P9ConnSession {
                 f.is_dir = meta.is_dir();
                 f.dir_entries = None;
                 let mut w = Writer::new(32);
-                w.qid(&meta);
+                w.qid(&meta, &rel_path);
                 w.u32(0);
                 Ok(w)
             }
@@ -606,18 +601,18 @@ impl P9ConnSession {
                 oo.read((flags & O_ACCMODE) != 1)
                     .write(true)
                     .append((flags & O_APPEND) != 0)
-                    .truncate((flags & O_TRUNC) != 0)
-                    .mode(mode & 0o7777)
-                    .custom_flags(libc::O_NOFOLLOW);
+                    .truncate((flags & O_TRUNC) != 0);
+                configure_open_options(&mut oo, Some(mode & 0o7777));
                 if (flags & O_EXCL) != 0 {
                     oo.create_new(true);
                 } else {
                     oo.create(true);
                 }
-                let file = oo.open(&host_path).map_err(io_to_errno)?;
+                let file = open_nofollow(&oo, &host_path)?;
                 let meta = file.metadata().map_err(io_to_errno)?;
 
                 self.audit_fs(&exp, "create", &new_rel, None, None, "allow");
+                let qid_rel = new_rel.clone();
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
                 f.rel_path = new_rel;
                 f.is_dir = false;
@@ -626,7 +621,7 @@ impl P9ConnSession {
                 f.write_approved = true;
 
                 let mut w = Writer::new(32);
-                w.qid(&meta);
+                w.qid(&meta, &qid_rel);
                 w.u32(0);
                 Ok(w)
             }
@@ -646,11 +641,11 @@ impl P9ConnSession {
                 self.gate_fs_write(&exp, "mkdir", &new_rel, None)?;
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
                 fs::create_dir(&host_path).map_err(io_to_errno)?;
-                let _ = fs::set_permissions(&host_path, fs::Permissions::from_mode(mode & 0o7777));
+                let _ = set_unix_mode(&host_path, mode & 0o7777);
                 let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
                 self.audit_fs(&exp, "mkdir", &new_rel, None, None, "allow");
                 let mut w = Writer::new(24);
-                w.qid(&meta);
+                w.qid(&meta, &new_rel);
                 Ok(w)
             }
             TSYMLINK => {
@@ -668,11 +663,11 @@ impl P9ConnSession {
                 let new_rel = parent_rel.join(name);
                 self.gate_fs_write(&exp, "symlink", &new_rel, None)?;
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
-                std::os::unix::fs::symlink(target, &host_path).map_err(io_to_errno)?;
+                create_symlink(target, &host_path)?;
                 let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
                 self.audit_fs(&exp, "symlink", &new_rel, None, None, "allow");
                 let mut w = Writer::new(24);
-                w.qid(&meta);
+                w.qid(&meta, &new_rel);
                 Ok(w)
             }
             TLINK => Err(EPERM),
@@ -739,6 +734,10 @@ impl P9ConnSession {
                 let from_host = resolve_confined(&exp.host_root, &from_rel, false)?;
                 let to_host = resolve_confined(&exp.host_root, &to_rel, true)?;
                 if from_host != to_host {
+                    #[cfg(windows)]
+                    if to_host.is_file() {
+                        let _ = fs::remove_file(&to_host);
+                    }
                     fs::rename(&from_host, &to_host).map_err(io_to_errno)?;
                     for f in self.fids.values_mut() {
                         if let Ok(rest) = f.rel_path.strip_prefix(&from_rel) {
@@ -776,25 +775,26 @@ impl P9ConnSession {
                 } else {
                     S_IFREG
                 };
-                let perm = meta.mode() & 0o7777;
+                let perm = meta_perm(&meta);
                 let size = meta.len();
+                let (atime_s, atime_ns, mtime_s, mtime_ns, ctime_s, ctime_ns) = meta_times(&meta);
                 let mut w = Writer::new(160);
                 w.u64(P9_STATS_BASIC);
-                w.qid(&meta);
+                w.qid(&meta, &f.rel_path);
                 w.u32(fmt | perm);
                 w.u32(1000); // uid mapped to guest default user
                 w.u32(1000); // gid
-                w.u64(meta.nlink());
+                w.u64(meta_nlink(&meta));
                 w.u64(0); // rdev
                 w.u64(size);
                 w.u64(4096);
                 w.u64(size.div_ceil(512));
-                w.u64(meta.atime().max(0) as u64);
-                w.u64(meta.atime_nsec().max(0) as u64);
-                w.u64(meta.mtime().max(0) as u64);
-                w.u64(meta.mtime_nsec().max(0) as u64);
-                w.u64(meta.ctime().max(0) as u64);
-                w.u64(meta.ctime_nsec().max(0) as u64);
+                w.u64(atime_s);
+                w.u64(atime_ns);
+                w.u64(mtime_s);
+                w.u64(mtime_ns);
+                w.u64(ctime_s);
+                w.u64(ctime_ns);
                 w.u64(0);
                 w.u64(0);
                 w.u64(0); // gen
@@ -827,18 +827,16 @@ impl P9ConnSession {
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
                 let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
                 if (valid & 1) != 0 {
-                    fs::set_permissions(&host_path, fs::Permissions::from_mode(mode & 0o7777))
-                        .map_err(io_to_errno)?;
+                    set_unix_mode(&host_path, mode & 0o7777)?;
                 }
                 if (valid & 8) != 0 {
                     if let Some(file) = &f.file {
                         file.set_len(size).map_err(io_to_errno)?;
                     } else {
-                        let file = OpenOptions::new()
-                            .write(true)
-                            .custom_flags(libc::O_NOFOLLOW)
-                            .open(&host_path)
-                            .map_err(io_to_errno)?;
+                        let mut oo = OpenOptions::new();
+                        oo.write(true);
+                        configure_open_options(&mut oo, None);
+                        let file = open_nofollow(&oo, &host_path)?;
                         file.set_len(size).map_err(io_to_errno)?;
                     }
                 }
@@ -863,20 +861,22 @@ impl P9ConnSession {
                 if offset == 0 || f.dir_entries.is_none() {
                     let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
                     let self_meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                    let self_ino = meta_ino(&self_meta, &f.rel_path);
+                    let parent_rel = f.rel_path.parent().unwrap_or(Path::new("")).to_path_buf();
                     let mut entries = vec![
                         DirCacheEntry {
                             name: ".".into(),
                             rel_path: f.rel_path.clone(),
                             qtype: QTDIR,
                             dtype: DT_DIR,
-                            ino: self_meta.ino(),
+                            ino: self_ino,
                         },
                         DirCacheEntry {
                             name: "..".into(),
-                            rel_path: f.rel_path.parent().unwrap_or(Path::new("")).to_path_buf(),
+                            rel_path: parent_rel,
                             qtype: QTDIR,
                             dtype: DT_DIR,
-                            ino: self_meta.ino(),
+                            ino: self_ino,
                         },
                     ];
                     for dent in fs::read_dir(&host_path).map_err(io_to_errno)? {
@@ -891,12 +891,14 @@ impl P9ConnSession {
                         } else {
                             (QTFILE, DT_REG)
                         };
+                        let child_rel = f.rel_path.join(&name);
+                        let child_ino = meta_ino(&meta, &child_rel);
                         entries.push(DirCacheEntry {
-                            rel_path: f.rel_path.join(&name),
+                            rel_path: child_rel,
                             name,
                             qtype,
                             dtype,
-                            ino: meta.ino(),
+                            ino: child_ino,
                         });
                     }
                     f.dir_entries = Some(entries);
@@ -938,7 +940,7 @@ impl P9ConnSession {
                     return Err(if f.is_dir { EISDIR } else { EBADF });
                 };
                 let mut buf = vec![0u8; count];
-                let n = file.read_at(&mut buf, offset).map_err(io_to_errno)?;
+                let n = file_read_at(file, &mut buf, offset).map_err(io_to_errno)?;
                 let mut w = Writer::new(HDR_LEN + 4 + n);
                 w.u32(n as u32);
                 w.bytes(&buf[..n]);
@@ -963,7 +965,7 @@ impl P9ConnSession {
                 let Some(file) = &f.file else {
                     return Err(if f.is_dir { EISDIR } else { EBADF });
                 };
-                let n = file.write_at(data, offset).map_err(io_to_errno)?;
+                let n = file_write_at(file, data, offset).map_err(io_to_errno)?;
                 self.audit_fs(&exp, "write", &rel_path, None, Some(n), "allow");
                 let mut w = Writer::new(16);
                 w.u32(n as u32);
@@ -1011,7 +1013,7 @@ impl P9ConnSession {
 
 fn format_guest_rel(mount_root: &str, rel: &Path) -> String {
     let base = mount_root.trim_end_matches('/');
-    let rel_s = rel.to_string_lossy();
+    let rel_s = rel.to_string_lossy().replace('\\', "/");
     if rel_s.is_empty() {
         if base.is_empty() {
             "/".to_string()
@@ -1024,7 +1026,17 @@ fn format_guest_rel(mount_root: &str, rel: &Path) -> String {
 }
 
 fn validate_component(name: &str) -> std::result::Result<(), u32> {
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(EINVAL);
+    }
+    #[cfg(windows)]
+    if name.contains(':') {
         return Err(EINVAL);
     }
     Ok(())
@@ -1091,7 +1103,168 @@ fn resolve_confined(
     Ok(cur)
 }
 
-fn meta_to_qid(meta: &fs::Metadata) -> (u8, u32, u64) {
+fn file_read_at(file: &File, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(dst, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(dst, offset)
+    }
+}
+
+fn file_write_at(file: &File, src: &[u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_at(src, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_write(src, offset)
+    }
+}
+
+fn configure_open_options(oo: &mut OpenOptions, mode: Option<u32>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(m) = mode {
+            oo.mode(m);
+        }
+        oo.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _ = mode;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE allows POSIX-like rename/unlink while open
+        oo.share_mode(1 | 2 | 4);
+    }
+}
+
+fn open_nofollow(oo: &OpenOptions, host_path: &Path) -> std::result::Result<File, u32> {
+    #[cfg(windows)]
+    if let Ok(meta) = fs::symlink_metadata(host_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(EACCES);
+    }
+    oo.open(host_path).map_err(io_to_errno)
+}
+
+fn set_unix_mode(host_path: &Path, mode: u32) -> std::result::Result<(), u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(host_path, fs::Permissions::from_mode(mode)).map_err(io_to_errno)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (host_path, mode);
+        Ok(())
+    }
+}
+
+fn create_symlink(target: &str, host_path: &Path) -> std::result::Result<(), u32> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, host_path).map_err(io_to_errno)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, host_path);
+        Err(EOPNOTSUPP)
+    }
+}
+
+fn meta_ino(meta: &fs::Metadata, rel_path: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = rel_path;
+        meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        let norm = rel_path.to_string_lossy().replace('\\', "/");
+        if norm.is_empty() {
+            return 1;
+        }
+        // Stable deterministic FNV-1a 64-bit hash for synthetic Windows inodes (never 0 or 1)
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in norm.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h | 2
+    }
+}
+
+fn meta_perm(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.is_dir() {
+            0o755
+        } else if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o644
+        }
+    }
+}
+
+fn meta_nlink(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.nlink()
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.is_dir() { 2 } else { 1 }
+    }
+}
+
+fn meta_times(meta: &fs::Metadata) -> (u64, u64, u64, u64, u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.atime().max(0) as u64,
+            meta.atime_nsec().max(0) as u64,
+            meta.mtime().max(0) as u64,
+            meta.mtime_nsec().max(0) as u64,
+            meta.ctime().max(0) as u64,
+            meta.ctime_nsec().max(0) as u64,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let to_pair = |res: io::Result<SystemTime>| -> (u64, u64) {
+            res.ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs(), d.subsec_nanos() as u64))
+                .unwrap_or((0, 0))
+        };
+        let (as_, an) = to_pair(meta.accessed());
+        let (ms, mn) = to_pair(meta.modified());
+        let (cs, cn) = to_pair(meta.created());
+        (as_, an, ms, mn, cs, cn)
+    }
+}
+
+fn meta_to_qid(meta: &fs::Metadata, rel_path: &Path) -> (u8, u32, u64) {
     let ft = meta.file_type();
     let qt = if ft.is_dir() {
         QTDIR
@@ -1111,14 +1284,23 @@ fn meta_to_qid(meta: &fs::Metadata) -> (u8, u32, u64) {
                 .map(|d| d.as_secs() as u32)
                 .unwrap_or(0)
         });
-    (qt, ver, meta.ino())
+    (qt, ver, meta_ino(meta, rel_path))
 }
 
 fn io_to_errno(e: io::Error) -> u32 {
+    #[cfg(unix)]
     if let Some(raw) = e.raw_os_error()
         && raw > 0
     {
         return raw as u32;
+    }
+    #[cfg(windows)]
+    if let Some(raw) = e.raw_os_error() {
+        match raw {
+            32 | 33 => return EBUSY, // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+            145 => return ENOTEMPTY, // ERROR_DIR_NOT_EMPTY
+            _ => {}
+        }
     }
     match e.kind() {
         io::ErrorKind::NotFound => ENOENT,
@@ -1219,8 +1401,8 @@ impl Writer {
         self.u16(b.len() as u16);
         self.bytes(b);
     }
-    fn qid(&mut self, meta: &fs::Metadata) {
-        let (qt, ver, ino) = meta_to_qid(meta);
+    fn qid(&mut self, meta: &fs::Metadata, rel_path: &Path) {
+        let (qt, ver, ino) = meta_to_qid(meta, rel_path);
         self.u8(qt);
         self.u32(ver);
         self.u64(ino);
