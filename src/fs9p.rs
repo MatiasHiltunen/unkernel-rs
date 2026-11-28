@@ -5,6 +5,7 @@
 //! mounted directory) and strict `EROFS` enforcement on read-only mounts.
 
 use crate::kwtty::{ExecOptions, exec_subprocess};
+use crate::monitor::{ApprovalKind, AuditEvent, Monitor, is_sensitive_path, now_unix_ms};
 use crate::vsock::{VsockHost, VsockStream};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -92,6 +93,7 @@ const EOPNOTSUPP: u32 = 95;
 #[derive(Debug, Clone)]
 pub struct ExportSpec {
     pub name: String,
+    pub guest_path: String,
     pub host_root: PathBuf,
     pub read_only: bool,
 }
@@ -100,13 +102,15 @@ pub struct ExportSpec {
 pub struct P9Server {
     exports: Mutex<HashMap<String, Arc<ExportSpec>>>,
     next_id: Mutex<u32>,
+    monitor: Option<Arc<Monitor>>,
 }
 
 impl P9Server {
-    pub fn attach(vsock: &Arc<VsockHost>) -> Arc<Self> {
+    pub fn attach(vsock: &Arc<VsockHost>, monitor: Option<Arc<Monitor>>) -> Arc<Self> {
         let server = Arc::new(Self {
             exports: Mutex::new(HashMap::new()),
             next_id: Mutex::new(0),
+            monitor,
         });
         let srv = server.clone();
         vsock.listen(P9_VSOCK_PORT, move |stream| {
@@ -115,7 +119,12 @@ impl P9Server {
         server
     }
 
-    pub fn add_export(&self, host_dir: &Path, read_only: bool) -> Result<Arc<ExportSpec>> {
+    pub fn add_export(
+        &self,
+        host_dir: &Path,
+        guest_path: &str,
+        read_only: bool,
+    ) -> Result<Arc<ExportSpec>> {
         let canonical = fs::canonicalize(host_dir)
             .map_err(|e| format_err!("mount host dir {}: {e}", host_dir.display()))?;
         if !canonical.is_dir() {
@@ -126,6 +135,7 @@ impl P9Server {
         *id += 1;
         let spec = Arc::new(ExportSpec {
             name: name.clone(),
+            guest_path: guest_path.to_string(),
             host_root: canonical,
             read_only,
         });
@@ -146,7 +156,7 @@ impl P9Server {
         if !guest_path.starts_with('/') || guest_path == "/" || guest_path.contains('\0') {
             bail!("invalid guest mount path {guest_path:?}");
         }
-        let exp = self.add_export(host_dir, read_only)?;
+        let exp = self.add_export(host_dir, guest_path, read_only)?;
         let mut args = vec!["9p".to_string(), exp.name.clone(), guest_path.to_string()];
         if read_only {
             args.push("ro".to_string());
@@ -176,6 +186,7 @@ impl P9Server {
             msize: DEFAULT_MSIZE,
             export: None,
             fids: HashMap::new(),
+            monitor: self.monitor.clone(),
         };
 
         loop {
@@ -224,15 +235,97 @@ struct FidState {
     is_dir: bool,
     file: Option<File>,
     dir_entries: Option<Vec<DirCacheEntry>>,
+    write_approved: bool,
 }
 
 struct P9ConnSession {
     msize: u32,
     export: Option<Arc<ExportSpec>>,
     fids: HashMap<u32, FidState>,
+    monitor: Option<Arc<Monitor>>,
 }
 
 impl P9ConnSession {
+    fn audit_fs(
+        &self,
+        exp: &ExportSpec,
+        op: &str,
+        rel_path: &Path,
+        target_rel: Option<&Path>,
+        bytes: Option<usize>,
+        decision: &str,
+    ) {
+        let Some(mon) = &self.monitor else { return };
+        let path_str = format_guest_rel(&exp.guest_path, rel_path);
+        let target_str = target_rel.map(|t| format_guest_rel(&exp.guest_path, t));
+        let sensitive = is_sensitive_path(&rel_path.to_string_lossy())
+            || target_rel.is_some_and(|t| is_sensitive_path(&t.to_string_lossy()));
+        mon.emit(AuditEvent::FsOp {
+            ts_ms: now_unix_ms(),
+            mount: exp.guest_path.clone(),
+            op: op.to_string(),
+            path: path_str,
+            target_path: target_str,
+            bytes,
+            sensitive,
+            decision: decision.to_string(),
+        });
+    }
+
+    fn gate_fs_write(
+        &self,
+        exp: &ExportSpec,
+        op: &str,
+        rel_path: &Path,
+        target_rel: Option<&Path>,
+    ) -> std::result::Result<(), u32> {
+        let Some(mon) = &self.monitor else {
+            return Ok(());
+        };
+        if !mon.ask_fs_write() {
+            return Ok(());
+        }
+        let target_path = format_guest_rel(&exp.guest_path, rel_path);
+        let detail = target_rel
+            .map(|t| format!("{op} -> {}", format_guest_rel(&exp.guest_path, t)))
+            .or_else(|| Some(op.to_string()));
+        let dec = mon.request_approval(
+            ApprovalKind::FsWrite,
+            &target_path,
+            target_path.clone(),
+            detail,
+        );
+        if !dec.is_allowed() {
+            self.audit_fs(exp, op, rel_path, target_rel, None, "deny_user");
+            return Err(EACCES);
+        }
+        Ok(())
+    }
+
+    fn gate_sensitive_read(
+        &self,
+        exp: &ExportSpec,
+        rel_path: &Path,
+    ) -> std::result::Result<(), u32> {
+        let Some(mon) = &self.monitor else {
+            return Ok(());
+        };
+        if !mon.ask_sensitive_read() || !is_sensitive_path(&rel_path.to_string_lossy()) {
+            return Ok(());
+        }
+        let target_path = format_guest_rel(&exp.guest_path, rel_path);
+        let dec = mon.request_approval(
+            ApprovalKind::FsSensitiveRead,
+            &target_path,
+            target_path.clone(),
+            Some("sensitive_read".to_string()),
+        );
+        if !dec.is_allowed() {
+            self.audit_fs(exp, "open_read", rel_path, None, None, "deny_user");
+            return Err(EACCES);
+        }
+        Ok(())
+    }
     fn handle(
         &mut self,
         exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
@@ -280,6 +373,7 @@ impl P9ConnSession {
                     is_dir: true,
                     file: None,
                     dir_entries: None,
+                    write_approved: false,
                 },
             );
             let mut w = Writer::new(24);
@@ -378,6 +472,7 @@ impl P9ConnSession {
                             is_dir: cur_is_dir,
                             file: None,
                             dir_entries: None,
+                            write_approved: false,
                         },
                     );
                 }
@@ -401,12 +496,14 @@ impl P9ConnSession {
                 if f.rel_path.as_os_str().is_empty() {
                     return Err(EBUSY);
                 }
+                self.gate_fs_write(&exp, "remove", &f.rel_path, None)?;
                 let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
                 if f.is_dir {
                     fs::remove_dir(&host_path).map_err(io_to_errno)?;
                 } else {
                     fs::remove_file(&host_path).map_err(io_to_errno)?;
                 }
+                self.audit_fs(&exp, "remove", &f.rel_path, None, None, "allow");
                 Ok(Writer::new(HDR_LEN))
             }
             TSTATFS => {
@@ -429,11 +526,9 @@ impl P9ConnSession {
             TLOPEN => {
                 let fid = r.u32()?;
                 let flags = r.u32()?;
-                let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
-                let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                let rel_path = self.fids.get(&fid).ok_or(EBADF)?.rel_path.clone();
+                let host_path = resolve_confined(&exp.host_root, &rel_path, false)?;
                 let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
-                f.is_dir = meta.is_dir();
-                f.dir_entries = None;
 
                 if meta.is_file() {
                     let acc = flags & O_ACCMODE;
@@ -441,6 +536,12 @@ impl P9ConnSession {
                     let write = acc != 0;
                     let truncate = (flags & O_TRUNC) != 0;
                     let append = (flags & O_APPEND) != 0;
+                    if read {
+                        self.gate_sensitive_read(&exp, &rel_path)?;
+                    }
+                    if write || truncate {
+                        self.gate_fs_write(&exp, "open_write", &rel_path, None)?;
+                    }
                     let file = OpenOptions::new()
                         .read(read)
                         .write(write)
@@ -450,12 +551,31 @@ impl P9ConnSession {
                         .open(&host_path)
                         .map_err(io_to_errno)?;
                     let m2 = file.metadata().map_err(io_to_errno)?;
+                    let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                    f.is_dir = false;
+                    f.dir_entries = None;
                     f.file = Some(file);
+                    f.write_approved = write || truncate;
+                    self.audit_fs(
+                        &exp,
+                        if write || truncate {
+                            "open_write"
+                        } else {
+                            "open_read"
+                        },
+                        &rel_path,
+                        None,
+                        None,
+                        "allow",
+                    );
                     let mut w = Writer::new(32);
                     w.qid(&m2);
                     w.u32(0);
                     return Ok(w);
                 }
+                let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                f.is_dir = meta.is_dir();
+                f.dir_entries = None;
                 let mut w = Writer::new(32);
                 w.qid(&meta);
                 w.u32(0);
@@ -477,6 +597,10 @@ impl P9ConnSession {
                 };
                 let new_rel = parent_rel.join(name);
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
+                if (flags & O_ACCMODE) != 1 && host_path.exists() {
+                    self.gate_sensitive_read(&exp, &new_rel)?;
+                }
+                self.gate_fs_write(&exp, "create", &new_rel, None)?;
 
                 let mut oo = OpenOptions::new();
                 oo.read((flags & O_ACCMODE) != 1)
@@ -493,11 +617,13 @@ impl P9ConnSession {
                 let file = oo.open(&host_path).map_err(io_to_errno)?;
                 let meta = file.metadata().map_err(io_to_errno)?;
 
+                self.audit_fs(&exp, "create", &new_rel, None, None, "allow");
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
                 f.rel_path = new_rel;
                 f.is_dir = false;
                 f.file = Some(file);
                 f.dir_entries = None;
+                f.write_approved = true;
 
                 let mut w = Writer::new(32);
                 w.qid(&meta);
@@ -517,10 +643,12 @@ impl P9ConnSession {
                     f.rel_path.clone()
                 };
                 let new_rel = parent_rel.join(name);
+                self.gate_fs_write(&exp, "mkdir", &new_rel, None)?;
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
                 fs::create_dir(&host_path).map_err(io_to_errno)?;
                 let _ = fs::set_permissions(&host_path, fs::Permissions::from_mode(mode & 0o7777));
                 let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                self.audit_fs(&exp, "mkdir", &new_rel, None, None, "allow");
                 let mut w = Writer::new(24);
                 w.qid(&meta);
                 Ok(w)
@@ -538,9 +666,11 @@ impl P9ConnSession {
                     f.rel_path.clone()
                 };
                 let new_rel = parent_rel.join(name);
+                self.gate_fs_write(&exp, "symlink", &new_rel, None)?;
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
                 std::os::unix::fs::symlink(target, &host_path).map_err(io_to_errno)?;
                 let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                self.audit_fs(&exp, "symlink", &new_rel, None, None, "allow");
                 let mut w = Writer::new(24);
                 w.qid(&meta);
                 Ok(w)
@@ -560,12 +690,19 @@ impl P9ConnSession {
                     f.rel_path.clone()
                 };
                 let target_rel = parent_rel.join(name);
+                let op = if (flags & AT_REMOVEDIR) != 0 {
+                    "rmdir"
+                } else {
+                    "unlink"
+                };
+                self.gate_fs_write(&exp, op, &target_rel, None)?;
                 let host_path = resolve_confined(&exp.host_root, &target_rel, false)?;
                 if (flags & AT_REMOVEDIR) != 0 {
                     fs::remove_dir(&host_path).map_err(io_to_errno)?;
                 } else {
                     fs::remove_file(&host_path).map_err(io_to_errno)?;
                 }
+                self.audit_fs(&exp, op, &target_rel, None, None, "allow");
                 Ok(Writer::new(HDR_LEN))
             }
             TRENAMEAT | TRENAME => {
@@ -597,6 +734,8 @@ impl P9ConnSession {
                 if from_rel.as_os_str().is_empty() {
                     return Err(EBUSY);
                 }
+                self.gate_sensitive_read(&exp, &from_rel)?;
+                self.gate_fs_write(&exp, "rename", &from_rel, Some(&to_rel))?;
                 let from_host = resolve_confined(&exp.host_root, &from_rel, false)?;
                 let to_host = resolve_confined(&exp.host_root, &to_rel, true)?;
                 if from_host != to_host {
@@ -607,6 +746,7 @@ impl P9ConnSession {
                         }
                     }
                 }
+                self.audit_fs(&exp, "rename", &from_rel, Some(&to_rel), None, "allow");
                 Ok(Writer::new(HDR_LEN))
             }
             TREADLINK => {
@@ -672,6 +812,18 @@ impl P9ConnSession {
                 let _an = r.u64()?;
                 let _ms = r.u64()?;
                 let _mn = r.u64()?;
+                let (rel_path, already_approved) = {
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    (f.rel_path.clone(), f.write_approved)
+                };
+                if (valid & 9) != 0 && !already_approved {
+                    let op = if (valid & 8) != 0 {
+                        "truncate"
+                    } else {
+                        "chmod"
+                    };
+                    self.gate_fs_write(&exp, op, &rel_path, None)?;
+                }
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
                 let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
                 if (valid & 1) != 0 {
@@ -689,6 +841,14 @@ impl P9ConnSession {
                             .map_err(io_to_errno)?;
                         file.set_len(size).map_err(io_to_errno)?;
                     }
+                }
+                if (valid & 9) != 0 {
+                    let op = if (valid & 8) != 0 {
+                        "truncate"
+                    } else {
+                        "chmod"
+                    };
+                    self.audit_fs(&exp, op, &rel_path, None, None, "allow");
                 }
                 Ok(Writer::new(HDR_LEN))
             }
@@ -789,11 +949,22 @@ impl P9ConnSession {
                 let offset = r.u64()?;
                 let count = r.u32()? as usize;
                 let data = r.bytes(count)?;
+                let (rel_path, write_approved) = {
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    (f.rel_path.clone(), f.write_approved)
+                };
+                if !write_approved {
+                    self.gate_fs_write(&exp, "write", &rel_path, None)?;
+                    if let Some(f) = self.fids.get_mut(&fid) {
+                        f.write_approved = true;
+                    }
+                }
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
                 let Some(file) = &f.file else {
                     return Err(if f.is_dir { EISDIR } else { EBADF });
                 };
                 let n = file.write_at(data, offset).map_err(io_to_errno)?;
+                self.audit_fs(&exp, "write", &rel_path, None, Some(n), "allow");
                 let mut w = Writer::new(16);
                 w.u32(n as u32);
                 Ok(w)
@@ -835,6 +1006,20 @@ impl P9ConnSession {
             }
             _ => Err(EOPNOTSUPP),
         }
+    }
+}
+
+fn format_guest_rel(mount_root: &str, rel: &Path) -> String {
+    let base = mount_root.trim_end_matches('/');
+    let rel_s = rel.to_string_lossy();
+    if rel_s.is_empty() {
+        if base.is_empty() {
+            "/".to_string()
+        } else {
+            base.to_string()
+        }
+    } else {
+        format!("{base}/{rel_s}")
     }
 }
 

@@ -4,9 +4,13 @@ use std::collections::BTreeMap;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
-use unkernel_rs::{ExecOptions, MountSpec, NetConfig, Vm, VmConfig, peak_rss_mib};
+use unkernel_rs::{
+    ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig, Vm, VmConfig,
+    open_audit_file, peak_rss_mib, terminal_approval_callback,
+};
 use wasmtime::{Config, Engine, Result, bail};
 
 #[derive(Parser, Debug)]
@@ -101,14 +105,94 @@ struct CommonVmArgs {
     /// Forward raw Linux kernel dmesg/console output to host stderr
     #[arg(long)]
     console: bool,
+
+    /// Stream structured host-side audit telemetry as JSONL (stderr in exec/shell, stdout in serve)
+    #[arg(long)]
+    audit: bool,
+
+    /// Append structured host-side audit JSONL events to a file (pre-opened before Landlock)
+    #[arg(long)]
+    audit_file: Option<PathBuf>,
+
+    /// Require host approval before opening outbound TCP connections (implies --net)
+    #[arg(long)]
+    ask_net: bool,
+
+    /// Require host approval before mutating files on mounted 9P directories
+    #[arg(long)]
+    ask_fs_write: bool,
+
+    /// Require host approval before reading sensitive credential paths (.env, .npmrc, .ssh/*, etc.) on mounted 9P dirs
+    #[arg(long)]
+    ask_sensitive: bool,
+
+    /// Freeze the entire guest Linux VM (epoch interruption + paused guest clock) while awaiting approval
+    #[arg(long)]
+    freeze_on_ask: bool,
 }
 
 impl CommonVmArgs {
     fn to_vm_config(&self) -> Result<VmConfig> {
+        self.to_vm_config_with_serve_out(None)
+    }
+
+    fn to_vm_config_with_serve_out(
+        &self,
+        serve_out: Option<Arc<Mutex<io::Stdout>>>,
+    ) -> Result<VmConfig> {
         let mut mounts = Vec::with_capacity(self.mounts.len());
         for spec in &self.mounts {
             mounts.push(MountSpec::parse(spec)?);
         }
+
+        let audit_file = match &self.audit_file {
+            Some(path) => Some(open_audit_file(path)?),
+            None => None,
+        };
+        let any_ask = self.ask_net || self.ask_fs_write || self.ask_sensitive;
+
+        let (audit_callback, approval_callback) = if let Some(out) = serve_out {
+            let emit_all = self.audit;
+            let cb = if emit_all || any_ask {
+                Some(Arc::new(move |ev: AuditEvent| {
+                    let should_emit = emit_all
+                        || matches!(
+                            ev,
+                            AuditEvent::ApprovalRequired { .. }
+                                | AuditEvent::ApprovalResolved { .. }
+                                | AuditEvent::VmPaused { .. }
+                                | AuditEvent::VmResumed { .. }
+                        );
+                    if should_emit && let Ok(line) = serde_json::to_string(&ev) {
+                        let mut guard = out.lock().unwrap();
+                        let _ = writeln!(guard, "{line}");
+                        let _ = guard.flush();
+                    }
+                }) as unkernel_rs::AuditCallback)
+            } else {
+                None
+            };
+            (cb, None)
+        } else {
+            let audit_cb = if self.audit {
+                Some(Arc::new(|ev: AuditEvent| {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        let mut err = io::stderr().lock();
+                        let _ = writeln!(err, "{line}");
+                        let _ = err.flush();
+                    }
+                }) as unkernel_rs::AuditCallback)
+            } else {
+                None
+            };
+            let approval_cb = if any_ask {
+                Some(terminal_approval_callback())
+            } else {
+                None
+            };
+            (audit_cb, approval_cb)
+        };
+
         Ok(VmConfig {
             memory_mib: self.mem,
             distro: if self.distro == "none" {
@@ -128,9 +212,19 @@ impl CommonVmArgs {
             data_disk_ro: self.disk_ro,
             data_disk_snapshot: self.disk_snapshot,
             net: NetConfig {
-                enabled: self.net || !self.allow_hosts.is_empty(),
+                enabled: self.net || !self.allow_hosts.is_empty() || self.ask_net,
                 allow_lan: self.allow_lan,
                 allow_hosts: self.allow_hosts.clone(),
+            },
+            monitor: MonitorConfig {
+                audit_callback,
+                audit_file,
+                audit_enabled: self.audit,
+                ask_net: self.ask_net,
+                ask_fs_write: self.ask_fs_write,
+                ask_sensitive_read: self.ask_sensitive,
+                freeze_on_ask: self.freeze_on_ask,
+                approval_callback,
             },
             vm_timeout: self.vm_timeout_ms.map(Duration::from_millis),
             sandbox: self.sandbox,
@@ -219,6 +313,16 @@ struct ServeRequest {
     id: Option<serde_json::Value>,
     #[serde(default)]
     shutdown: bool,
+    #[serde(default)]
+    pause: bool,
+    #[serde(default)]
+    resume: bool,
+    #[serde(default)]
+    pending: bool,
+    #[serde(default)]
+    approve: Option<u64>,
+    #[serde(default)]
+    decision: Option<ApprovalDecision>,
     #[serde(default)]
     cmd: Option<String>,
     #[serde(default)]
@@ -355,7 +459,7 @@ fn cmd_exec(
     };
 
     let cfg = vm_args.to_vm_config()?;
-    let mut vm = Vm::boot(cfg)?;
+    let vm = Vm::boot(cfg)?;
 
     let mut exec_opts = ExecOptions::new(&cmd[0], &cmd[1..]);
     exec_opts.user = user;
@@ -463,7 +567,7 @@ fn terminal_size() -> (u16, u16) {
 
 fn cmd_shell(vm_args: CommonVmArgs, user: Option<String>, cwd: Option<String>) -> Result<i32> {
     let cfg = vm_args.to_vm_config()?;
-    let mut vm = Vm::boot(cfg)?;
+    let vm = Vm::boot(cfg)?;
     let (cols, rows) = terminal_size();
 
     #[cfg(unix)]
@@ -474,27 +578,40 @@ fn cmd_shell(vm_args: CommonVmArgs, user: Option<String>, cwd: Option<String>) -
     Ok(code)
 }
 
+fn write_json_line(out: &Arc<Mutex<io::Stdout>>, value: &impl Serialize) -> Result<()> {
+    let line = serde_json::to_string(value)?;
+    let mut guard = out.lock().unwrap();
+    writeln!(guard, "{line}")?;
+    guard.flush()?;
+    Ok(())
+}
+
 fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
-    let cfg = vm_args.to_vm_config()?;
-    let mut vm = Vm::boot(cfg)?;
+    let out = Arc::new(Mutex::new(io::stdout()));
+    let cfg = vm_args.to_vm_config_with_serve_out(Some(out.clone()))?;
+    let vm = Arc::new(Vm::boot(cfg)?);
     let timings = vm.timings();
     let sb = vm.sandbox_status().clone();
 
-    {
-        let mut out = io::stdout().lock();
-        let ready = serde_json::json!({
-            "ready": true,
-            "timings": timings,
-            "sandbox": {
-                "enabled": sb.enabled,
-                "landlock_abi": sb.landlock_abi,
-                "net_blocked": sb.net_blocked,
-            }
-        });
-        writeln!(out, "{}", serde_json::to_string(&ready)?)?;
-        out.flush()?;
-    }
+    let ready = serde_json::json!({
+        "ready": true,
+        "timings": timings,
+        "sandbox": {
+            "enabled": sb.enabled,
+            "landlock_abi": sb.landlock_abi,
+            "net_blocked": sb.net_blocked,
+        },
+        "monitor": {
+            "audit": vm_args.audit,
+            "ask_net": vm_args.ask_net,
+            "ask_fs_write": vm_args.ask_fs_write,
+            "ask_sensitive": vm_args.ask_sensitive,
+            "freeze_on_ask": vm_args.freeze_on_ask,
+        }
+    });
+    write_json_line(&out, &ready)?;
 
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let line = line?;
@@ -502,6 +619,8 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
         if trimmed.is_empty() {
             continue;
         }
+        workers.retain(|h| !h.is_finished());
+
         let req: ServeRequest = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(e) => {
@@ -513,13 +632,67 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                     signal: None,
                     error: Some(format!("invalid JSON: {e}")),
                 };
-                println!("{}", serde_json::to_string(&resp)?);
+                write_json_line(&out, &resp)?;
                 continue;
             }
         };
         if req.shutdown {
             break;
         }
+        if req.pause {
+            let changed = vm.pause();
+            let resp = serde_json::json!({
+                "id": req.id,
+                "ok": true,
+                "paused": vm.is_paused(),
+                "changed": changed,
+            });
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if req.resume {
+            let paused_ms = vm.resume();
+            let resp = serde_json::json!({
+                "id": req.id,
+                "ok": true,
+                "paused": vm.is_paused(),
+                "paused_ms": paused_ms,
+            });
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if req.pending {
+            let pending = vm.pending_approvals();
+            let resp = serde_json::json!({
+                "id": req.id,
+                "ok": true,
+                "pending": pending,
+            });
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some(approval_id) = req.approve {
+            let Some(decision) = req.decision else {
+                let resp = serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": "missing 'decision' (allow_once|allow_always|deny_once|deny_always)",
+                });
+                write_json_line(&out, &resp)?;
+                continue;
+            };
+            let ok = vm.resolve_approval(approval_id, decision);
+            let resp = serde_json::json!({
+                "id": req.id,
+                "ok": ok,
+                "approval_id": approval_id,
+                "decision": decision,
+                "error": if ok { None } else { Some(format!("no pending approval #{approval_id}")) },
+            });
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+
         let mut opts = if let Some(prog) = req.program {
             ExecOptions::new(prog, req.args)
         } else if let Some(cmd) = req.cmd {
@@ -531,9 +704,12 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                 stderr: None,
                 exit_code: None,
                 signal: None,
-                error: Some("request must include 'cmd' or 'program'".into()),
+                error: Some(
+                    "request must include 'cmd', 'program', 'approve', 'pause', 'resume', 'pending', or 'shutdown'"
+                        .into(),
+                ),
             };
-            println!("{}", serde_json::to_string(&resp)?);
+            write_json_line(&out, &resp)?;
             continue;
         };
         opts.cwd = req.cwd;
@@ -542,29 +718,41 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
         opts.stdin = req.input.map(|s| s.into_bytes());
         opts.timeout_ms = req.timeout_ms.or(Some(30_000));
 
-        let resp = match vm.exec(&opts) {
-            Ok(r) => ServeResponse {
-                id: req.id,
-                stdout: Some(r.stdout_lossy()),
-                stderr: Some(r.stderr_lossy()),
-                exit_code: r.exit_code,
-                signal: r.signal,
-                error: None,
-            },
-            Err(e) => ServeResponse {
-                id: req.id,
-                stdout: None,
-                stderr: None,
-                exit_code: None,
-                signal: None,
-                error: Some(format!("{e:#}")),
-            },
-        };
-        let mut out = io::stdout().lock();
-        writeln!(out, "{}", serde_json::to_string(&resp)?)?;
-        out.flush()?;
+        let vm_w = vm.clone();
+        let out_w = out.clone();
+        let req_id = req.id;
+        let handle = std::thread::Builder::new()
+            .name("serve-exec".into())
+            .spawn(move || {
+                let resp = match vm_w.exec(&opts) {
+                    Ok(r) => ServeResponse {
+                        id: req_id,
+                        stdout: Some(r.stdout_lossy()),
+                        stderr: Some(r.stderr_lossy()),
+                        exit_code: r.exit_code,
+                        signal: r.signal,
+                        error: None,
+                    },
+                    Err(e) => ServeResponse {
+                        id: req_id,
+                        stdout: None,
+                        stderr: None,
+                        exit_code: None,
+                        signal: None,
+                        error: Some(format!("{e:#}")),
+                    },
+                };
+                let _ = write_json_line(&out_w, &resp);
+            })?;
+        workers.push(handle);
     }
 
+    if vm.is_paused() || !vm.pending_approvals().is_empty() {
+        vm.monitor().shutdown();
+    }
+    for h in workers {
+        let _ = h.join();
+    }
     vm.shutdown();
     Ok(0)
 }
@@ -573,7 +761,7 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
     // 1. JIT ON benchmark
     let mut cfg_jit = vm_args.to_vm_config()?;
     cfg_jit.jit = true;
-    let mut vm_jit = Vm::boot(cfg_jit)?;
+    let vm_jit = Vm::boot(cfg_jit)?;
     let timings_jit = vm_jit.timings();
 
     let mut exec_latencies_ms = Vec::new();
@@ -601,7 +789,7 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
     let mut cfg_nojit = vm_args.to_vm_config()?;
     cfg_nojit.jit = false;
     cfg_nojit.rebuild_cache = false;
-    let mut vm_nojit = Vm::boot(cfg_nojit)?;
+    let vm_nojit = Vm::boot(cfg_nojit)?;
     let t_cpu_nojit = Instant::now();
     let r_cpu_nojit = vm_nojit.exec(&ExecOptions::shell("seq 50000 | sort -r | head -n 1"))?;
     let cpu_nojit_ms = t_cpu_nojit.elapsed().as_millis() as u64;

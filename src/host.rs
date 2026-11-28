@@ -7,6 +7,7 @@ use crate::disk::{BlockDevice, create_disk_from_kwsparse};
 use crate::fs9p::P9Server;
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{ExecOptions, ExecResult, exec_subprocess, run_interactive_pty};
+use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
 use crate::net::{NetConfig, NetStack, load_host_resolvers};
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
@@ -16,7 +17,9 @@ use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::error::Context;
@@ -112,6 +115,8 @@ pub struct VmConfig {
     pub data_disk_snapshot: bool,
     /// Opt-in outbound user-space networking (air-gapped by default).
     pub net: NetConfig,
+    /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
+    pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
     pub sandbox: bool,
     pub require_sandbox: bool,
@@ -135,6 +140,7 @@ impl Default for VmConfig {
             data_disk_ro: false,
             data_disk_snapshot: false,
             net: NetConfig::default(),
+            monitor: MonitorConfig::default(),
             vm_timeout: None,
             sandbox: false,
             require_sandbox: false,
@@ -260,6 +266,9 @@ struct VmState {
     jit: SharedJitState,
     vsock: Mutex<Option<Arc<VsockHost>>>,
     net: Mutex<Option<Arc<NetStack>>>,
+    pause: Arc<PauseController>,
+    monitor: Arc<Monitor>,
+    last_monotonic_ns: AtomicU64,
 
     // Shutdown coordination
     active_kthreads: AtomicUsize,
@@ -328,7 +337,10 @@ impl VmState {
     }
 
     fn monotonic_ns(&self) -> u64 {
-        self.boot_instant.elapsed().as_nanos() as u64
+        let paused = self.pause.paused_ns();
+        let raw = (self.boot_instant.elapsed().as_nanos() as u64).saturating_sub(paused);
+        let prev = self.last_monotonic_ns.fetch_max(raw, Ordering::Relaxed);
+        prev.max(raw)
     }
 
     fn realtime_ns(&self) -> u64 {
@@ -382,6 +394,7 @@ impl VmState {
     fn trigger_exit(&self, code: i32) {
         if !self.exited.swap(true, Ordering::SeqCst) {
             self.exit_code.store(code, Ordering::SeqCst);
+            self.monitor.shutdown();
             if let Some(vsock) = self.vsock.lock().unwrap().as_ref() {
                 vsock.shutdown();
             }
@@ -413,7 +426,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
          prev_dead: i32|
          -> Result<i64> {
             let vm = caller.data().vm.clone();
-            if vm.exited.load(Ordering::SeqCst) {
+            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
                 return Err(format_err!("vm_exited"));
             }
             vm.switches.fetch_add(1, Ordering::Relaxed);
@@ -488,7 +501,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let rx = my_rx.unwrap();
             match rx.recv() {
                 Ok(msg) => {
-                    if vm.exited.load(Ordering::SeqCst) {
+                    if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
                         return Err(format_err!("vm_exited"));
                     }
                     handles.restore_caller(&mut caller, msg.globals);
@@ -1131,7 +1144,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
          nevents: i32|
          -> Result<i32> {
             let vm = &caller.data().vm;
-            if vm.exited.load(Ordering::SeqCst) {
+            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
                 return Err(format_err!("vm_exited"));
             }
             if nsubs <= 0 {
@@ -1228,7 +1241,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             }
             drop(guard);
 
-            if vm.exited.load(Ordering::SeqCst) {
+            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
                 return Err(format_err!("vm_exited"));
             }
 
@@ -1249,7 +1262,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasi_snapshot_preview1",
         "sched_yield",
         |caller: Caller<'_, TaskStore>| -> Result<i32> {
-            if caller.data().vm.exited.load(Ordering::SeqCst) {
+            let vm = &caller.data().vm;
+            if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
                 return Err(format_err!("vm_exited"));
             }
             Ok(ESUCCESS)
@@ -1289,6 +1303,9 @@ fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance
     store.epoch_deadline_callback(|store_ctx| {
         let vm = &store_ctx.data().vm;
         if vm.exited.load(Ordering::SeqCst) {
+            return Err(format_err!("vm_exited"));
+        }
+        if !vm.pause.wait_if_paused() {
             return Err(format_err!("vm_exited"));
         }
         if let Some(dl) = vm.vm_deadline
@@ -1358,9 +1375,10 @@ pub struct Vm {
     state: Arc<VmState>,
     vsock: Arc<VsockHost>,
     p9: Arc<P9Server>,
+    monitor: Arc<Monitor>,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
-    boot_thread: Option<std::thread::JoinHandle<()>>,
+    boot_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Vm {
@@ -1417,7 +1435,7 @@ impl Vm {
         }
 
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
-        let net_enabled = cfg.net.enabled || !cfg.net.allow_hosts.is_empty();
+        let net_enabled = cfg.net.enabled || !cfg.net.allow_hosts.is_empty() || cfg.monitor.ask_net;
         let host_resolvers = if net_enabled {
             load_host_resolvers()
         } else {
@@ -1475,6 +1493,9 @@ impl Vm {
         let memory_bytes = (pages as usize) * 65536;
         let memory = SharedMemory::new(&engine, MemoryType::shared(pages, pages))?;
 
+        let pause = PauseController::new(engine.clone());
+        let monitor = Monitor::new(cfg.monitor, pause.clone());
+
         let vm_deadline = cfg.vm_timeout.map(|d| Instant::now() + d);
         let state = Arc::new(VmState {
             engine: engine.clone(),
@@ -1500,6 +1521,9 @@ impl Vm {
             jit: SharedJitState::new(cfg.jit),
             vsock: Mutex::new(None),
             net: Mutex::new(None),
+            pause,
+            monitor: monitor.clone(),
+            last_monotonic_ns: AtomicU64::new(0),
             active_kthreads: AtomicUsize::new(0),
             exited: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
@@ -1519,6 +1543,7 @@ impl Vm {
             let net = NetStack::new_with_resolvers(
                 net_cfg,
                 host_resolvers,
+                Some(monitor.clone()),
                 Arc::new(move || {
                     st_net.set_irq_bits(IRQ_NET_BIT);
                 }),
@@ -1526,7 +1551,7 @@ impl Vm {
             *state.net.lock().unwrap() = Some(net);
         }
 
-        let p9 = P9Server::attach(&vsock);
+        let p9 = P9Server::attach(&vsock, Some(monitor.clone()));
 
         // Background epoch ticker enforces hard VM timeout even during tight infinite loops
         if cfg.vm_timeout.is_some() {
@@ -1619,9 +1644,10 @@ impl Vm {
             state,
             vsock,
             p9,
+            monitor,
             sandbox_status,
             timings,
-            boot_thread: Some(boot_thread),
+            boot_thread: Mutex::new(Some(boot_thread)),
         })
     }
 
@@ -1686,8 +1712,43 @@ impl Vm {
         self.state.timed_out.load(Ordering::SeqCst)
     }
 
+    /// Freeze the entire guest Linux VM immediately via Wasmtime epoch interruption
+    /// (also pauses guest monotonic time). Returns `true` if transitioned running -> paused.
+    pub fn pause(&self) -> bool {
+        self.monitor.pause_vm("host_request")
+    }
+
+    /// Resume a previously paused guest Linux VM. Returns `Some(paused_ms)` if transitioned
+    /// paused -> running.
+    pub fn resume(&self) -> Option<u64> {
+        self.monitor.resume_vm()
+    }
+
+    /// Whether the guest Linux VM is currently frozen.
+    pub fn is_paused(&self) -> bool {
+        self.monitor.pause_controller().is_paused()
+    }
+
+    /// Snapshot pending interactive approval requests currently waiting on host judgment.
+    pub fn pending_approvals(&self) -> Vec<ApprovalRequest> {
+        self.monitor.pending_approvals()
+    }
+
+    /// Resolve a pending approval request by `approval_id`.
+    pub fn resolve_approval(&self, approval_id: u64, decision: ApprovalDecision) -> bool {
+        self.monitor.resolve_approval(approval_id, decision)
+    }
+
+    /// Access the underlying host [`Monitor`] for advanced telemetry/approval integration.
+    pub fn monitor(&self) -> &Arc<Monitor> {
+        &self.monitor
+    }
+
     /// Gracefully power off the guest Linux kernel and flush persistent disks.
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&self) {
+        if self.is_paused() || !self.monitor.pending_approvals().is_empty() {
+            self.state.trigger_exit(0);
+        }
         if !self.state.exited.load(Ordering::SeqCst) {
             let has_writable_disk = self.state.disks.iter().any(|d| !d.read_only);
             let mut opts = if has_writable_disk {
@@ -1706,7 +1767,7 @@ impl Vm {
             }
             self.state.trigger_exit(0);
         }
-        if let Some(h) = self.boot_thread.take() {
+        if let Some(h) = self.boot_thread.lock().unwrap().take() {
             let _ = h.join();
         }
         let drain_until = Instant::now() + Duration::from_millis(500);

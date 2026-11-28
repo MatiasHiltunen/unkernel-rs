@@ -9,6 +9,7 @@ pub mod host;
 pub mod jit;
 pub mod kwpatch;
 pub mod kwtty;
+pub mod monitor;
 pub mod net;
 pub mod sandbox;
 pub mod vsock;
@@ -20,5 +21,10 @@ pub use cache::{
 pub use host::{BootTimings, MountSpec, Vm, VmConfig};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
+pub use monitor::{
+    ApprovalCallback, ApprovalDecision, ApprovalKind, ApprovalRequest, AuditCallback, AuditEvent,
+    Monitor, MonitorConfig, PauseController, is_sensitive_path, open_audit_file,
+    terminal_approval_callback,
+};
 pub use net::NetConfig;
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};

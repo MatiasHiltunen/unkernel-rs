@@ -8,6 +8,10 @@
 //!   and multicast IPv4 targets by default unless `allow_lan = true`.
 //! - Optional `allow_hosts` domain allowlist enforced on BOTH DNS lookup and TCP connect.
 
+use crate::monitor::{
+    ApprovalKind, AuditEvent, Monitor, extract_http_request, extract_tls_sni, format_net_target,
+    now_unix_ms,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream, UdpSocket};
@@ -74,6 +78,12 @@ struct TcpKey {
 
 struct TcpConn {
     key: TcpKey,
+    domain: Option<String>,
+    opened_at: Instant,
+    bytes_tx: u64,
+    bytes_rx: u64,
+    inspected_first_tx: bool,
+    connected_ok: bool,
     irs: u32,
     rcv_nxt: u32,
     iss: u32,
@@ -107,6 +117,8 @@ struct NetInner {
     tcp: HashMap<TcpKey, Arc<Mutex<TcpConn>>>,
     /// IPs authorized via allowlisted DNS lookups (used when `allow_hosts` is non-empty).
     allowed_ips: HashSet<u32>,
+    /// Reverse-lookup cache (IPv4 -> most recently queried hostname) for readable audit logs & approvals.
+    ip_to_domain: HashMap<u32, String>,
     closed: bool,
 }
 
@@ -114,6 +126,7 @@ struct NetInner {
 pub struct NetStack {
     cfg: NetConfig,
     resolvers: Vec<SocketAddrV4>,
+    monitor: Option<Arc<Monitor>>,
     inner: Mutex<NetInner>,
     raise_irq: RaiseIrqFn,
     stop: AtomicBool,
@@ -122,7 +135,7 @@ pub struct NetStack {
 impl NetStack {
     /// Construct a `NetStack`, pre-reading host DNS resolvers from `/etc/resolv.conf`.
     pub fn new(cfg: NetConfig, raise_irq: RaiseIrqFn) -> Arc<Self> {
-        Self::new_with_resolvers(cfg, load_host_resolvers(), raise_irq)
+        Self::new_with_resolvers(cfg, load_host_resolvers(), None, raise_irq)
     }
 
     /// Construct a `NetStack` using pre-loaded DNS resolvers (allows calling `apply_landlock`
@@ -130,17 +143,20 @@ impl NetStack {
     pub fn new_with_resolvers(
         cfg: NetConfig,
         resolvers: Vec<SocketAddrV4>,
+        monitor: Option<Arc<Monitor>>,
         raise_irq: RaiseIrqFn,
     ) -> Arc<Self> {
         let stack = Arc::new(Self {
             cfg,
             resolvers,
+            monitor,
             inner: Mutex::new(NetInner {
                 guest_mac: GUEST_MAC_DEFAULT,
                 ip_id: 1,
                 rx_queue: VecDeque::new(),
                 tcp: HashMap::new(),
                 allowed_ips: HashSet::new(),
+                ip_to_domain: HashMap::new(),
                 closed: false,
             }),
             raise_irq,
@@ -225,7 +241,11 @@ impl NetStack {
     }
 
     fn is_ip_allowed(&self, ip: u32) -> bool {
-        if ip == GW_IP || (ip & MASK_IP) == NET_IP {
+        if ip == GW_IP {
+            // QEMU SLIRP convention: 10.0.2.2 aliases host 127.0.0.1 ONLY when --allow-lan is set
+            return self.cfg.allow_lan && self.cfg.allow_hosts.is_empty();
+        }
+        if (ip & MASK_IP) == NET_IP {
             return false;
         }
         let addr = Ipv4Addr::from(ip);
@@ -574,33 +594,49 @@ impl NetStack {
         let qend = i + 5;
         let name = labels.join(".");
 
-        let (rcode, addrs): (u16, Vec<Ipv4Addr>) = if !self.is_domain_allowed(&name) {
-            (5, Vec::new()) // REFUSED by domain allowlist
-        } else if qtype == 1 && qclass == 1 {
-            match resolve_a_records(&name, &self.resolvers) {
-                Ok(raw_ips) => {
-                    let filtered: Vec<Ipv4Addr> = raw_ips
-                        .into_iter()
-                        .filter(|ip| self.cfg.allow_lan || !is_non_public_ipv4(*ip))
-                        .collect();
-                    if filtered.is_empty() {
-                        (3, Vec::new()) // NXDOMAIN / filtered
-                    } else {
-                        if !self.cfg.allow_hosts.is_empty() {
+        let (rcode, addrs, decision): (u16, Vec<Ipv4Addr>, &'static str) =
+            if !self.is_domain_allowed(&name) {
+                (5, Vec::new(), "deny_allowlist") // REFUSED by domain allowlist
+            } else if qtype == 1 && qclass == 1 {
+                match resolve_a_records(&name, &self.resolvers) {
+                    Ok(raw_ips) => {
+                        let had_any = !raw_ips.is_empty();
+                        let filtered: Vec<Ipv4Addr> = raw_ips
+                            .into_iter()
+                            .filter(|ip| self.cfg.allow_lan || !is_non_public_ipv4(*ip))
+                            .collect();
+                        if filtered.is_empty() {
+                            (3, Vec::new(), if had_any { "deny_lan" } else { "nxdomain" })
+                        } else {
                             let mut inner = self.inner.lock().unwrap();
                             for ip in &filtered {
-                                inner.allowed_ips.insert(u32::from(*ip));
+                                let raw = u32::from(*ip);
+                                inner.ip_to_domain.insert(raw, name.clone());
+                                if !self.cfg.allow_hosts.is_empty() {
+                                    inner.allowed_ips.insert(raw);
+                                }
                             }
+                            (0, filtered, "allow")
                         }
-                        (0, filtered)
                     }
+                    Err(_) => (2, Vec::new(), "servfail"),
                 }
-                Err(_) => (2, Vec::new()), // SERVFAIL
-            }
-        } else {
-            // Return NOERROR with 0 answers for AAAA / other types so IPv4 fallback is immediate
-            (0, Vec::new())
-        };
+            } else {
+                // Return NOERROR with 0 answers for AAAA / other types so IPv4 fallback is immediate
+                (0, Vec::new(), "no_ipv6")
+            };
+
+        if let Some(mon) = &self.monitor
+            && (qtype == 1 || rcode == 5)
+        {
+            mon.emit(AuditEvent::NetDns {
+                ts_ms: now_unix_ms(),
+                domain: name,
+                qtype,
+                resolved_ips: addrs.iter().map(|ip| ip.to_string()).collect(),
+                decision: decision.to_string(),
+            });
+        }
 
         let mut r = Vec::with_capacity(qend + addrs.len() * 16);
         r.extend_from_slice(&q[..qend]);
@@ -681,8 +717,35 @@ impl NetStack {
                 i += olen;
             }
 
-            // Enforce SSRF / LAN block and optional domain allowlist BEFORE opening any host socket!
+            let domain = {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .ip_to_domain
+                    .get(&dst_ip)
+                    .cloned()
+            };
+
+            // Enforce SSRF / LAN block and static domain allowlist BEFORE opening any host socket!
             if !self.is_ip_allowed(dst_ip) {
+                if let Some(mon) = &self.monitor {
+                    let ip_addr = Ipv4Addr::from(dst_ip);
+                    let decision = if !self.cfg.allow_lan && is_non_public_ipv4(ip_addr)
+                        || dst_ip == GW_IP
+                        || (dst_ip & MASK_IP) == NET_IP
+                    {
+                        "deny_lan"
+                    } else {
+                        "deny_allowlist"
+                    };
+                    mon.emit(AuditEvent::NetConnect {
+                        ts_ms: now_unix_ms(),
+                        ip: ip_addr.to_string(),
+                        domain,
+                        port: dport,
+                        decision: decision.to_string(),
+                    });
+                }
                 self.send_tcp_raw(
                     dst_ip,
                     dport,
@@ -705,6 +768,12 @@ impl NetStack {
 
             let conn = Arc::new(Mutex::new(TcpConn {
                 key,
+                domain,
+                opened_at: Instant::now(),
+                bytes_tx: 0,
+                bytes_rx: 0,
+                inspected_first_tx: false,
+                connected_ok: false,
                 irs: seq,
                 rcv_nxt: seq.wrapping_add(1),
                 iss,
@@ -753,8 +822,71 @@ impl NetStack {
     }
 
     fn drive_tcp_connect(self: &Arc<Self>, conn: Arc<Mutex<TcpConn>>) {
-        let key = conn.lock().unwrap().key;
-        let addr = SocketAddrV4::new(Ipv4Addr::from(key.dst_ip), key.dst_port);
+        let (key, domain) = {
+            let c = conn.lock().unwrap();
+            (c.key, c.domain.clone())
+        };
+        let ip_addr = Ipv4Addr::from(key.dst_ip);
+
+        // Interactive approval gate (holds TCP SYN before any host socket is opened!)
+        let connect_decision = if let Some(mon) = &self.monitor
+            && mon.ask_net()
+        {
+            let (remember_key, target) =
+                format_net_target(domain.as_deref(), ip_addr, key.dst_port);
+            let decision = mon.request_approval(
+                ApprovalKind::NetConnect,
+                &remember_key,
+                target,
+                Some(format!("ip={ip_addr} port={}", key.dst_port)),
+            );
+            if !decision.is_allowed() {
+                mon.emit(AuditEvent::NetConnect {
+                    ts_ms: now_unix_ms(),
+                    ip: ip_addr.to_string(),
+                    domain: domain.clone(),
+                    port: key.dst_port,
+                    decision: "deny_user".to_string(),
+                });
+                let rcv_nxt = conn.lock().unwrap().rcv_nxt;
+                self.send_tcp_raw(
+                    key.dst_ip,
+                    key.dst_port,
+                    key.gport,
+                    0,
+                    rcv_nxt,
+                    TCP_RST | TCP_ACK,
+                    0,
+                    &[],
+                    &[],
+                );
+                self.close_conn(&conn);
+                return;
+            }
+            match decision {
+                crate::monitor::ApprovalDecision::AllowAlways => "allow_always",
+                _ => "allow_once",
+            }
+        } else {
+            "allow"
+        };
+
+        if let Some(mon) = &self.monitor {
+            mon.emit(AuditEvent::NetConnect {
+                ts_ms: now_unix_ms(),
+                ip: ip_addr.to_string(),
+                domain: domain.clone(),
+                port: key.dst_port,
+                decision: connect_decision.to_string(),
+            });
+        }
+
+        let dial_ip = if key.dst_ip == GW_IP {
+            Ipv4Addr::LOCALHOST
+        } else {
+            ip_addr
+        };
+        let addr = SocketAddrV4::new(dial_ip, key.dst_port);
         let stream = match TcpStream::connect_timeout(&addr.into(), Duration::from_secs(15)) {
             Ok(s) => s,
             Err(_) => {
@@ -786,6 +918,7 @@ impl NetStack {
                 let _ = stream.shutdown(Shutdown::Both);
                 return;
             }
+            c.connected_ok = true;
             c.stream = Some(stream);
             c.state = TcpState::SynRcvd;
             self.send_syn_ack_locked(&mut c);
@@ -823,6 +956,7 @@ impl NetStack {
                     if c.state == TcpState::Closed {
                         return;
                     }
+                    c.bytes_rx += n as u64;
                     c.sendq.extend(&buf[..n]);
                     self.flush_locked(&mut c);
                 }
@@ -1092,8 +1226,41 @@ impl NetStack {
         }
 
         if let Some((mut s, data, fin)) = to_write {
-            if !data.is_empty() && s.write_all(&data).is_err() {
-                should_close = true;
+            if !data.is_empty() {
+                // Track tx bytes and inspect first outbound packet for TLS SNI / HTTP request line
+                let inspect = {
+                    let mut c = conn.lock().unwrap();
+                    c.bytes_tx += data.len() as u64;
+                    if !c.inspected_first_tx {
+                        c.inspected_first_tx = true;
+                        Some((c.key.dst_ip, c.key.dst_port))
+                    } else {
+                        None
+                    }
+                };
+                if let (Some((dst_ip, dst_port)), Some(mon)) = (inspect, &self.monitor) {
+                    let ip_s = Ipv4Addr::from(dst_ip).to_string();
+                    if let Some(sni) = extract_tls_sni(&data) {
+                        mon.emit(AuditEvent::NetTlsSni {
+                            ts_ms: now_unix_ms(),
+                            ip: ip_s,
+                            port: dst_port,
+                            sni,
+                        });
+                    } else if let Some((method, path, host)) = extract_http_request(&data) {
+                        mon.emit(AuditEvent::NetHttp {
+                            ts_ms: now_unix_ms(),
+                            ip: ip_s,
+                            port: dst_port,
+                            method,
+                            path,
+                            host,
+                        });
+                    }
+                }
+                if s.write_all(&data).is_err() {
+                    should_close = true;
+                }
             }
             if fin {
                 let _ = s.shutdown(Shutdown::Write);
@@ -1167,7 +1334,7 @@ impl NetStack {
     }
 
     fn close_conn(&self, conn: &Arc<Mutex<TcpConn>>) {
-        let key = {
+        let summary = {
             let mut c = conn.lock().unwrap();
             if c.state == TcpState::Closed {
                 return;
@@ -1177,9 +1344,28 @@ impl NetStack {
             if let Some(s) = c.stream.take() {
                 let _ = s.shutdown(Shutdown::Both);
             }
-            c.key
+            (
+                c.key,
+                c.domain.clone(),
+                c.connected_ok,
+                c.bytes_tx,
+                c.bytes_rx,
+                c.opened_at.elapsed().as_millis() as u64,
+            )
         };
+        let (key, domain, connected_ok, bytes_tx, bytes_rx, duration_ms) = summary;
         self.inner.lock().unwrap().tcp.remove(&key);
+        if connected_ok && let Some(mon) = &self.monitor {
+            mon.emit(AuditEvent::NetClose {
+                ts_ms: now_unix_ms(),
+                ip: Ipv4Addr::from(key.dst_ip).to_string(),
+                domain,
+                port: key.dst_port,
+                bytes_tx,
+                bytes_rx,
+                duration_ms,
+            });
+        }
     }
 }
 

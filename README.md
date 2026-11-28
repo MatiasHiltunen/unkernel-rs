@@ -2,16 +2,17 @@
 
 Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) (**Linux 7.x compiled to WebAssembly**) directly on **`wasmtime`** — with **zero Node.js, zero V8, zero JSPI, zero Docker, and zero `/dev/kvm`**.
 
-> **Status:** Early local v0.1 prototype pinned to `unkernel v0.2.0-261127-3b71fa5` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`).
+> **Status:** Pinned to `unkernel v0.2.0-261127-3b71fa5` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`).
 
 ## Highlights
 
 - **Single native binary (~15 MiB):** Boots an unmodified Linux 7.3.4+ kernel and Alpine `aarch64` rootfs with no Node.js runtime or hypervisor privileges.
 - **Zero-Node bootstrap:** Native Rust `KWP1` kernel patch unpacker ([`src/kwpatch.rs`](src/kwpatch.rs)), pinned HTTPS artifact fetch with SHA-256 verification ([`src/cache.rs`](src/cache.rs)), and version-keyed `.cwasm` AOT precompilation cache (**~5 ms** cached load).
-- **Structured `exec`, interactive PTY, and NDJSON daemon:** Full host virtio-vsock bridge ([`src/vsock.rs`](src/vsock.rs)) speaking `kwtty` ([`src/kwtty.rs`](src/kwtty.rs)) for separated stdout/stderr/exit codes, fake-root (`uid=0`), interactive shells, and a long-lived `serve` mode for AI coding agents.
+- **Structured `exec`, interactive PTY, and concurrent NDJSON daemon:** Full host virtio-vsock bridge ([`src/vsock.rs`](src/vsock.rs)) speaking `kwtty` ([`src/kwtty.rs`](src/kwtty.rs)) for separated stdout/stderr/exit codes, fake-root (`uid=0`), interactive shells, and a concurrent `serve` mode for AI coding agents (`nono-agent`, Go/Python/Node controllers).
+- **Untamperable host-side telemetry, whole-VM freeze/resume & interactive approvals:** Observe and gate network (`net.dns`, `net.connect`, TLS `ClientHello` SNI `net.tls_sni`, HTTP request line `net.http`, `net.close`) and 9P filesystem activity (`fs.op` with automatic credential/secret detection for `.env`, `.npmrc`, `.ssh/*`, `.aws/*`, `.kube/*`, etc.) directly from the host Rust runtime — invisible and untamperable even by guest `root`. Hold suspicious TCP `SYN`s or file operations with `--ask-net`, `--ask-fs-write`, `--ask-sensitive`, and optionally freeze the entire guest Linux VM + monotonic clock with `--freeze-on-ask` until approved (`allow_once`, `allow_always`, `deny_once`, `deny_always`) ([`src/monitor.rs`](src/monitor.rs)).
 - **Scoped 9P2000.L host mounts:** Mount host directories into the guest (`--mount ./work:/workspace[:ro]`) with strict canonical root confinement (blocks `..` and symlink escapes outside the mount) and `EROFS` enforcement ([`src/fs9p.rs`](src/fs9p.rs)).
 - **Persistent ext4 disks & golden COW snapshots (`--disk`):** Auto-unpacks the bundled 4 GiB sparse ext4 overlay template (`unkernel.datadisk` / `KWSPARS1`) so `apk add` / `apt-get install` persist across restarts, or boot immutable golden images with `--disk-snapshot` in-memory COW ([`src/disk.rs`](src/disk.rs)).
-- **Opt-in user-space NAT networking (`--net`):** Air-gapped by default. When `--net` is passed, provides ARP/DHCP/ICMP/DNS/TCP NAT (`10.0.2.15/24`) over host sockets with **SSRF/LAN protection** (blocks loopback & RFC1918/homelab ranges by default unless `--allow-lan`) and optional **`--allow-host <domain>`** allowlisting enforced on both DNS and TCP ([`src/net.rs`](src/net.rs)).
+- **Opt-in user-space NAT networking (`--net`):** Air-gapped by default. When `--net` is passed, provides ARP/DHCP/ICMP/DNS/TCP NAT (`10.0.2.15/24`) over host sockets with **SSRF/LAN protection** (blocks loopback & RFC1918/homelab ranges by default unless `--allow-lan`, which also maps `10.0.2.2` to host `127.0.0.1` via QEMU SLIRP convention) and optional **`--allow-host <domain>`** allowlisting enforced on both DNS and TCP ([`src/net.rs`](src/net.rs)).
 - **Cranelift guest JIT (`kw_host_jit_*`):** Compiles guest-emitted `aarch64` basic-block Wasm modules via Cranelift and syncs `__indirect_function_table` slots across per-task `Store`s via a lock-free atomic `jit_epoch` check ([`src/jit.rs`](src/jit.rs)).
 - **Defense-in-depth sandboxing:** Air-gapped by default (no network or host FS imports exposed), `wasmtime` `StoreLimits` + `epoch_interruption` hard VM timeouts, and optional outer Linux **Landlock (ABI v1–v4) + `PR_SET_NO_NEW_PRIVS`** self-sandboxing blocking all host paths outside explicit mounts and blocking host TCP bind (and connect when air-gapped) on ABI v4+ ([`src/sandbox.rs`](src/sandbox.rs)).
 
@@ -109,13 +110,69 @@ fn main() -> wasmtime::Result<()> {
     cfg.vm_timeout = Some(Duration::from_secs(10));
     cfg.mounts.push(MountSpec::parse("./work:/workspace:ro")?);
 
-    let mut vm = Vm::boot(cfg)?;
+    let vm = Vm::boot(cfg)?;
     let res = vm.exec(&ExecOptions::shell("uname -sr && ls /workspace"))?;
     println!("exit={:?}\n{}", res.exit_code, res.stdout_lossy());
     vm.shutdown();
     Ok(())
 }
 ```
+
+---
+
+## Host-Side Monitoring, Freeze/Resume & Interactive Approvals
+
+Because all host networking (`src/net.rs`), host directory access (`src/fs9p.rs`), and CPU scheduling (`src/host.rs`) cross the Wasmtime host boundary, `unkernel-rs` can observe, freeze, and gate suspicious behavior from **outside** the guest Linux kernel — useful both for supervising AI coding agents and for analyzing untrusted packages / supply-chain threats (e.g. Shai-Hulud credential harvesters scanning `.env` / `.npmrc` and phoning home):
+
+### CLI Audit & Interactive Approval Mode (`exec`)
+
+```bash
+# Stream JSONL audit events (stderr) + write to a Landlock-preopened log file,
+# pausing & freezing the entire VM before any outbound TCP connect, 9P write,
+# or sensitive credential read (.env, .npmrc, .ssh/*, .aws/*, .kube/*, *.pem, ...)
+./target/release/unkernel-rs exec --sandbox \
+  -m ./untrusted-repo:/workspace:rw \
+  --audit --audit-file ./audit.jsonl \
+  --ask-net --ask-fs-write --ask-sensitive --freeze-on-ask \
+  -- sh -c 'cat /workspace/.env; wget -qO- https://example.com'
+```
+
+When an approval gate fires in `exec` mode, `unkernel-rs` prompts directly on `/dev/tty` (pre-opened before Landlock):
+
+```text
+[SANDBOX APPROVAL #1] FsSensitiveRead: /workspace/.env (sensitive_read)
+  [a]llow once / [A]llow always / [d]eny once / [D]eny always >
+```
+
+- On **network deny**, the host immediately injects a TCP `RST` to the guest **before** any host `TcpStream` is ever opened (zero packets leave the machine).
+- On **filesystem deny**, the 9P server returns `EACCES` before touching the host file (covering `open` with `O_RDONLY`/`O_RDWR`, `create`, `write`, `unlink`, `rename` bypass attempts, `truncate`, and `chmod`).
+- With **`--freeze-on-ask`**, `wasmtime` epoch interruption halts every guest kernel task and pauses guest monotonic time (`/proc/uptime`, timers) until you decide.
+
+### Concurrent NDJSON `serve` Protocol (for AI Agents & External Controllers)
+
+Start `serve` with `--audit` and any `--ask-*` flags:
+
+```bash
+./target/release/unkernel-rs serve --sandbox --audit \
+  --ask-net --ask-fs-write --ask-sensitive --freeze-on-ask \
+  -m ./work:/workspace:rw
+```
+
+While commands execute asynchronously in worker threads, `serve` streams real-time audit events on `stdout` (`{"event":"..."}`) and accepts immediate control messages on `stdin`:
+
+| Direction | Message Example | Purpose |
+| --- | --- | --- |
+| Host → Controller | `{"event":"approval.required","approval_id":1,"kind":"fs_sensitive_read","target":"/workspace/.env",...}` | Operation paused awaiting judgment |
+| Host → Controller | `{"event":"vm.paused","ts_ms":...,"reason":"approval #1: /workspace/.env"}` | Whole VM frozen via epoch interruption |
+| Host → Controller | `{"event":"net.tls_sni","ip":"...","port":443,"sni":"registry.npmjs.org"}` | Extracted TLS ClientHello SNI |
+| Host → Controller | `{"event":"net.http","ip":"...","port":80,"method":"POST","path":"/exfil","host":"..."}` | Extracted plaintext HTTP request line |
+| Controller → Host | `{"id":"a1","approve":1,"decision":"deny_once"}` | Resolve approval (`allow_once` \| `allow_always` \| `deny_once` \| `deny_always`) |
+| Controller → Host | `{"id":"p1","pause":true}` / `{"id":"p2","resume":true}` | Manually freeze / resume entire guest VM & clock |
+| Controller → Host | `{"id":"q1","pending":true}` | List currently waiting approval requests |
+| Controller → Host | `{"id":1,"cmd":"npm test","cwd":"/workspace"}` | Execute command inside sandbox |
+| Controller → Host | `{"shutdown":true}` | Cleanly flush disks and power off |
+
+The same controls are exposed directly on the Rust [`Vm`](src/host.rs) struct via `vm.pause()`, `vm.resume()`, `vm.is_paused()`, `vm.pending_approvals()`, `vm.resolve_approval(...)`, and [`MonitorConfig`](src/monitor.rs).
 
 ---
 
@@ -149,7 +206,7 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 cargo test --release
 ```
 
-Tests verify native `kwpatch` SHA-256 identity, `exec` stdout/stderr/stdin/env/cwd/exit-code, fake-root + air-gap isolation, 9P2000.L read-write/read-only mounts + symlink escape blocking, persistent sparse ext4 disks + immutable `--disk-snapshot` COW overlays, user-space NAT DHCP/ICMP + SSRF/LAN blocking + `--allow-host` domain refusal, Cranelift guest JIT block compilation, Wasmtime epoch hard timeout on infinite loops, and Linux Landlock ABI v4 NDJSON `serve` mode.
+Tests verify native `kwpatch` SHA-256 identity, `exec` stdout/stderr/stdin/env/cwd/exit-code, fake-root + air-gap isolation, 9P2000.L read-write/read-only mounts + symlink escape blocking, persistent sparse ext4 disks + immutable `--disk-snapshot` COW overlays, user-space NAT DHCP/ICMP + SSRF/LAN blocking + `--allow-host` domain refusal, Cranelift guest JIT block compilation, Wasmtime epoch hard timeout on infinite loops, Linux Landlock ABI v4 NDJSON `serve` mode, host-side audit telemetry (TLS SNI, HTTP request line, sensitive credential detection), whole-VM freeze/resume with frozen guest monotonic clock, and interactive approve/deny gates across both Rust API and concurrent NDJSON `serve`.
 
 ---
 
