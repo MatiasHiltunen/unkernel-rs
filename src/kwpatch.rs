@@ -1,0 +1,618 @@
+//! Native Rust parser for `unkernel.wasm` bundle custom sections and `KWP1` kernel patches
+//! (`unkernel.kernel.smp.kwpatch`), eliminating any Node.js build/unpack dependency.
+
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use wasmtime::{Result, bail, format_err};
+
+const BUNDLE_PREFIX: &str = "unkernel.";
+
+/// Parsed metadata and unpacked SMP Wasm module extracted from an `unkernel.wasm` bundle.
+#[derive(Debug, Clone)]
+pub struct UnpackedBundle {
+    pub smp_wasm: Vec<u8>,
+    pub initrd: Vec<u8>,
+    pub cmdline: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Section {
+    id: u8,
+    start: usize,
+    payload: usize,
+    end: usize,
+}
+
+fn parse_sections(wasm: &[u8]) -> Result<Vec<Section>> {
+    if wasm.len() < 8 || &wasm[0..4] != b"\0asm" {
+        bail!("invalid wasm header");
+    }
+    let mut p = 8usize;
+    let mut out = Vec::new();
+    while p < wasm.len() {
+        let start = p;
+        let id = wasm[p];
+        p += 1;
+        let size = read_uleb_slice(wasm, &mut p)?;
+        let end = p.checked_add(size).ok_or_else(|| format_err!("section size overflow"))?;
+        if end > wasm.len() {
+            bail!("truncated wasm section {id}");
+        }
+        out.push(Section { id, start, payload: p, end });
+        p = end;
+    }
+    Ok(out)
+}
+
+fn read_uleb_slice(buf: &[u8], p: &mut usize) -> Result<usize> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *p >= buf.len() {
+            bail!("truncated uleb128");
+        }
+        let b = buf[*p];
+        *p += 1;
+        v |= ((b & 0x7f) as u64) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 64 {
+            bail!("uleb128 overflow");
+        }
+    }
+    Ok(v as usize)
+}
+
+fn read_uleb_u64(buf: &[u8], p: &mut usize) -> Result<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *p >= buf.len() {
+            bail!("truncated uleb128");
+        }
+        let b = buf[*p];
+        *p += 1;
+        v |= ((b & 0x7f) as u64) << shift;
+        if (b & 0x80) == 0 {
+            break;
+        }
+        shift += 7;
+        if shift >= 64 {
+            bail!("uleb128 overflow");
+        }
+    }
+    Ok(v)
+}
+
+fn read_sleb_i128(buf: &[u8], p: &mut usize) -> Result<i128> {
+    let mut v = 0i128;
+    let mut shift = 0u32;
+    loop {
+        if *p >= buf.len() {
+            bail!("truncated sleb128");
+        }
+        let b = buf[*p];
+        *p += 1;
+        v |= ((b & 0x7f) as i128) << shift;
+        shift += 7;
+        if (b & 0x80) == 0 {
+            if (b & 0x40) != 0 && shift < 128 {
+                v |= !0i128 << shift;
+            }
+            break;
+        }
+        if shift >= 120 {
+            bail!("sleb128 overflow");
+        }
+    }
+    Ok(v)
+}
+
+fn write_uleb(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn write_sleb(out: &mut Vec<u8>, mut v: i128) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+        if done {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+fn parse_custom_name(wasm: &[u8], payload: usize, end: usize) -> Result<(&str, usize)> {
+    let mut p = payload;
+    let len = read_uleb_slice(wasm, &mut p)?;
+    if p + len > end {
+        bail!("kernel bundle: bad custom section name");
+    }
+    let name = std::str::from_utf8(&wasm[p..p + len])
+        .map_err(|_| format_err!("kernel bundle: invalid utf-8 custom section name"))?;
+    Ok((name, p + len))
+}
+
+/// Extract all custom sections from a Wasm module.
+pub fn parse_custom_sections(wasm: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
+    let mut out = HashMap::new();
+    for s in parse_sections(wasm)? {
+        if s.id == 0 {
+            if let Ok((name, data)) = parse_custom_name(wasm, s.payload, s.end) {
+                out.insert(name.to_string(), wasm[data..s.end].to_vec());
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct Reader<'a> {
+    u8: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(u8: &'a [u8]) -> Self {
+        Self { u8, p: 0 }
+    }
+
+    fn uleb(&mut self) -> Result<u64> {
+        read_uleb_u64(self.u8, &mut self.p)
+    }
+
+    fn zig(&mut self) -> Result<i64> {
+        let v = self.uleb()?;
+        if (v & 1) != 0 {
+            Ok(-(((v >> 1) as i64) + 1))
+        } else {
+            Ok((v >> 1) as i64)
+        }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.p + n > self.u8.len() {
+            bail!("kernel patch: truncated");
+        }
+        let s = &self.u8[self.p..self.p + n];
+        self.p += n;
+        Ok(s)
+    }
+}
+
+struct Remap {
+    funcs: Vec<i32>,
+    globals: Vec<i32>,
+    types: Vec<i32>,
+    data: Vec<(i64, i64, i64)>, // (start, end, delta)
+}
+
+fn decode_remap(r: &mut Reader<'_>) -> Result<Remap> {
+    let mut read_map = || -> Result<Vec<i32>> {
+        let n = r.uleb()? as usize;
+        let mut m = Vec::with_capacity(n);
+        let mut prev: i64 = -1;
+        for _ in 0..n {
+            prev = prev + 1 + r.zig()?;
+            m.push(prev as i32);
+        }
+        Ok(m)
+    };
+    let funcs = read_map()?;
+    let globals = read_map()?;
+    let types = read_map()?;
+    let nd = r.uleb()? as usize;
+    let mut data = Vec::with_capacity(nd);
+    let mut at: i64 = 0;
+    for _ in 0..nd {
+        at += r.uleb()? as i64;
+        let start = at;
+        at += r.uleb()? as i64;
+        let end = at;
+        let delta = r.zig()?;
+        data.push((start, end, delta));
+    }
+    Ok(Remap { funcs, globals, types, data })
+}
+
+fn map_data(data: &[(i64, i64, i64)], v: i64) -> i64 {
+    let mut lo: isize = 0;
+    let mut hi: isize = data.len() as isize - 1;
+    while lo <= hi {
+        let mid = ((lo + hi) >> 1) as usize;
+        let (start, end, delta) = data[mid];
+        if v < start {
+            hi = mid as isize - 1;
+        } else if v >= end {
+            lo = mid as isize + 1;
+        } else {
+            return v + delta;
+        }
+    }
+    v
+}
+
+#[derive(Clone, Copy)]
+enum ImmKind {
+    Func,
+    Global,
+    Type,
+    BlockType,
+    Offset,
+    Const32,
+    Const64,
+}
+
+fn walk_body<F>(w: &[u8], mut p: usize, end: usize, mut imm: F) -> Result<()>
+where
+    F: FnMut(ImmKind, i128, usize, usize),
+{
+    let nl = read_uleb_slice(w, &mut p)?;
+    for _ in 0..nl {
+        let _ = read_uleb_slice(w, &mut p)?;
+        p += 1;
+    }
+    while p < end {
+        let op = w[p];
+        p += 1;
+        if op <= 1
+            || op == 5
+            || op == 11
+            || op == 15
+            || op == 26
+            || op == 27
+            || (69..=196).contains(&op)
+            || op == 209
+        {
+            continue;
+        }
+        match op {
+            2..=4 => {
+                let b = w[p];
+                if b == 64 || (111..=127).contains(&b) {
+                    p += 1;
+                } else {
+                    let s = p;
+                    let v = read_sleb_i128(w, &mut p)?;
+                    imm(ImmKind::BlockType, v, s, p);
+                }
+            }
+            12 | 13 | 32 | 33 | 34 | 37 | 38 => {
+                let _ = read_uleb_u64(w, &mut p)?;
+            }
+            14 => {
+                let n = read_uleb_slice(w, &mut p)?;
+                for _ in 0..=n {
+                    let _ = read_uleb_u64(w, &mut p)?;
+                }
+            }
+            16 | 18 | 210 => {
+                let s = p;
+                let v = read_uleb_u64(w, &mut p)? as i128;
+                imm(ImmKind::Func, v, s, p);
+            }
+            17 | 19 => {
+                let s = p;
+                let v = read_uleb_u64(w, &mut p)? as i128;
+                imm(ImmKind::Type, v, s, p);
+                let _ = read_uleb_u64(w, &mut p)?;
+            }
+            28 => {
+                let n = read_uleb_slice(w, &mut p)?;
+                p += n;
+            }
+            35 | 36 => {
+                let s = p;
+                let v = read_uleb_u64(w, &mut p)? as i128;
+                imm(ImmKind::Global, v, s, p);
+            }
+            63 | 64 => {
+                let _ = read_uleb_u64(w, &mut p)?;
+            }
+            65 => {
+                let s = p;
+                let v = read_sleb_i128(w, &mut p)?;
+                imm(ImmKind::Const32, v, s, p);
+            }
+            66 => {
+                let s = p;
+                let v = read_sleb_i128(w, &mut p)?;
+                imm(ImmKind::Const64, v, s, p);
+            }
+            67 => p += 4,
+            68 => p += 8,
+            208 => p += 1,
+            252 => {
+                let sub = read_uleb_u64(w, &mut p)?;
+                if sub <= 7 {
+                    // no immediates
+                } else if matches!(sub, 9 | 11 | 13 | 15 | 16 | 17) {
+                    let _ = read_uleb_u64(w, &mut p)?;
+                } else if matches!(sub, 8 | 10 | 12 | 14) {
+                    let _ = read_uleb_u64(w, &mut p)?;
+                    let _ = read_uleb_u64(w, &mut p)?;
+                } else {
+                    bail!("kremap: unknown opcode 0xfc {sub}");
+                }
+            }
+            254 => {
+                if read_uleb_u64(w, &mut p)? == 3 {
+                    p += 1;
+                } else {
+                    if (read_uleb_u64(w, &mut p)? & 64) != 0 {
+                        let _ = read_uleb_u64(w, &mut p)?;
+                    }
+                    let s = p;
+                    let v = read_uleb_u64(w, &mut p)? as i128;
+                    imm(ImmKind::Offset, v, s, p);
+                }
+            }
+            40..=62 => {
+                if (read_uleb_u64(w, &mut p)? & 64) != 0 {
+                    let _ = read_uleb_u64(w, &mut p)?;
+                }
+                let s = p;
+                let v = read_uleb_u64(w, &mut p)? as i128;
+                imm(ImmKind::Offset, v, s, p);
+            }
+            _ => bail!("kremap: unknown opcode 0x{op:02x} at {}", p - 1),
+        }
+    }
+    Ok(())
+}
+
+fn apply_remap(base: &[u8], m: &Remap) -> Result<Vec<u8>> {
+    let sections = parse_sections(base)?;
+    let Some(code) = sections.into_iter().find(|s| s.id == 10) else {
+        return Ok(base.to_vec());
+    };
+    let mut p = code.payload;
+    let n = read_uleb_slice(base, &mut p)?;
+    let mut body = Vec::with_capacity((code.end - code.payload) + 65536);
+    write_uleb(&mut body, n as u64);
+    let mut fn_buf = Vec::with_capacity(65536);
+    let has_data = !m.data.is_empty();
+    let map_idx = |t: &[i32], v: i128| -> i128 {
+        if v >= 0 && (v as usize) < t.len() {
+            t[v as usize] as i128
+        } else {
+            v
+        }
+    };
+
+    for _ in 0..n {
+        let size = read_uleb_slice(base, &mut p)?;
+        let start = p;
+        let end = p + size;
+        fn_buf.clear();
+        let mut last = start;
+
+        walk_body(base, start, end, |kind, v, s, e| {
+            let nv = match kind {
+                ImmKind::Func => map_idx(&m.funcs, v),
+                ImmKind::Global => map_idx(&m.globals, v),
+                ImmKind::Type | ImmKind::BlockType => map_idx(&m.types, v),
+                ImmKind::Offset => {
+                    if !has_data {
+                        return;
+                    }
+                    map_data(&m.data, v as i64) as i128
+                }
+                ImmKind::Const32 | ImmKind::Const64 => {
+                    if !has_data || v <= 0 || v > u32::MAX as i128 {
+                        return;
+                    }
+                    map_data(&m.data, v as i64) as i128
+                }
+            };
+            if nv == v {
+                return;
+            }
+            fn_buf.extend_from_slice(&base[last..s]);
+            match kind {
+                ImmKind::Const32 | ImmKind::Const64 | ImmKind::BlockType => {
+                    write_sleb(&mut fn_buf, nv);
+                }
+                _ => write_uleb(&mut fn_buf, nv as u64),
+            }
+            last = e;
+        })?;
+
+        fn_buf.extend_from_slice(&base[last..end]);
+        write_uleb(&mut body, fn_buf.len() as u64);
+        body.extend_from_slice(&fn_buf);
+        p = end;
+    }
+
+    let mut out = Vec::with_capacity(base.len() + body.len().saturating_sub(code.end - code.payload) + 16);
+    out.extend_from_slice(&base[0..code.start]);
+    out.push(10);
+    write_uleb(&mut out, body.len() as u64);
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&base[code.end..]);
+    Ok(out)
+}
+
+fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>> {
+    let mut r = Reader::new(patch);
+    let magic = r.take(4)?;
+    if magic != b"KWP1" {
+        bail!("kernel patch: not a KWP1 patch");
+    }
+    let remap_flag = (r.uleb()? & 1) != 0;
+    let base_len = r.uleb()? as usize;
+    let target_len = r.uleb()? as usize;
+    let base_sha256 = r.take(32)?;
+    let target_sha256 = r.take(32)?;
+
+    if base.len() != base_len {
+        bail!(
+            "kernel patch: base length {} != expected {}",
+            base.len(),
+            base_len
+        );
+    }
+    if verify {
+        let got = Sha256::digest(base);
+        if got.as_slice() != base_sha256 {
+            bail!("kernel patch: base SHA-256 mismatch");
+        }
+    }
+
+    let remapped;
+    let src: &[u8] = if remap_flag {
+        let remap = decode_remap(&mut r)?;
+        remapped = apply_remap(base, &remap)?;
+        &remapped
+    } else {
+        base
+    };
+
+    let n = r.uleb()? as usize;
+    let mut ctrl = Vec::with_capacity(n);
+    let mut add_total = 0usize;
+    for _ in 0..n {
+        let add = r.uleb()? as usize;
+        let copy = r.uleb()? as usize;
+        let seek = r.zig()?;
+        add_total = add_total.checked_add(add).ok_or_else(|| format_err!("add_total overflow"))?;
+        ctrl.push((add, copy, seek));
+    }
+
+    let mut diff = vec![0u8; add_total];
+    let mut i = 0usize;
+    while i < add_total {
+        i += r.uleb()? as usize;
+        let lit = r.uleb()? as usize;
+        if i + lit > add_total {
+            bail!("kernel patch: corrupt difference bytes");
+        }
+        diff[i..i + lit].copy_from_slice(r.take(lit)?);
+        i += lit;
+    }
+
+    let extra = &r.u8[r.p..];
+    let mut out = vec![0u8; target_len];
+    let mut o = 0usize;
+    let mut op: isize = 0;
+    let mut dp = 0usize;
+    let mut ep = 0usize;
+
+    for (add, copy, seek) in ctrl {
+        if o + add + copy > out.len() || op < 0 || (op as usize) + add > src.len() || ep + copy > extra.len() {
+            bail!("kernel patch: corrupt control tuple");
+        }
+        let opu = op as usize;
+        for k in 0..add {
+            out[o + k] = src[opu + k].wrapping_add(diff[dp + k]);
+        }
+        o += add;
+        op += add as isize;
+        dp += add;
+        out[o..o + copy].copy_from_slice(&extra[ep..ep + copy]);
+        o += copy;
+        ep += copy;
+        op += seek as isize;
+    }
+
+    if o != out.len() {
+        bail!("kernel patch: short output ({o} != {})", out.len());
+    }
+    if verify {
+        let got = Sha256::digest(&out);
+        if got.as_slice() != target_sha256 {
+            bail!("kernel patch: output SHA-256 mismatch");
+        }
+    }
+    Ok(out)
+}
+
+/// Unpack the SMP Wasm kernel (`unkernel.kernel.smp.kwpatch`), initrd, and cmdline directly
+/// from an unmodified `unkernel.wasm` bundle.
+pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
+    let sections = parse_sections(bundle)?;
+    let mut base_kernel = Vec::with_capacity(bundle.len());
+    base_kernel.extend_from_slice(&bundle[0..8]);
+
+    let mut extra_sections: Vec<&[u8]> = Vec::new();
+    let mut smp_patch: Option<&[u8]> = None;
+    let mut initrd = Vec::new();
+    let mut cmdline = "console=hvc0 rdinit=/init".to_string();
+
+    for s in sections {
+        if s.id == 0 {
+            let (name, data) = parse_custom_name(bundle, s.payload, s.end)?;
+            if name == "unkernel.kernel.smp.kwpatch" {
+                smp_patch = Some(&bundle[data..s.end]);
+                continue;
+            }
+            if name == "unkernel.initrd" {
+                initrd = bundle[data..s.end].to_vec();
+            } else if name == "unkernel.cmdline" {
+                if let Ok(text) = std::str::from_utf8(&bundle[data..s.end]) {
+                    cmdline = text.to_string();
+                }
+            }
+            if name.starts_with(BUNDLE_PREFIX) {
+                extra_sections.push(&bundle[s.start..s.end]);
+                continue;
+            }
+        }
+        base_kernel.extend_from_slice(&bundle[s.start..s.end]);
+    }
+
+    let patch = smp_patch.ok_or_else(|| {
+        format_err!("bundle is missing custom section 'unkernel.kernel.smp.kwpatch'")
+    })?;
+    let mut smp_wasm = apply_kernel_patch(&base_kernel, patch, true)?;
+    for sec in extra_sections {
+        smp_wasm.extend_from_slice(sec);
+    }
+
+    Ok(UnpackedBundle { smp_wasm, initrd, cmdline })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::{DEFAULT_SMP_SHA256, DEFAULT_UNKERNEL_VERSION, default_cache_dir};
+
+    #[test]
+    fn rejects_invalid_wasm_header() {
+        assert!(unpack_smp_bundle(b"not-wasm").is_err());
+    }
+
+    #[test]
+    fn unpack_cached_unkernel_bundle_matches_pinned_smp_sha256() {
+        let bundle_path = default_cache_dir()
+            .join(format!("v{DEFAULT_UNKERNEL_VERSION}"))
+            .join("unkernel.wasm");
+        if !bundle_path.exists() {
+            return;
+        }
+        let bundle = std::fs::read(&bundle_path).expect("read cached unkernel.wasm");
+        let unpacked = unpack_smp_bundle(&bundle).expect("unpack_smp_bundle");
+        let hex: String = Sha256::digest(&unpacked.smp_wasm)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(hex, DEFAULT_SMP_SHA256);
+        assert!(!unpacked.initrd.is_empty());
+        assert!(unpacked.cmdline.contains("console=hvc0"));
+    }
+}
+

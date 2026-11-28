@@ -1,0 +1,1046 @@
+//! Scoped host directory **9P2000.L** server over virtio-vsock port `564`.
+//!
+//! Exports host directories to the Linux guest via `/usr/bin/kwbox 9p <export> <guest_path> [ro]`
+//! with strict canonical path confinement (blocking `..` escapes and symlink escapes outside the
+//! mounted directory) and strict `EROFS` enforcement on read-only mounts.
+
+use crate::kwtty::{ExecOptions, exec_subprocess};
+use crate::vsock::{VsockHost, VsockStream};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use wasmtime::{Result, bail, format_err};
+
+pub const P9_VSOCK_PORT: u32 = 564;
+const P9_VERSION: &str = "9P2000.L";
+const DEFAULT_MSIZE: u32 = 131_072;
+const HDR_LEN: usize = 7;
+
+// 9P2000.L message types
+const RLERROR: u8 = 7;
+const TSTATFS: u8 = 8;
+const TLOPEN: u8 = 12;
+const TLCREATE: u8 = 14;
+const TSYMLINK: u8 = 16;
+const TMKNOD: u8 = 18;
+const TRENAME: u8 = 20;
+const TREADLINK: u8 = 22;
+const TGETATTR: u8 = 24;
+const TSETATTR: u8 = 26;
+const TXATTRWALK: u8 = 30;
+const TXATTRCREATE: u8 = 32;
+const TREADDIR: u8 = 40;
+const TFSYNC: u8 = 50;
+const TLOCK: u8 = 52;
+const TGETLOCK: u8 = 54;
+const TLINK: u8 = 70;
+const TMKDIR: u8 = 72;
+const TRENAMEAT: u8 = 74;
+const TUNLINKAT: u8 = 76;
+const TVERSION: u8 = 100;
+const TAUTH: u8 = 102;
+const TATTACH: u8 = 104;
+const TFLUSH: u8 = 108;
+const TWALK: u8 = 110;
+const TREAD: u8 = 116;
+const TWRITE: u8 = 118;
+const TCLUNK: u8 = 120;
+const TREMOVE: u8 = 122;
+
+const QTDIR: u8 = 0x80;
+const QTSYMLINK: u8 = 0x02;
+const QTFILE: u8 = 0x00;
+
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+
+const DT_DIR: u8 = 4;
+const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
+
+const AT_REMOVEDIR: u32 = 0x200;
+const O_ACCMODE: u32 = 0x3;
+const O_EXCL: u32 = 0x80;
+const O_TRUNC: u32 = 0x200;
+const O_APPEND: u32 = 0x400;
+
+const P9_STATS_BASIC: u64 = 0x07ff;
+const V9FS_MAGIC: u32 = 0x0102_1997;
+
+// Linux errno values
+const EPERM: u32 = 1;
+const ENOENT: u32 = 2;
+const EIO: u32 = 5;
+const EBADF: u32 = 9;
+const EACCES: u32 = 13;
+const EBUSY: u32 = 16;
+const EEXIST: u32 = 17;
+const ENOTDIR: u32 = 20;
+const EISDIR: u32 = 21;
+const EINVAL: u32 = 22;
+const EROFS: u32 = 30;
+const ENOTEMPTY: u32 = 39;
+const EPROTO: u32 = 71;
+const EOPNOTSUPP: u32 = 95;
+
+/// Host directory export registered with the 9P server.
+#[derive(Debug, Clone)]
+pub struct ExportSpec {
+    pub name: String,
+    pub host_root: PathBuf,
+    pub read_only: bool,
+}
+
+/// Manages the port-564 9P2000.L listener and active exports.
+pub struct P9Server {
+    exports: Mutex<HashMap<String, Arc<ExportSpec>>>,
+    next_id: Mutex<u32>,
+}
+
+impl P9Server {
+    pub fn attach(vsock: &Arc<VsockHost>) -> Arc<Self> {
+        let server = Arc::new(Self {
+            exports: Mutex::new(HashMap::new()),
+            next_id: Mutex::new(0),
+        });
+        let srv = server.clone();
+        vsock.listen(P9_VSOCK_PORT, move |stream| {
+            srv.serve_connection(stream);
+        });
+        server
+    }
+
+    pub fn add_export(&self, host_dir: &Path, read_only: bool) -> Result<Arc<ExportSpec>> {
+        let canonical = fs::canonicalize(host_dir)
+            .map_err(|e| format_err!("mount host dir {}: {e}", host_dir.display()))?;
+        if !canonical.is_dir() {
+            bail!("mount host path {} is not a directory", canonical.display());
+        }
+        let mut id = self.next_id.lock().unwrap();
+        let name = format!("m{}", *id);
+        *id += 1;
+        let spec = Arc::new(ExportSpec {
+            name: name.clone(),
+            host_root: canonical,
+            read_only,
+        });
+        self.exports.lock().unwrap().insert(name, spec.clone());
+        Ok(spec)
+    }
+
+    /// Mount `host_dir` inside the guest at `guest_path` by registering the 9p export and
+    /// running `/usr/bin/kwbox 9p <export> <guest_path> [ro]` as root via `kwtty`.
+    pub fn mount_in_guest(
+        &self,
+        vsock: &Arc<VsockHost>,
+        host_dir: &Path,
+        guest_path: &str,
+        read_only: bool,
+        timeout_ms: u64,
+    ) -> Result<()> {
+        if !guest_path.starts_with('/') || guest_path == "/" || guest_path.contains('\0') {
+            bail!("invalid guest mount path {guest_path:?}");
+        }
+        let exp = self.add_export(host_dir, read_only)?;
+        let mut args = vec!["9p".to_string(), exp.name.clone(), guest_path.to_string()];
+        if read_only {
+            args.push("ro".to_string());
+        }
+        let mut opts = ExecOptions::new("/usr/bin/kwbox", args);
+        opts.user = Some("root".to_string());
+        opts.timeout_ms = Some(timeout_ms);
+
+        let res = exec_subprocess(vsock, &opts)?;
+        if res.exit_code != Some(0) {
+            let msg = format!(
+                "{} {}",
+                res.stderr_lossy().trim(),
+                res.stdout_lossy().trim()
+            );
+            bail!(
+                "mount {guest_path} failed (exit {:?}): {}",
+                res.exit_code,
+                msg.trim()
+            );
+        }
+        Ok(())
+    }
+
+    fn serve_connection(&self, stream: VsockStream) {
+        let mut session = P9ConnSession {
+            msize: DEFAULT_MSIZE,
+            export: None,
+            fids: HashMap::new(),
+        };
+
+        loop {
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact_deadline(&mut len_buf, None).is_err() {
+                break;
+            }
+            let size = u32::from_le_bytes(len_buf) as usize;
+            if size < HDR_LEN || size > (DEFAULT_MSIZE as usize).max(1 << 20) {
+                break;
+            }
+            let mut frame = vec![0u8; size];
+            frame[0..4].copy_from_slice(&len_buf);
+            if stream.read_exact_deadline(&mut frame[4..], None).is_err() {
+                break;
+            }
+            let mtype = frame[4];
+            let tag = u16::from_le_bytes([frame[5], frame[6]]);
+
+            let reply = match session.handle(&self.exports, mtype, tag, &frame[HDR_LEN..]) {
+                Ok(w) => w.finish(mtype + 1, tag),
+                Err(errno) => {
+                    let mut w = Writer::new(16);
+                    w.u32(errno);
+                    w.finish(RLERROR, tag)
+                }
+            };
+            if stream.write_all_deadline(&reply, None).is_err() {
+                break;
+            }
+        }
+        stream.close();
+    }
+}
+
+struct DirCacheEntry {
+    name: String,
+    rel_path: PathBuf,
+    qtype: u8,
+    dtype: u8,
+    ino: u64,
+}
+
+struct FidState {
+    rel_path: PathBuf, // relative to export.host_root ("" = root)
+    is_dir: bool,
+    file: Option<File>,
+    dir_entries: Option<Vec<DirCacheEntry>>,
+}
+
+struct P9ConnSession {
+    msize: u32,
+    export: Option<Arc<ExportSpec>>,
+    fids: HashMap<u32, FidState>,
+}
+
+impl P9ConnSession {
+    fn handle(
+        &mut self,
+        exports: &Mutex<HashMap<String, Arc<ExportSpec>>>,
+        mtype: u8,
+        _tag: u16,
+        body: &[u8],
+    ) -> std::result::Result<Writer, u32> {
+        let mut r = Reader::new(body);
+
+        if mtype == TFLUSH {
+            return Ok(Writer::new(HDR_LEN));
+        }
+        if mtype == TVERSION {
+            let req_msize = r.u32()?;
+            let ver = r.str()?;
+            self.msize = req_msize.clamp(4096, DEFAULT_MSIZE);
+            self.fids.clear();
+            let mut w = Writer::new(32);
+            w.u32(self.msize);
+            w.str(if ver.starts_with(P9_VERSION) {
+                P9_VERSION
+            } else {
+                "unknown"
+            });
+            return Ok(w);
+        }
+        if mtype == TAUTH {
+            return Err(EOPNOTSUPP);
+        }
+        if mtype == TATTACH {
+            let fid = r.u32()?;
+            let _afid = r.u32()?;
+            let _uname = r.str()?;
+            let aname = r.str()?;
+            let exp = exports
+                .lock()
+                .unwrap()
+                .get(aname)
+                .cloned()
+                .ok_or(ENOENT)?;
+            let meta = fs::symlink_metadata(&exp.host_root).map_err(io_to_errno)?;
+            if !meta.is_dir() {
+                return Err(ENOTDIR);
+            }
+            self.export = Some(exp);
+            self.fids.insert(
+                fid,
+                FidState {
+                    rel_path: PathBuf::new(),
+                    is_dir: true,
+                    file: None,
+                    dir_entries: None,
+                },
+            );
+            let mut w = Writer::new(24);
+            w.qid(&meta);
+            return Ok(w);
+        }
+
+        let exp = self.export.clone().ok_or(EBADF)?;
+
+        if exp.read_only {
+            let mutating = matches!(
+                mtype,
+                TLCREATE | TSYMLINK | TMKNOD | TRENAME | TSETATTR | TLINK | TMKDIR | TRENAMEAT | TUNLINKAT | TWRITE
+            );
+            if mutating {
+                return Err(EROFS);
+            }
+            if mtype == TLOPEN && body.len() >= 8 {
+                let flags = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                if (flags & O_ACCMODE) != 0 || (flags & O_TRUNC) != 0 {
+                    return Err(EROFS);
+                }
+            }
+            if mtype == TREMOVE {
+                let fid = r.u32()?;
+                self.fids.remove(&fid);
+                return Err(EROFS);
+            }
+        }
+
+        match mtype {
+            TWALK => {
+                let fid = r.u32()?;
+                let newfid = r.u32()?;
+                let nwname = r.u16()? as usize;
+                let base = self.fids.get(&fid).ok_or(EBADF)?;
+                let mut cur_rel = base.rel_path.clone();
+                let mut cur_is_dir = base.is_dir;
+                let mut qids: Vec<(u8, u32, u64)> = Vec::with_capacity(nwname);
+
+                for i in 0..nwname {
+                    let name = r.str()?;
+                    if !cur_is_dir {
+                        if i == 0 {
+                            return Err(ENOTDIR);
+                        }
+                        break;
+                    }
+                    let next_rel = match step_rel(&cur_rel, name) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if i == 0 {
+                                return Err(e);
+                            }
+                            break;
+                        }
+                    };
+                    let host_path = match resolve_confined(&exp.host_root, &next_rel, false) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            if i == 0 {
+                                return Err(e);
+                            }
+                            break;
+                        }
+                    };
+                    match fs::symlink_metadata(&host_path) {
+                        Ok(meta) => {
+                            qids.push(meta_to_qid(&meta));
+                            cur_is_dir = meta.is_dir();
+                            cur_rel = next_rel;
+                        }
+                        Err(e) => {
+                            if i == 0 {
+                                return Err(io_to_errno(e));
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                if qids.len() == nwname {
+                    self.fids.insert(
+                        newfid,
+                        FidState {
+                            rel_path: cur_rel,
+                            is_dir: cur_is_dir,
+                            file: None,
+                            dir_entries: None,
+                        },
+                    );
+                }
+                let mut w = Writer::new(HDR_LEN + 2 + 13 * qids.len());
+                w.u16(qids.len() as u16);
+                for (qt, ver, path) in qids {
+                    w.u8(qt);
+                    w.u32(ver);
+                    w.u64(path);
+                }
+                Ok(w)
+            }
+            TCLUNK => {
+                let fid = r.u32()?;
+                self.fids.remove(&fid).ok_or(EBADF)?;
+                Ok(Writer::new(HDR_LEN))
+            }
+            TREMOVE => {
+                let fid = r.u32()?;
+                let f = self.fids.remove(&fid).ok_or(EBADF)?;
+                if f.rel_path.as_os_str().is_empty() {
+                    return Err(EBUSY);
+                }
+                let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                if f.is_dir {
+                    fs::remove_dir(&host_path).map_err(io_to_errno)?;
+                } else {
+                    fs::remove_file(&host_path).map_err(io_to_errno)?;
+                }
+                Ok(Writer::new(HDR_LEN))
+            }
+            TSTATFS => {
+                let fid = r.u32()?;
+                if !self.fids.contains_key(&fid) {
+                    return Err(EBADF);
+                }
+                let mut w = Writer::new(72);
+                w.u32(V9FS_MAGIC);
+                w.u32(4096);
+                w.u64(1024 * 1024); // blocks
+                w.u64(512 * 1024);  // bfree
+                w.u64(512 * 1024);  // bavail
+                w.u64(100_000);     // files
+                w.u64(50_000);      // ffree
+                w.u64(0);           // fsid
+                w.u32(255);         // namelen
+                Ok(w)
+            }
+            TLOPEN => {
+                let fid = r.u32()?;
+                let flags = r.u32()?;
+                let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                f.is_dir = meta.is_dir();
+                f.dir_entries = None;
+
+                if meta.is_file() {
+                    let acc = flags & O_ACCMODE;
+                    let read = acc != 1;
+                    let write = acc != 0;
+                    let truncate = (flags & O_TRUNC) != 0;
+                    let append = (flags & O_APPEND) != 0;
+                    let file = OpenOptions::new()
+                        .read(read)
+                        .write(write)
+                        .truncate(truncate)
+                        .append(append)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(&host_path)
+                        .map_err(io_to_errno)?;
+                    let m2 = file.metadata().map_err(io_to_errno)?;
+                    f.file = Some(file);
+                    let mut w = Writer::new(32);
+                    w.qid(&m2);
+                    w.u32(0);
+                    return Ok(w);
+                }
+                let mut w = Writer::new(32);
+                w.qid(&meta);
+                w.u32(0);
+                Ok(w)
+            }
+            TLCREATE => {
+                let fid = r.u32()?;
+                let name = r.str()?;
+                let flags = r.u32()?;
+                let mode = r.u32()?;
+                validate_component(name)?;
+
+                let parent_rel = {
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    if !f.is_dir {
+                        return Err(ENOTDIR);
+                    }
+                    f.rel_path.clone()
+                };
+                let new_rel = parent_rel.join(name);
+                let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
+
+                let mut oo = OpenOptions::new();
+                oo.read((flags & O_ACCMODE) != 1)
+                    .write(true)
+                    .append((flags & O_APPEND) != 0)
+                    .truncate((flags & O_TRUNC) != 0)
+                    .mode(mode & 0o7777)
+                    .custom_flags(libc::O_NOFOLLOW);
+                if (flags & O_EXCL) != 0 {
+                    oo.create_new(true);
+                } else {
+                    oo.create(true);
+                }
+                let file = oo.open(&host_path).map_err(io_to_errno)?;
+                let meta = file.metadata().map_err(io_to_errno)?;
+
+                let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                f.rel_path = new_rel;
+                f.is_dir = false;
+                f.file = Some(file);
+                f.dir_entries = None;
+
+                let mut w = Writer::new(32);
+                w.qid(&meta);
+                w.u32(0);
+                Ok(w)
+            }
+            TMKDIR => {
+                let fid = r.u32()?;
+                let name = r.str()?;
+                let mode = r.u32()?;
+                validate_component(name)?;
+                let parent_rel = {
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    if !f.is_dir {
+                        return Err(ENOTDIR);
+                    }
+                    f.rel_path.clone()
+                };
+                let new_rel = parent_rel.join(name);
+                let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
+                fs::create_dir(&host_path).map_err(io_to_errno)?;
+                let _ = fs::set_permissions(&host_path, fs::Permissions::from_mode(mode & 0o7777));
+                let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                let mut w = Writer::new(24);
+                w.qid(&meta);
+                Ok(w)
+            }
+            TSYMLINK => {
+                let fid = r.u32()?;
+                let name = r.str()?;
+                let target = r.str()?;
+                validate_component(name)?;
+                let parent_rel = {
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    if !f.is_dir {
+                        return Err(ENOTDIR);
+                    }
+                    f.rel_path.clone()
+                };
+                let new_rel = parent_rel.join(name);
+                let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
+                std::os::unix::fs::symlink(target, &host_path).map_err(io_to_errno)?;
+                let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                let mut w = Writer::new(24);
+                w.qid(&meta);
+                Ok(w)
+            }
+            TLINK => Err(EPERM),
+            TMKNOD | TXATTRWALK | TXATTRCREATE => Err(EOPNOTSUPP),
+            TUNLINKAT => {
+                let dfid = r.u32()?;
+                let name = r.str()?;
+                let flags = r.u32()?;
+                validate_component(name)?;
+                let parent_rel = {
+                    let f = self.fids.get(&dfid).ok_or(EBADF)?;
+                    if !f.is_dir {
+                        return Err(ENOTDIR);
+                    }
+                    f.rel_path.clone()
+                };
+                let target_rel = parent_rel.join(name);
+                let host_path = resolve_confined(&exp.host_root, &target_rel, false)?;
+                if (flags & AT_REMOVEDIR) != 0 {
+                    fs::remove_dir(&host_path).map_err(io_to_errno)?;
+                } else {
+                    fs::remove_file(&host_path).map_err(io_to_errno)?;
+                }
+                Ok(Writer::new(HDR_LEN))
+            }
+            TRENAMEAT | TRENAME => {
+                let (from_rel, to_rel) = if mtype == TRENAMEAT {
+                    let odfid = r.u32()?;
+                    let oname = r.str()?;
+                    let ndfid = r.u32()?;
+                    let nname = r.str()?;
+                    validate_component(oname)?;
+                    validate_component(nname)?;
+                    let od = self.fids.get(&odfid).ok_or(EBADF)?;
+                    let nd = self.fids.get(&ndfid).ok_or(EBADF)?;
+                    if !od.is_dir || !nd.is_dir {
+                        return Err(ENOTDIR);
+                    }
+                    (od.rel_path.join(oname), nd.rel_path.join(nname))
+                } else {
+                    let fid = r.u32()?;
+                    let dfid = r.u32()?;
+                    let name = r.str()?;
+                    validate_component(name)?;
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    let d = self.fids.get(&dfid).ok_or(EBADF)?;
+                    if !d.is_dir {
+                        return Err(ENOTDIR);
+                    }
+                    (f.rel_path.clone(), d.rel_path.join(name))
+                };
+                if from_rel.as_os_str().is_empty() {
+                    return Err(EBUSY);
+                }
+                let from_host = resolve_confined(&exp.host_root, &from_rel, false)?;
+                let to_host = resolve_confined(&exp.host_root, &to_rel, true)?;
+                if from_host != to_host {
+                    fs::rename(&from_host, &to_host).map_err(io_to_errno)?;
+                    for f in self.fids.values_mut() {
+                        if let Ok(rest) = f.rel_path.strip_prefix(&from_rel) {
+                            f.rel_path = to_rel.join(rest);
+                        }
+                    }
+                }
+                Ok(Writer::new(HDR_LEN))
+            }
+            TREADLINK => {
+                let fid = r.u32()?;
+                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                let target = fs::read_link(&host_path).map_err(io_to_errno)?;
+                let mut w = Writer::new(64);
+                w.str(&target.to_string_lossy());
+                Ok(w)
+            }
+            TGETATTR => {
+                let fid = r.u32()?;
+                let _mask = r.u64()?;
+                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                let meta = if let Some(file) = &f.file {
+                    file.metadata().map_err(io_to_errno)?
+                } else {
+                    let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                    fs::symlink_metadata(&host_path).map_err(io_to_errno)?
+                };
+                let ft = meta.file_type();
+                let fmt = if ft.is_dir() {
+                    S_IFDIR
+                } else if ft.is_symlink() {
+                    S_IFLNK
+                } else {
+                    S_IFREG
+                };
+                let perm = meta.mode() & 0o7777;
+                let size = meta.len();
+                let mut w = Writer::new(160);
+                w.u64(P9_STATS_BASIC);
+                w.qid(&meta);
+                w.u32(fmt | perm);
+                w.u32(1000); // uid mapped to guest default user
+                w.u32(1000); // gid
+                w.u64(meta.nlink());
+                w.u64(0); // rdev
+                w.u64(size);
+                w.u64(4096);
+                w.u64(size.div_ceil(512));
+                w.u64(meta.atime().max(0) as u64);
+                w.u64(meta.atime_nsec().max(0) as u64);
+                w.u64(meta.mtime().max(0) as u64);
+                w.u64(meta.mtime_nsec().max(0) as u64);
+                w.u64(meta.ctime().max(0) as u64);
+                w.u64(meta.ctime_nsec().max(0) as u64);
+                w.u64(0);
+                w.u64(0);
+                w.u64(0); // gen
+                w.u64(0); // data_version
+                Ok(w)
+            }
+            TSETATTR => {
+                let fid = r.u32()?;
+                let valid = r.u32()?;
+                let mode = r.u32()?;
+                let _uid = r.u32()?;
+                let _gid = r.u32()?;
+                let size = r.u64()?;
+                let _as = r.u64()?;
+                let _an = r.u64()?;
+                let _ms = r.u64()?;
+                let _mn = r.u64()?;
+                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                if (valid & 1) != 0 {
+                    fs::set_permissions(&host_path, fs::Permissions::from_mode(mode & 0o7777))
+                        .map_err(io_to_errno)?;
+                }
+                if (valid & 8) != 0 {
+                    if let Some(file) = &f.file {
+                        file.set_len(size).map_err(io_to_errno)?;
+                    } else {
+                        let file = OpenOptions::new()
+                            .write(true)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(&host_path)
+                            .map_err(io_to_errno)?;
+                        file.set_len(size).map_err(io_to_errno)?;
+                    }
+                }
+                Ok(Writer::new(HDR_LEN))
+            }
+            TREADDIR => {
+                let fid = r.u32()?;
+                let offset = r.u64()? as usize;
+                let count = r.u32()? as usize;
+                let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                if !f.is_dir {
+                    return Err(ENOTDIR);
+                }
+                if offset == 0 || f.dir_entries.is_none() {
+                    let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                    let self_meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                    let mut entries = vec![
+                        DirCacheEntry {
+                            name: ".".into(),
+                            rel_path: f.rel_path.clone(),
+                            qtype: QTDIR,
+                            dtype: DT_DIR,
+                            ino: self_meta.ino(),
+                        },
+                        DirCacheEntry {
+                            name: "..".into(),
+                            rel_path: f.rel_path.parent().unwrap_or(Path::new("")).to_path_buf(),
+                            qtype: QTDIR,
+                            dtype: DT_DIR,
+                            ino: self_meta.ino(),
+                        },
+                    ];
+                    for dent in fs::read_dir(&host_path).map_err(io_to_errno)? {
+                        let Ok(dent) = dent else { continue };
+                        let Ok(meta) = dent.metadata() else { continue };
+                        let name = dent.file_name().to_string_lossy().into_owned();
+                        let ft = meta.file_type();
+                        let (qtype, dtype) = if ft.is_dir() {
+                            (QTDIR, DT_DIR)
+                        } else if ft.is_symlink() {
+                            (QTSYMLINK, DT_LNK)
+                        } else {
+                            (QTFILE, DT_REG)
+                        };
+                        entries.push(DirCacheEntry {
+                            rel_path: f.rel_path.join(&name),
+                            name,
+                            qtype,
+                            dtype,
+                            ino: meta.ino(),
+                        });
+                    }
+                    f.dir_entries = Some(entries);
+                }
+
+                let max = count.min((self.msize as usize).saturating_sub(HDR_LEN + 4));
+                let mut w = Writer::new(max.min(65536) + HDR_LEN + 4);
+                let count_pos = w.buf.len();
+                w.u32(0);
+                let data_start = w.buf.len();
+
+                if let Some(entries) = &f.dir_entries {
+                    for (i, e) in entries.iter().enumerate().skip(offset) {
+                        let nb = e.name.as_bytes();
+                        if (w.buf.len() - data_start) + 24 + nb.len() > max {
+                            break;
+                        }
+                        let _ = &e.rel_path;
+                        w.u8(e.qtype);
+                        w.u32(0);
+                        w.u64(e.ino);
+                        w.u64((i + 1) as u64);
+                        w.u8(e.dtype);
+                        w.u16(nb.len() as u16);
+                        w.bytes(nb);
+                    }
+                }
+                let written = (w.buf.len() - data_start) as u32;
+                w.buf[count_pos..count_pos + 4].copy_from_slice(&written.to_le_bytes());
+                Ok(w)
+            }
+            TREAD => {
+                let fid = r.u32()?;
+                let offset = r.u64()?;
+                let req_count = r.u32()? as usize;
+                let count = req_count.min((self.msize as usize).saturating_sub(HDR_LEN + 4));
+                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                let Some(file) = &f.file else {
+                    return Err(if f.is_dir { EISDIR } else { EBADF });
+                };
+                let mut buf = vec![0u8; count];
+                let n = file.read_at(&mut buf, offset).map_err(io_to_errno)?;
+                let mut w = Writer::new(HDR_LEN + 4 + n);
+                w.u32(n as u32);
+                w.bytes(&buf[..n]);
+                Ok(w)
+            }
+            TWRITE => {
+                let fid = r.u32()?;
+                let offset = r.u64()?;
+                let count = r.u32()? as usize;
+                let data = r.bytes(count)?;
+                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                let Some(file) = &f.file else {
+                    return Err(if f.is_dir { EISDIR } else { EBADF });
+                };
+                let n = file.write_at(data, offset).map_err(io_to_errno)?;
+                let mut w = Writer::new(16);
+                w.u32(n as u32);
+                Ok(w)
+            }
+            TFSYNC => {
+                let fid = r.u32()?;
+                let f = self.fids.get(&fid).ok_or(EBADF)?;
+                if let Some(file) = &f.file {
+                    file.sync_all().map_err(io_to_errno)?;
+                }
+                Ok(Writer::new(HDR_LEN))
+            }
+            TLOCK => {
+                let fid = r.u32()?;
+                if !self.fids.contains_key(&fid) {
+                    return Err(EBADF);
+                }
+                let mut w = Writer::new(12);
+                w.u8(0); // P9_LOCK_SUCCESS
+                Ok(w)
+            }
+            TGETLOCK => {
+                let fid = r.u32()?;
+                if !self.fids.contains_key(&fid) {
+                    return Err(EBADF);
+                }
+                let _ty = r.u8()?;
+                let start = r.u64()?;
+                let len = r.u64()?;
+                let proc_id = r.u32()?;
+                let client = r.str()?;
+                let mut w = Writer::new(48);
+                w.u8(2); // F_UNLCK
+                w.u64(start);
+                w.u64(len);
+                w.u32(proc_id);
+                w.str(client);
+                Ok(w)
+            }
+            _ => Err(EOPNOTSUPP),
+        }
+    }
+}
+
+fn validate_component(name: &str) -> std::result::Result<(), u32> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+fn step_rel(base: &Path, name: &str) -> std::result::Result<PathBuf, u32> {
+    if name == ".." {
+        Ok(base.parent().unwrap_or(Path::new("")).to_path_buf())
+    } else if name == "." {
+        Ok(base.to_path_buf())
+    } else {
+        validate_component(name)?;
+        Ok(base.join(name))
+    }
+}
+
+/// Resolve `rel` strictly inside `canonical_root`, rejecting any `..` escape or intermediate
+/// symlink that points outside `canonical_root`.
+fn resolve_confined(
+    canonical_root: &Path,
+    rel: &Path,
+    allow_missing_leaf: bool,
+) -> std::result::Result<PathBuf, u32> {
+    let mut cur = canonical_root.to_path_buf();
+    let comps: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .map(|c| match c {
+            Component::Normal(s) => Ok(s),
+            _ => Err(EINVAL),
+        })
+        .collect::<std::result::Result<_, _>>()?;
+
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx + 1 == comps.len();
+        let next = cur.join(comp);
+        if is_last && allow_missing_leaf {
+            // Parent `cur` is already canonical and verified under `canonical_root`.
+            // If leaf exists as a symlink, do not follow it; caller opens with O_NOFOLLOW.
+            return Ok(next);
+        }
+        match fs::symlink_metadata(&next) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if is_last {
+                        // Allow stat/readlink/unlink on the symlink itself, but never traverse outside root
+                        return Ok(next);
+                    }
+                    // Intermediate symlink: must resolve strictly inside canonical_root
+                    let resolved = fs::canonicalize(&next).map_err(io_to_errno)?;
+                    if !resolved.starts_with(canonical_root) {
+                        return Err(EACCES);
+                    }
+                    cur = resolved;
+                } else {
+                    cur = next;
+                }
+            }
+            Err(e) => return Err(io_to_errno(e)),
+        }
+    }
+    if !cur.starts_with(canonical_root) {
+        return Err(EACCES);
+    }
+    Ok(cur)
+}
+
+fn meta_to_qid(meta: &fs::Metadata) -> (u8, u32, u64) {
+    let ft = meta.file_type();
+    let qt = if ft.is_dir() {
+        QTDIR
+    } else if ft.is_symlink() {
+        QTSYMLINK
+    } else {
+        QTFILE
+    };
+    let ver = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(0)
+        });
+    (qt, ver, meta.ino())
+}
+
+fn io_to_errno(e: io::Error) -> u32 {
+    if let Some(raw) = e.raw_os_error() {
+        if raw > 0 {
+            return raw as u32;
+        }
+    }
+    match e.kind() {
+        io::ErrorKind::NotFound => ENOENT,
+        io::ErrorKind::PermissionDenied => EACCES,
+        io::ErrorKind::AlreadyExists => EEXIST,
+        io::ErrorKind::InvalidInput => EINVAL,
+        io::ErrorKind::NotADirectory => ENOTDIR,
+        io::ErrorKind::IsADirectory => EISDIR,
+        io::ErrorKind::DirectoryNotEmpty => ENOTEMPTY,
+        io::ErrorKind::ReadOnlyFilesystem => EROFS,
+        _ => EIO,
+    }
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, p: 0 }
+    }
+    fn u8(&mut self) -> std::result::Result<u8, u32> {
+        if self.p + 1 > self.buf.len() {
+            return Err(EPROTO);
+        }
+        let v = self.buf[self.p];
+        self.p += 1;
+        Ok(v)
+    }
+    fn u16(&mut self) -> std::result::Result<u16, u32> {
+        if self.p + 2 > self.buf.len() {
+            return Err(EPROTO);
+        }
+        let v = u16::from_le_bytes([self.buf[self.p], self.buf[self.p + 1]]);
+        self.p += 2;
+        Ok(v)
+    }
+    fn u32(&mut self) -> std::result::Result<u32, u32> {
+        if self.p + 4 > self.buf.len() {
+            return Err(EPROTO);
+        }
+        let v = u32::from_le_bytes(self.buf[self.p..self.p + 4].try_into().unwrap());
+        self.p += 4;
+        Ok(v)
+    }
+    fn u64(&mut self) -> std::result::Result<u64, u32> {
+        if self.p + 8 > self.buf.len() {
+            return Err(EPROTO);
+        }
+        let v = u64::from_le_bytes(self.buf[self.p..self.p + 8].try_into().unwrap());
+        self.p += 8;
+        Ok(v)
+    }
+    fn bytes(&mut self, n: usize) -> std::result::Result<&'a [u8], u32> {
+        if self.p + n > self.buf.len() {
+            return Err(EPROTO);
+        }
+        let s = &self.buf[self.p..self.p + n];
+        self.p += n;
+        Ok(s)
+    }
+    fn str(&mut self) -> std::result::Result<&'a str, u32> {
+        let len = self.u16()? as usize;
+        let b = self.bytes(len)?;
+        std::str::from_utf8(b).map_err(|_| EINVAL)
+    }
+}
+
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn new(cap: usize) -> Self {
+        let mut buf = Vec::with_capacity(cap.max(HDR_LEN));
+        buf.resize(HDR_LEN, 0);
+        Self { buf }
+    }
+    fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+    fn str(&mut self, s: &str) {
+        let b = s.as_bytes();
+        self.u16(b.len() as u16);
+        self.bytes(b);
+    }
+    fn qid(&mut self, meta: &fs::Metadata) {
+        let (qt, ver, ino) = meta_to_qid(meta);
+        self.u8(qt);
+        self.u32(ver);
+        self.u64(ino);
+    }
+    fn finish(mut self, mtype: u8, tag: u16) -> Vec<u8> {
+        let sz = self.buf.len() as u32;
+        self.buf[0..4].copy_from_slice(&sz.to_le_bytes());
+        self.buf[4] = mtype;
+        self.buf[5..7].copy_from_slice(&tag.to_le_bytes());
+        self.buf
+    }
+}

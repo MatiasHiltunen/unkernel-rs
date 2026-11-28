@@ -1,0 +1,1441 @@
+//! Core `wasmtime` Linux VM host: `SharedMemory`, cooperative multi-`Store` task switching,
+//! WASI, block disk, atomic IRQ delivery, `vsock`, `kwtty`, `9p2000.L`, Cranelift guest JIT,
+//! `StoreLimits`, `epoch_interruption`, and optional Landlock self-sandboxing.
+
+use crate::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
+use crate::fs9p::P9Server;
+use crate::jit::{JitStats, SharedJitState, TaskJitState};
+use crate::kwtty::{ExecOptions, ExecResult, exec_subprocess, run_interactive_pty};
+use crate::sandbox::{
+    SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
+};
+use crate::vsock::VsockHost;
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::Write;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use wasmtime::error::Context;
+use wasmtime::{
+    Caller, Config, Engine, Global, Instance, InstancePre, Linker, MemoryType, Module, Result,
+    SharedMemory, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline, Val, bail, format_err,
+};
+
+// WASI constants
+const ESUCCESS: i32 = 0;
+const EAGAIN: i32 = 6;
+const EBADF: i32 = 8;
+const EINVAL: i32 = 28;
+const ENOENT: i32 = 44;
+const ENOTDIR: i32 = 54;
+const EROFS: i32 = 69;
+
+const EVENTTYPE_CLOCK: u8 = 0;
+const EVENTTYPE_FD_READ: u8 = 1;
+const EVENTTYPE_FD_WRITE: u8 = 2;
+const SUBCLOCK_ABSTIME: u16 = 1;
+
+const FILETYPE_CHARACTER_DEVICE: u8 = 2;
+const FILETYPE_DIRECTORY: u8 = 3;
+const FILETYPE_REGULAR_FILE: u8 = 4;
+
+// Linux errno
+const EIO: i32 = 5;
+const ENODEV: i32 = 19;
+const EROFS_LINUX: i32 = 30;
+const EOPNOTSUPP: i32 = 95;
+
+// Block driver ops
+const OP_READ: u32 = 0;
+const OP_WRITE: u32 = 1;
+const OP_FLUSH: u32 = 2;
+const REQ_SEGS: usize = 32;
+
+// Host IRQ bits (matching unkernel core.mjs)
+const IRQ_CONSOLE_BIT: u32 = 1 << 1;
+const IRQ_VSOCK_BIT: u32 = 1 << 6;
+
+/// Specification for mounting a host directory into the guest via 9P2000.L over vsock.
+#[derive(Debug, Clone)]
+pub struct MountSpec {
+    pub host_path: PathBuf,
+    pub guest_path: String,
+    pub read_only: bool,
+}
+
+impl MountSpec {
+    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw]`.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            bail!("invalid mount spec {spec:?} (expected HOST_DIR:GUEST_PATH[:ro|rw])");
+        }
+        let read_only = match parts.get(2).copied() {
+            None | Some("rw") => false,
+            Some("ro") => true,
+            Some(other) => bail!("invalid mount mode {other:?} (expected 'ro' or 'rw')"),
+        };
+        Ok(Self {
+            host_path: PathBuf::from(parts[0]),
+            guest_path: parts[1].to_string(),
+            read_only,
+        })
+    }
+}
+
+/// Configuration for booting a Linux VM inside `wasmtime`.
+#[derive(Debug, Clone)]
+pub struct VmConfig {
+    pub memory_mib: u32,
+    pub distro: Option<String>,
+    pub distro_file: Option<PathBuf>,
+    pub bundle_file: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub unkernel_version: String,
+    pub offline: bool,
+    pub rebuild_cache: bool,
+    pub jit: bool,
+    pub mounts: Vec<MountSpec>,
+    pub vm_timeout: Option<Duration>,
+    pub sandbox: bool,
+    pub require_sandbox: bool,
+    pub forward_console: bool,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            memory_mib: 128,
+            distro: Some("alpine".to_string()),
+            distro_file: None,
+            bundle_file: None,
+            cache_dir: None,
+            unkernel_version: DEFAULT_UNKERNEL_VERSION.to_string(),
+            offline: false,
+            rebuild_cache: false,
+            jit: true,
+            mounts: Vec::new(),
+            vm_timeout: None,
+            sandbox: false,
+            require_sandbox: false,
+            forward_console: false,
+        }
+    }
+}
+
+/// Boot and load timing telemetry.
+#[derive(Debug, Clone, Serialize)]
+pub struct BootTimings {
+    pub module_load_ms: u64,
+    pub from_cwasm_cache: bool,
+    pub ready_ms: u64,
+    pub total_boot_ms: u64,
+    pub peak_rss_mib: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct CpuGlobals {
+    stack_pointer: i64,
+    tls_base: i64,
+    current: i64,
+    kw_irq_flags: i32,
+    kw_irq_word: i64,
+}
+
+#[derive(Clone, Copy)]
+struct GlobalHandles {
+    stack_pointer: Global,
+    tls_base: Global,
+    current: Global,
+    kw_irq_flags: Global,
+    kw_irq_word: Global,
+}
+
+impl GlobalHandles {
+    fn from_instance(inst: &Instance, store: &mut Store<TaskStore>) -> Result<Self> {
+        let mut get = |name: &str| {
+            inst.get_global(&mut *store, name)
+                .ok_or_else(|| format_err!("missing mutable global export: {name}"))
+        };
+        Ok(Self {
+            stack_pointer: get("__stack_pointer")?,
+            tls_base: get("__tls_base")?,
+            current: get("current")?,
+            kw_irq_flags: get("kw_irq_flags")?,
+            kw_irq_word: get("kw_irq_word")?,
+        })
+    }
+
+    fn save(&self, caller: &mut Caller<'_, TaskStore>) -> CpuGlobals {
+        CpuGlobals {
+            stack_pointer: self.stack_pointer.get(&mut *caller).i64().unwrap_or(0),
+            tls_base: self.tls_base.get(&mut *caller).i64().unwrap_or(0),
+            current: self.current.get(&mut *caller).i64().unwrap_or(0),
+            kw_irq_flags: self.kw_irq_flags.get(&mut *caller).i32().unwrap_or(0),
+            kw_irq_word: self.kw_irq_word.get(&mut *caller).i64().unwrap_or(0),
+        }
+    }
+
+    fn restore_caller(&self, caller: &mut Caller<'_, TaskStore>, g: CpuGlobals) {
+        let _ = self.stack_pointer.set(&mut *caller, Val::I64(g.stack_pointer));
+        let _ = self.tls_base.set(&mut *caller, Val::I64(g.tls_base));
+        let _ = self.current.set(&mut *caller, Val::I64(g.current));
+        let _ = self.kw_irq_flags.set(&mut *caller, Val::I32(g.kw_irq_flags));
+        let _ = self.kw_irq_word.set(&mut *caller, Val::I64(g.kw_irq_word));
+    }
+
+    fn restore_store(&self, store: &mut Store<TaskStore>, g: CpuGlobals) {
+        let _ = self.stack_pointer.set(&mut *store, Val::I64(g.stack_pointer));
+        let _ = self.tls_base.set(&mut *store, Val::I64(g.tls_base));
+        let _ = self.current.set(&mut *store, Val::I64(g.current));
+        let _ = self.kw_irq_flags.set(&mut *store, Val::I32(g.kw_irq_flags));
+        let _ = self.kw_irq_word.set(&mut *store, Val::I64(g.kw_irq_word));
+    }
+}
+
+struct ResumeMsg {
+    prev_task: i64,
+    globals: CpuGlobals,
+}
+
+struct OpenFile {
+    data: Arc<Vec<u8>>,
+    pos: usize,
+}
+
+struct ReadOnlyDisk {
+    file: File,
+    size: u64,
+}
+
+struct VmState {
+    engine: Engine,
+    module: Module,
+    instance_pre: OnceLock<InstancePre<TaskStore>>,
+    memory: SharedMemory,
+    memory_bytes: usize,
+    boot_instant: Instant,
+    args: Vec<Vec<u8>>,
+    initrd: Arc<Vec<u8>>,
+    disk: Option<ReadOnlyDisk>,
+    forward_console: bool,
+    vm_deadline: Option<Instant>,
+
+    // Exported linear-memory address of `wasm_host_irqs` (0 until boot instance attaches)
+    irq_addr: AtomicUsize,
+
+    // Cooperative task scheduler (1 active kthread at a time)
+    resumers: Mutex<HashMap<i64, mpsc::SyncSender<ResumeMsg>>>,
+    switches: AtomicI32,
+
+    // Console stdin + IRQ wakeup condvar
+    wake_mu: Mutex<VecDeque<u8>>,
+    wake_cv: Condvar,
+
+    // Open virtual initrd files (fd >= 4)
+    open_files: Mutex<HashMap<u32, OpenFile>>,
+
+    // Subsystems
+    jit: SharedJitState,
+    vsock: Mutex<Option<Arc<VsockHost>>>,
+
+    // Shutdown coordination
+    exited: AtomicBool,
+    timed_out: AtomicBool,
+    exit_code: AtomicI32,
+}
+
+struct TaskStore {
+    vm: Arc<VmState>,
+    globals: Option<GlobalHandles>,
+    init_flag_val: i64,
+    jit: TaskJitState,
+    limits: StoreLimits,
+}
+
+impl VmState {
+    fn mem_read(&self, addr: usize, dst: &mut [u8]) {
+        let data = self.memory.data();
+        if addr.saturating_add(dst.len()) > data.len() {
+            return;
+        }
+        for (i, b) in dst.iter_mut().enumerate() {
+            unsafe {
+                *b = AtomicU8::from_ptr(data[addr + i].get()).load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn mem_write(&self, addr: usize, src: &[u8]) {
+        let data = self.memory.data();
+        if addr.saturating_add(src.len()) > data.len() {
+            return;
+        }
+        for (i, &b) in src.iter().enumerate() {
+            unsafe {
+                AtomicU8::from_ptr(data[addr + i].get()).store(b, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn mem_read_u16(&self, addr: usize) -> u16 {
+        let mut buf = [0u8; 2];
+        self.mem_read(addr, &mut buf);
+        u16::from_le_bytes(buf)
+    }
+
+    fn mem_read_u32(&self, addr: usize) -> u32 {
+        let mut buf = [0u8; 4];
+        self.mem_read(addr, &mut buf);
+        u32::from_le_bytes(buf)
+    }
+
+    fn mem_read_u64(&self, addr: usize) -> u64 {
+        let mut buf = [0u8; 8];
+        self.mem_read(addr, &mut buf);
+        u64::from_le_bytes(buf)
+    }
+
+    fn mem_write_u32(&self, addr: usize, v: u32) {
+        self.mem_write(addr, &v.to_le_bytes());
+    }
+
+    fn mem_write_u64(&self, addr: usize, v: u64) {
+        self.mem_write(addr, &v.to_le_bytes());
+    }
+
+    fn monotonic_ns(&self) -> u64 {
+        self.boot_instant.elapsed().as_nanos() as u64
+    }
+
+    fn realtime_ns(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+    }
+
+    fn set_irq_bits(&self, bits: u32) {
+        let addr = self.irq_addr.load(Ordering::Acquire);
+        if addr == 0 {
+            return;
+        }
+        let data = self.memory.data();
+        if addr + 4 <= data.len() && (addr & 3) == 0 {
+            unsafe {
+                let ptr = data[addr].get() as *mut u32;
+                AtomicU32::from_ptr(ptr).fetch_or(bits, Ordering::SeqCst);
+            }
+        }
+        // Hold wake_mu briefly so poll_oneoff never misses a wakeup
+        let _g = self.wake_mu.lock().unwrap();
+        self.wake_cv.notify_all();
+    }
+
+    fn pending_irqs(&self) -> u32 {
+        let addr = self.irq_addr.load(Ordering::Acquire);
+        if addr == 0 {
+            return 0;
+        }
+        let data = self.memory.data();
+        if addr + 4 <= data.len() && (addr & 3) == 0 {
+            unsafe {
+                let ptr = data[addr].get() as *mut u32;
+                return AtomicU32::from_ptr(ptr).load(Ordering::SeqCst);
+            }
+        }
+        0
+    }
+
+    #[allow(dead_code)]
+    fn push_console_stdin(&self, bytes: &[u8]) {
+        {
+            let mut q = self.wake_mu.lock().unwrap();
+            q.extend(bytes);
+        }
+        self.set_irq_bits(IRQ_CONSOLE_BIT);
+    }
+
+    fn trigger_exit(&self, code: i32) {
+        if !self.exited.swap(true, Ordering::SeqCst) {
+            self.exit_code.store(code, Ordering::SeqCst);
+            if let Some(vsock) = self.vsock.lock().unwrap().as_ref() {
+                vsock.shutdown();
+            }
+            self.resumers.lock().unwrap().clear();
+            let _g = self.wake_mu.lock().unwrap();
+            self.wake_cv.notify_all();
+            self.engine.increment_epoch();
+        }
+    }
+}
+
+fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<TaskStore>> {
+    let mut linker: Linker<TaskStore> = Linker::new(&vm.engine);
+
+    // 1. Shared linear memory
+    linker.define(store, "env", "memory", vm.memory.clone())?;
+
+    // 2. Cooperative kernel task switching & core runtime imports
+    linker.func_wrap(
+        "unkernel",
+        "wasm_switch_to",
+        |mut caller: Caller<'_, TaskStore>,
+         prev: i64,
+         next: i64,
+         is_new: i32,
+         prev_dead: i32|
+         -> Result<i64> {
+            let vm = caller.data().vm.clone();
+            if vm.exited.load(Ordering::SeqCst) {
+                return Err(format_err!("vm_exited"));
+            }
+            vm.switches.fetch_add(1, Ordering::Relaxed);
+
+            let handles = caller.data().globals.expect("globals attached");
+            let saved_globals = handles.save(&mut caller);
+
+            let my_rx = if prev_dead == 0 {
+                let (tx, rx) = mpsc::sync_channel::<ResumeMsg>(1);
+                vm.resumers.lock().unwrap().insert(prev, tx);
+                Some(rx)
+            } else {
+                vm.resumers.lock().unwrap().remove(&prev);
+                None
+            };
+
+            if is_new != 0 {
+                vm.resumers.lock().unwrap().remove(&next);
+                let vm_clone = vm.clone();
+                std::thread::Builder::new()
+                    .name(format!("kthread-{next:x}"))
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(move || {
+                        if let Err(e) = run_forked_task(vm_clone.clone(), prev, next, saved_globals)
+                        {
+                            let msg = e.to_string();
+                            if !msg.contains("task_dead")
+                                && !msg.contains("vm_exited")
+                                && !msg.contains("vm_timeout")
+                                && !vm_clone.exited.load(Ordering::SeqCst)
+                            {
+                                eprintln!("[unkernel-rs] kthread {next:#x} trap: {e:#}");
+                                vm_clone.trigger_exit(254);
+                            }
+                        }
+                    })
+                    .context("spawn kthread")?;
+            } else {
+                let tx = vm.resumers.lock().unwrap().remove(&next);
+                match tx {
+                    Some(tx) => {
+                        let _ = tx.send(ResumeMsg {
+                            prev_task: prev,
+                            globals: saved_globals,
+                        });
+                    }
+                    None => {
+                        if !vm.exited.load(Ordering::SeqCst) {
+                            eprintln!("[unkernel-rs] fatal: switch to unknown task {next:#x}");
+                            vm.trigger_exit(254);
+                        }
+                        return Err(format_err!("vm_exited"));
+                    }
+                }
+            }
+
+            if prev_dead != 0 {
+                return Err(format_err!("task_dead"));
+            }
+
+            let rx = my_rx.unwrap();
+            match rx.recv() {
+                Ok(msg) => {
+                    if vm.exited.load(Ordering::SeqCst) {
+                        return Err(format_err!("vm_exited"));
+                    }
+                    handles.restore_caller(&mut caller, msg.globals);
+                    // Fast lock-free JIT epoch sync on resume
+                    let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
+                    let sync_res = vm.jit.sync_task(
+                        &mut caller,
+                        &vm.engine,
+                        &vm.memory,
+                        &mut task_jit,
+                    );
+                    caller.data_mut().jit = task_jit;
+                    sync_res?;
+                    Ok(msg.prev_task)
+                }
+                Err(_) => Err(format_err!("task_dead")),
+            }
+        },
+    )?;
+
+    linker.func_wrap("unkernel", "wasm_stack_drop", |caller: Caller<'_, TaskStore>, task: i64| {
+        caller.data().vm.resumers.lock().unwrap().remove(&task);
+    })?;
+    linker.func_wrap("unkernel", "wasm_init_flag", |caller: Caller<'_, TaskStore>| -> i64 {
+        caller.data().init_flag_val
+    })?;
+    linker.func_wrap("unkernel", "wasm_cpu_count", || -> i32 { 1 })?;
+    linker.func_wrap("unkernel", "wasm_cpu_start", |_: i32, _: i64| -> i32 { -ENODEV })?;
+    linker.func_wrap("unkernel", "wasm_snapshot_point", |_: i32, _: i64, _: i64, _: i64| -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_dump_stacktrace", |caller: Caller<'_, TaskStore>, buf: i64, max: i64| {
+        if max > 0 {
+            caller.data().vm.mem_write(buf as usize, &[0u8]);
+        }
+    })?;
+    linker.func_wrap("unkernel", "wasm_driver_console_size", || -> i32 { (120 << 16) | 40 })?;
+
+    // 3. Block disk driver (read-only Alpine/Debian EROFS on dev 0)
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_block_info",
+        |caller: Caller<'_, TaskStore>, dev: i32, info_ptr: i64| -> i32 {
+            let vm = &caller.data().vm;
+            if dev != 0 {
+                return -ENODEV;
+            }
+            let Some(disk) = &vm.disk else {
+                return -ENODEV;
+            };
+            let p = info_ptr as usize;
+            vm.mem_write_u64(p, disk.size);
+            vm.mem_write_u32(p + 8, 1); // F_RO
+            vm.mem_write_u32(p + 12, 512);
+            0
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_block_submit",
+        |caller: Caller<'_, TaskStore>, req_ptr: i64| -> i32 {
+            let vm = &caller.data().vm;
+            let p = req_ptr as usize;
+            let dev = vm.mem_read_u32(p);
+            let op = vm.mem_read_u32(p + 4);
+            let off = vm.mem_read_u64(p + 8) * 512;
+            let bytes = vm.mem_read_u64(p + 16);
+            let nseg = vm.mem_read_u32(p + 24) as usize;
+            if dev != 0 {
+                return -ENODEV;
+            }
+            let Some(disk) = &vm.disk else {
+                return -ENODEV;
+            };
+            match op {
+                OP_READ => {
+                    if off.saturating_add(bytes) > disk.size {
+                        return -EIO;
+                    }
+                    let mut cur_off = off;
+                    let mut scratch = Vec::new();
+                    for i in 0..nseg {
+                        let a = vm.mem_read_u64(p + REQ_SEGS + 16 * i) as usize;
+                        let l = vm.mem_read_u64(p + REQ_SEGS + 16 * i + 8) as usize;
+                        scratch.resize(l, 0);
+                        if disk.file.read_exact_at(&mut scratch, cur_off).is_err() {
+                            return -EIO;
+                        }
+                        vm.mem_write(a, &scratch);
+                        cur_off += l as u64;
+                    }
+                    0
+                }
+                OP_WRITE => -EROFS_LINUX,
+                OP_FLUSH => 0,
+                _ => -EOPNOTSUPP,
+            }
+        },
+    )?;
+    linker.func_wrap("unkernel", "wasm_driver_block_reap", || -> i64 { 0 })?;
+
+    // 4. Virtio-vsock host bridge (used by kwtty exec/PTY and 9P2000.L mounts)
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_vsock_init",
+        |caller: Caller<'_, TaskStore>, guest_cid: i32, rx_max: i32| -> i32 {
+            let guard = caller.data().vm.vsock.lock().unwrap();
+            match guard.as_ref() {
+                Some(vsock) => vsock.driver_init(guest_cid as u32, rx_max as u32),
+                None => -ENODEV,
+            }
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_vsock_send",
+        |caller: Caller<'_, TaskStore>, hdr_ptr: i64, data_ptr: i64, len: i32| -> i32 {
+            let vm = &caller.data().vm;
+            let vsock = { vm.vsock.lock().unwrap().clone() };
+            let Some(vsock) = vsock else {
+                return -ENODEV;
+            };
+            let n = len as u32 as usize;
+            let mut pkt = vec![0u8; 44 + n];
+            vm.mem_read(hdr_ptr as usize, &mut pkt[0..44]);
+            if n > 0 {
+                vm.mem_read(data_ptr as usize, &mut pkt[44..]);
+            }
+            vsock.driver_send(&pkt)
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_vsock_rx_len",
+        |caller: Caller<'_, TaskStore>| -> i32 {
+            let guard = caller.data().vm.vsock.lock().unwrap();
+            guard.as_ref().map(|v| v.driver_rx_len()).unwrap_or(0)
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_vsock_recv",
+        |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i32| -> i32 {
+            let vm = &caller.data().vm;
+            let pkt = {
+                let guard = vm.vsock.lock().unwrap();
+                guard.as_ref().and_then(|v| v.driver_recv())
+            };
+            let Some(pkt) = pkt else {
+                return 0;
+            };
+            if buf_ptr != 0 {
+                let n = pkt.len().min(max as u32 as usize);
+                vm.mem_write(buf_ptr as usize, &pkt[..n]);
+            }
+            pkt.len() as i32
+        },
+    )?;
+    linker.func_wrap("unkernel", "wasm_driver_vsock_keep", |_: i32, _: i32| -> i32 { 0 })?;
+
+    // 5. Cranelift guest JIT (kw_host_jit_*)
+    linker.func_wrap(
+        "unkernel",
+        "kw_host_jit_caps",
+        |caller: Caller<'_, TaskStore>| -> i32 {
+            let has_table = caller.data().jit.table.is_some();
+            caller.data().vm.jit.caps(has_table, false)
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "kw_host_jit_compile",
+        |mut caller: Caller<'_, TaskStore>, ptr: i64, len: i64, slot: i32, flags: i32| -> i32 {
+            let vm = caller.data().vm.clone();
+            let p = ptr as usize;
+            let n = len as usize;
+            if n == 0 || p.saturating_add(n) > vm.memory_bytes {
+                return -1;
+            }
+            let mut wasm_bytes = vec![0u8; n];
+            vm.mem_read(p, &mut wasm_bytes);
+            let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
+            let rc = vm.jit.compile(
+                &mut caller,
+                &vm.engine,
+                &vm.memory,
+                &mut task_jit,
+                &wasm_bytes,
+                slot as u32,
+                flags,
+            );
+            caller.data_mut().jit = task_jit;
+            rc
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "kw_host_jit_free",
+        |mut caller: Caller<'_, TaskStore>, slot: i32| {
+            let vm = caller.data().vm.clone();
+            let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
+            vm.jit.free(&mut caller, &mut task_jit, slot as u32);
+            caller.data_mut().jit = task_jit;
+        },
+    )?;
+
+    // 6. Disabled air-gapped headless stubs (fb, virtio, shm, net, input, sound)
+    linker.func_wrap("unkernel", "wasm_driver_fb_init", || -> i64 { -ENODEV as i64 })?;
+    linker.func_wrap("unkernel", "wasm_driver_fb_mode", || -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_fb_attach", |_: i64, _: i32, _: i32, _: i32, _: i32| -> i32 { -ENODEV })?;
+
+    linker.func_wrap("unkernel", "wasm_driver_virtio_init", |_: i32| -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_features", |_: i32| -> i64 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_set_features", |_: i32, _: i64| -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_config", |_: i32, _: i32, _: i64, _: i32, _: i32| {})?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_status", |_: i32, _: i32| {})?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_queue_max", |_: i32, _: i32| -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_queue_set", |_: i32, _: i32, _: i32, _: i64, _: i64, _: i64| -> i32 { -ENODEV })?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_notify", |_: i32, _: i32| {})?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_interrupt", |_: i32| -> i32 { 0 })?;
+
+    linker.func_wrap("unkernel", "wasm_driver_shm_init", |_: i32| -> i32 { -ENODEV })?;
+    linker.func_wrap("unkernel", "wasm_driver_shm_request", |_: i64, _: i32| -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_shm_reply", |_: i32, _: i32| {})?;
+    linker.func_wrap("unkernel", "wasm_driver_shm_attach", |_: i32, _: i32, _: i32, _: i64, _: i64, _: i32| {})?;
+    linker.func_wrap("unkernel", "wasm_driver_shm_detach", |_: i32| {})?;
+
+    linker.func_wrap("unkernel", "wasm_driver_net_init", |_: i64| -> i64 { -1 })?;
+    linker.func_wrap("unkernel", "wasm_driver_net_rx_len", || -> i64 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_net_recv", |_: i64, _: i64| -> i64 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_net_send", |_: i64, _: i64| -> i64 { -1 })?;
+
+    linker.func_wrap("unkernel", "wasm_driver_input_init", || -> i64 { -ENODEV as i64 })?;
+    linker.func_wrap("unkernel", "wasm_driver_input_read", |_: i64, _: i64| -> i64 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_input_state", |_: i32| {})?;
+
+    linker.func_wrap("unkernel", "wasm_driver_sound_init", || -> i64 { -ENODEV as i64 })?;
+    linker.func_wrap("unkernel", "wasm_driver_sound_event", |_: i32, _: i32, _: i32, _: i32| {})?;
+    linker.func_wrap("unkernel", "wasm_driver_sound_write", |_: i64, _: i64| -> i64 { 0 })?;
+
+    // 7. Minimal WASI (13 imports)
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "args_sizes_get",
+        |caller: Caller<'_, TaskStore>, argc_ptr: i32, size_ptr: i32| -> i32 {
+            let vm = &caller.data().vm;
+            let total: usize = vm.args.iter().map(|a| a.len()).sum();
+            vm.mem_write_u32(argc_ptr as usize, vm.args.len() as u32);
+            vm.mem_write_u32(size_ptr as usize, total as u32);
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "args_get",
+        |caller: Caller<'_, TaskStore>, argv_ptr: i32, mut buf_ptr: i32| -> i32 {
+            let vm = &caller.data().vm;
+            for (i, a) in vm.args.iter().enumerate() {
+                vm.mem_write_u32(argv_ptr as usize + 4 * i, buf_ptr as u32);
+                vm.mem_write(buf_ptr as usize, a);
+                buf_ptr += a.len() as i32;
+            }
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "clock_time_get",
+        |caller: Caller<'_, TaskStore>, id: i32, _prec: i64, time_ptr: i32| -> i32 {
+            let vm = &caller.data().vm;
+            let ns = match id {
+                0 => vm.realtime_ns(),
+                1..=3 => vm.monotonic_ns(),
+                _ => return EINVAL,
+            };
+            vm.mem_write_u64(time_ptr as usize, ns);
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "random_get",
+        |caller: Caller<'_, TaskStore>, buf: i32, len: i32| -> i32 {
+            let vm = &caller.data().vm;
+            let mut tmp = vec![0u8; len as usize];
+            fill_random(&mut tmp);
+            vm.mem_write(buf as usize, &tmp);
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "fd_write",
+        |caller: Caller<'_, TaskStore>, fd: i32, iovs: i32, n: i32, nwritten: i32| -> i32 {
+            if fd != 1 && fd != 2 {
+                return EBADF;
+            }
+            let vm = &caller.data().vm;
+            let mut total = 0u32;
+            let mut chunk = Vec::new();
+            for i in 0..(n as usize) {
+                let ptr = vm.mem_read_u32(iovs as usize + 8 * i) as usize;
+                let len = vm.mem_read_u32(iovs as usize + 8 * i + 4) as usize;
+                if len == 0 {
+                    continue;
+                }
+                if vm.forward_console {
+                    chunk.resize(len, 0);
+                    vm.mem_read(ptr, &mut chunk);
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(&chunk);
+                    let _ = err.flush();
+                }
+                total += len as u32;
+            }
+            vm.mem_write_u32(nwritten as usize, total);
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "fd_read",
+        |caller: Caller<'_, TaskStore>, fd: i32, iovs: i32, n: i32, nread: i32| -> i32 {
+            let vm = &caller.data().vm;
+            let mut total = 0u32;
+            if fd == 0 {
+                let mut q = vm.wake_mu.lock().unwrap();
+                for i in 0..(n as usize) {
+                    let ptr = vm.mem_read_u32(iovs as usize + 8 * i) as usize;
+                    let len = vm.mem_read_u32(iovs as usize + 8 * i + 4) as usize;
+                    let take = len.min(q.len());
+                    if take == 0 {
+                        break;
+                    }
+                    let bytes: Vec<u8> = q.drain(..take).collect();
+                    vm.mem_write(ptr, &bytes);
+                    total += take as u32;
+                    if take < len {
+                        break;
+                    }
+                }
+                if total == 0 && n > 0 {
+                    return EAGAIN;
+                }
+            } else {
+                let mut files = vm.open_files.lock().unwrap();
+                let Some(f) = files.get_mut(&(fd as u32)) else {
+                    return EBADF;
+                };
+                for i in 0..(n as usize) {
+                    let ptr = vm.mem_read_u32(iovs as usize + 8 * i) as usize;
+                    let len = vm.mem_read_u32(iovs as usize + 8 * i + 4) as usize;
+                    let avail = f.data.len().saturating_sub(f.pos);
+                    let take = len.min(avail);
+                    if take > 0 {
+                        vm.mem_write(ptr, &f.data[f.pos..f.pos + take]);
+                        f.pos += take;
+                        total += take as u32;
+                    }
+                    if take < len {
+                        break;
+                    }
+                }
+            }
+            vm.mem_write_u32(nread as usize, total);
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap("wasi_snapshot_preview1", "fd_close", |caller: Caller<'_, TaskStore>, fd: i32| -> i32 {
+        if caller.data().vm.open_files.lock().unwrap().remove(&(fd as u32)).is_some() {
+            ESUCCESS
+        } else {
+            EBADF
+        }
+    })?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "fd_filestat_get",
+        |caller: Caller<'_, TaskStore>, fd: i32, buf: i32| -> i32 {
+            let vm = &caller.data().vm;
+            let (ftype, size) = match fd {
+                0..=2 => (FILETYPE_CHARACTER_DEVICE, 0u64),
+                3 => (FILETYPE_DIRECTORY, 0u64),
+                _ => {
+                    let files = vm.open_files.lock().unwrap();
+                    let Some(f) = files.get(&(fd as u32)) else {
+                        return EBADF;
+                    };
+                    (FILETYPE_REGULAR_FILE, f.data.len() as u64)
+                }
+            };
+            let mut stat = [0u8; 64];
+            stat[16] = ftype;
+            stat[24..32].copy_from_slice(&1u64.to_le_bytes());
+            stat[32..40].copy_from_slice(&size.to_le_bytes());
+            vm.mem_write(buf as usize, &stat);
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "fd_prestat_get",
+        |caller: Caller<'_, TaskStore>, fd: i32, buf: i32| -> i32 {
+            if fd != 3 {
+                return EBADF;
+            }
+            let vm = &caller.data().vm;
+            vm.mem_write_u32(buf as usize, 0);
+            vm.mem_write_u32(buf as usize + 4, 1);
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "path_open",
+        |caller: Caller<'_, TaskStore>,
+         dirfd: i32,
+         _dirflags: i32,
+         path_ptr: i32,
+         path_len: i32,
+         oflags: i32,
+         _rb: i64,
+         _ri: i64,
+         _fdflags: i32,
+         opened_ptr: i32|
+         -> i32 {
+            if dirfd != 3 {
+                return EBADF;
+            }
+            if (oflags & 9) != 0 {
+                return EROFS;
+            }
+            let vm = &caller.data().vm;
+            let mut name_bytes = vec![0u8; path_len as usize];
+            vm.mem_read(path_ptr as usize, &mut name_bytes);
+            let name = String::from_utf8_lossy(&name_bytes);
+            let clean = name.trim_start_matches(|c| c == '/' || c == '.');
+            if clean != "initrd" || vm.initrd.is_empty() {
+                return ENOENT;
+            }
+            if (oflags & 2) != 0 {
+                return ENOTDIR;
+            }
+            let mut files = vm.open_files.lock().unwrap();
+            let mut new_fd = 4u32;
+            while files.contains_key(&new_fd) {
+                new_fd += 1;
+            }
+            files.insert(
+                new_fd,
+                OpenFile {
+                    data: vm.initrd.clone(),
+                    pos: 0,
+                },
+            );
+            vm.mem_write_u32(opened_ptr as usize, new_fd);
+            ESUCCESS
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "poll_oneoff",
+        |caller: Caller<'_, TaskStore>, inp: i32, out: i32, nsubs: i32, nevents: i32| -> Result<i32> {
+            let vm = &caller.data().vm;
+            if vm.exited.load(Ordering::SeqCst) {
+                return Err(format_err!("vm_exited"));
+            }
+            if nsubs <= 0 {
+                return Ok(EINVAL);
+            }
+            struct Sub {
+                userdata: u64,
+                tag: u8,
+                clock_or_fd: u32,
+                deadline: u64,
+            }
+            let mut subs = Vec::with_capacity(nsubs as usize);
+            for i in 0..(nsubs as usize) {
+                let b = inp as usize + 48 * i;
+                let userdata = vm.mem_read_u64(b);
+                let mut t = [0u8; 1];
+                vm.mem_read(b + 8, &mut t);
+                let tag = t[0];
+                let clock_or_fd = vm.mem_read_u32(b + 16);
+                let deadline = if tag == EVENTTYPE_CLOCK {
+                    let timeout = vm.mem_read_u64(b + 24);
+                    let flags = vm.mem_read_u16(b + 40);
+                    let now = if clock_or_fd == 0 { vm.realtime_ns() } else { vm.monotonic_ns() };
+                    if (flags & SUBCLOCK_ABSTIME) != 0 { timeout } else { now.saturating_add(timeout) }
+                } else {
+                    0
+                };
+                subs.push(Sub { userdata, tag, clock_or_fd, deadline });
+            }
+
+            let collect_ready = |stdin_len: usize| -> Vec<(u64, u16, u8, u64)> {
+                let mut evs = Vec::new();
+                for s in &subs {
+                    if s.tag == EVENTTYPE_CLOCK {
+                        let now = if s.clock_or_fd == 0 { vm.realtime_ns() } else { vm.monotonic_ns() };
+                        if now >= s.deadline {
+                            evs.push((s.userdata, 0, s.tag, 0));
+                        }
+                    } else if s.tag == EVENTTYPE_FD_READ && s.clock_or_fd == 0 {
+                        if stdin_len > 0 {
+                            evs.push((s.userdata, 0, s.tag, stdin_len as u64));
+                        }
+                    } else if s.tag == EVENTTYPE_FD_WRITE && (s.clock_or_fd == 1 || s.clock_or_fd == 2) {
+                        evs.push((s.userdata, 0, s.tag, 0));
+                    } else {
+                        evs.push((s.userdata, EBADF as u16, s.tag, 0));
+                    }
+                }
+                evs
+            };
+
+            let mut guard = vm.wake_mu.lock().unwrap();
+            let mut events = collect_ready(guard.len());
+            // Return immediately if any host IRQ (e.g. vsock) is already pending!
+            if events.is_empty() && vm.pending_irqs() == 0 && !vm.exited.load(Ordering::SeqCst) {
+                let mut min_wait_ns = u64::MAX;
+                for s in &subs {
+                    if s.tag == EVENTTYPE_CLOCK {
+                        let now = if s.clock_or_fd == 0 { vm.realtime_ns() } else { vm.monotonic_ns() };
+                        min_wait_ns = min_wait_ns.min(s.deadline.saturating_sub(now));
+                    }
+                }
+                let wait = if min_wait_ns == u64::MAX {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_nanos(min_wait_ns.min(50_000_000))
+                };
+                let (g, _) = vm.wake_cv.wait_timeout(guard, wait).unwrap();
+                guard = g;
+                events = collect_ready(guard.len());
+            }
+            drop(guard);
+
+            if vm.exited.load(Ordering::SeqCst) {
+                return Err(format_err!("vm_exited"));
+            }
+
+            for (i, (ud, err, ty, nb)) in events.iter().enumerate() {
+                let b = out as usize + 32 * i;
+                let mut ev = [0u8; 32];
+                ev[0..8].copy_from_slice(&ud.to_le_bytes());
+                ev[8..10].copy_from_slice(&err.to_le_bytes());
+                ev[10] = *ty;
+                ev[16..24].copy_from_slice(&nb.to_le_bytes());
+                vm.mem_write(b, &ev);
+            }
+            vm.mem_write_u32(nevents as usize, events.len() as u32);
+            Ok(ESUCCESS)
+        },
+    )?;
+    linker.func_wrap("wasi_snapshot_preview1", "sched_yield", |caller: Caller<'_, TaskStore>| -> Result<i32> {
+        if caller.data().vm.exited.load(Ordering::SeqCst) {
+            return Err(format_err!("vm_exited"));
+        }
+        Ok(ESUCCESS)
+    })?;
+    linker.func_wrap("wasi_snapshot_preview1", "proc_exit", |caller: Caller<'_, TaskStore>, code: i32| -> Result<()> {
+        caller.data().vm.trigger_exit(code);
+        Err(format_err!("vm_exited"))
+    })?;
+
+    Ok(linker)
+}
+
+fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance, GlobalHandles)> {
+    let limits = StoreLimitsBuilder::new()
+        .memory_size(vm.memory_bytes + (32 << 20))
+        .tables(16)
+        .instances(1024)
+        .build();
+
+    let mut store = Store::new(
+        &vm.engine,
+        TaskStore {
+            vm: vm.clone(),
+            globals: None,
+            init_flag_val: 0,
+            jit: TaskJitState::default(),
+            limits,
+        },
+    );
+    store.limiter(|data| &mut data.limits);
+    store.set_epoch_deadline(1);
+    store.epoch_deadline_callback(|store_ctx| {
+        let vm = &store_ctx.data().vm;
+        if vm.exited.load(Ordering::SeqCst) {
+            return Err(format_err!("vm_exited"));
+        }
+        if let Some(dl) = vm.vm_deadline {
+            if Instant::now() >= dl {
+                vm.timed_out.store(true, Ordering::SeqCst);
+                vm.trigger_exit(124);
+                return Err(format_err!("vm_timeout"));
+            }
+        }
+        Ok(UpdateDeadline::Continue(1))
+    });
+
+    let instance = if let Some(pre) = vm.instance_pre.get() {
+        pre.instantiate(&mut store)?
+    } else {
+        let linker = build_linker(vm, &store)?;
+        let pre = linker.instantiate_pre(&vm.module)?;
+        let inst = pre.instantiate(&mut store)?;
+        let _ = vm.instance_pre.set(pre);
+        inst
+    };
+    let init_flag_val = instance
+        .get_global(&mut store, "__wasm_init_memory_flag")
+        .map(|g| match g.get(&mut store) {
+            Val::I32(v) => v as i64,
+            Val::I64(v) => v,
+            _ => 0,
+        })
+        .unwrap_or(0);
+    if vm.irq_addr.load(Ordering::Acquire) == 0 {
+        if let Some(g) = instance.get_global(&mut store, "wasm_host_irqs") {
+            let addr = match g.get(&mut store) {
+                Val::I32(v) => v as u32 as usize,
+                Val::I64(v) => v as usize,
+                _ => 0,
+            };
+            if addr != 0 {
+                vm.irq_addr.store(addr, Ordering::Release);
+            }
+        }
+    }
+
+    let handles = GlobalHandles::from_instance(&instance, &mut store)?;
+    let table = instance.get_table(&mut store, "__indirect_function_table");
+    store.data_mut().globals = Some(handles);
+    store.data_mut().init_flag_val = init_flag_val;
+    store.data_mut().jit.table = table;
+
+    let mut task_jit = std::mem::take(&mut store.data_mut().jit);
+    vm.jit
+        .sync_task(&mut store, &vm.engine, &vm.memory, &mut task_jit)?;
+    store.data_mut().jit = task_jit;
+
+    Ok((store, instance, handles))
+}
+
+fn run_forked_task(vm: Arc<VmState>, prev: i64, next: i64, globals: CpuGlobals) -> Result<()> {
+    let (mut store, instance, handles) = instantiate_for_task(&vm)?;
+    handles.restore_store(&mut store, globals);
+    let ret_from_fork = instance.get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")?;
+    ret_from_fork.call(&mut store, (prev, next))?;
+    Ok(())
+}
+
+/// A live `unkernel` Linux VM running inside `wasmtime`.
+pub struct Vm {
+    state: Arc<VmState>,
+    vsock: Arc<VsockHost>,
+    p9: Arc<P9Server>,
+    sandbox_status: SandboxStatus,
+    timings: BootTimings,
+    boot_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Vm {
+    /// Boot an air-gapped Linux VM with the given [`VmConfig`], waiting until `kwtty` is ready
+    /// and mounting any configured host directories over 9P2000.L.
+    pub fn boot(cfg: VmConfig) -> Result<Self> {
+        let t_total = Instant::now();
+        if cfg.memory_mib < 48 || cfg.memory_mib > 2048 {
+            bail!("memory_mib {} out of supported range (48..=2048)", cfg.memory_mib);
+        }
+
+        let mut wt_cfg = Config::new();
+        wt_cfg.wasm_threads(true);
+        wt_cfg.shared_memory(true);
+        wt_cfg.wasm_simd(true);
+        wt_cfg.epoch_interruption(true);
+        let engine = Engine::new(&wt_cfg)?;
+
+        let cache_root = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
+        let artifacts = prepare_artifacts(
+            &engine,
+            cfg.bundle_file.as_deref(),
+            cfg.distro.as_deref(),
+            cfg.distro_file.as_deref(),
+            &cache_root,
+            &cfg.unkernel_version,
+            cfg.offline,
+            true,
+            cfg.rebuild_cache,
+        )?;
+
+        let disk = if let Some(dp) = &artifacts.distro_path {
+            let f = File::open(dp).with_context(|| format!("open distro {}", dp.display()))?;
+            let size = f.metadata()?.len();
+            Some(ReadOnlyDisk { file: f, size })
+        } else {
+            None
+        };
+
+        // Ensure mounted host directories exist before Landlock locks down filesystem opens
+        let mut grants = Vec::with_capacity(cfg.mounts.len());
+        for m in &cfg.mounts {
+            if !m.host_path.exists() {
+                if !m.read_only {
+                    std::fs::create_dir_all(&m.host_path).with_context(|| {
+                        format!("create mount directory {}", m.host_path.display())
+                    })?;
+                } else {
+                    bail!("read-only mount directory does not exist: {}", m.host_path.display());
+                }
+            }
+            grants.push(SandboxPathGrant {
+                path: m.host_path.clone(),
+                read_only: m.read_only,
+            });
+        }
+
+        // Pre-open /proc/self/status before Landlock so peak_rss_mib() stays accurate without /proc opens
+        init_rss_handle();
+
+        // Apply optional Linux Landlock self-sandboxing BEFORE booting any Wasm code or spawning kthreads
+        let sandbox_status = if cfg.sandbox || cfg.require_sandbox {
+            match apply_landlock(&grants) {
+                Ok(st) => {
+                    if cfg.require_sandbox && !st.enabled {
+                        bail!(
+                            "Landlock sandbox required but unavailable: {}",
+                            st.reason.unwrap_or_else(|| "unsupported kernel".into())
+                        );
+                    }
+                    st
+                }
+                Err(e) => bail!("failed to apply Landlock sandbox: {e}"),
+            }
+        } else {
+            SandboxStatus {
+                enabled: false,
+                landlock_abi: None,
+                net_blocked: false,
+                reason: Some("disabled by config".into()),
+            }
+        };
+
+        let pages = cfg.memory_mib * 16; // 64 KiB Wasm pages
+        let memory_bytes = (pages as usize) * 65536;
+        let memory = SharedMemory::new(&engine, MemoryType::shared(pages, pages))?;
+
+        let vm_deadline = cfg.vm_timeout.map(|d| Instant::now() + d);
+        let state = Arc::new(VmState {
+            engine: engine.clone(),
+            module: artifacts.module,
+            instance_pre: OnceLock::new(),
+            memory,
+            memory_bytes,
+            boot_instant: Instant::now(),
+            args: vec![
+                b"vmlinux\0".to_vec(),
+                format!("{}\0", artifacts.cmdline).into_bytes(),
+            ],
+            initrd: Arc::new(artifacts.initrd),
+            disk,
+            forward_console: cfg.forward_console,
+            vm_deadline,
+            irq_addr: AtomicUsize::new(0),
+            resumers: Mutex::new(HashMap::new()),
+            switches: AtomicI32::new(0),
+            wake_mu: Mutex::new(VecDeque::new()),
+            wake_cv: Condvar::new(),
+            open_files: Mutex::new(HashMap::new()),
+            jit: SharedJitState::new(cfg.jit),
+            vsock: Mutex::new(None),
+            exited: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            exit_code: AtomicI32::new(0),
+        });
+
+        let state_irq = state.clone();
+        let vsock = VsockHost::new(Arc::new(move || {
+            state_irq.set_irq_bits(IRQ_VSOCK_BIT);
+        }));
+        *state.vsock.lock().unwrap() = Some(vsock.clone());
+
+        let p9 = P9Server::attach(&vsock);
+
+        // Background epoch ticker enforces hard VM timeout even during tight infinite loops
+        if cfg.vm_timeout.is_some() {
+            let st_tick = state.clone();
+            std::thread::Builder::new()
+                .name("unkernel-epoch-ticker".into())
+                .spawn(move || {
+                    while !st_tick.exited.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(50));
+                        st_tick.engine.increment_epoch();
+                        if let Some(dl) = st_tick.vm_deadline {
+                            if Instant::now() >= dl {
+                                st_tick.timed_out.store(true, Ordering::SeqCst);
+                                st_tick.trigger_exit(124);
+                                break;
+                            }
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        let t_boot = Instant::now();
+        let st_boot = state.clone();
+        let boot_thread = std::thread::Builder::new()
+            .name("unkernel-boot".into())
+            .stack_size(4 * 1024 * 1024)
+            .spawn(move || {
+                match instantiate_for_task(&st_boot) {
+                    Ok((mut store, instance, _)) => {
+                        match instance.get_typed_func::<(), ()>(&mut store, "_start") {
+                            Ok(start_fn) => {
+                                if let Err(e) = start_fn.call(&mut store, ()) {
+                                    let msg = e.to_string();
+                                    if !msg.contains("vm_exited")
+                                        && !msg.contains("task_dead")
+                                        && !msg.contains("vm_timeout")
+                                        && !st_boot.exited.load(Ordering::SeqCst)
+                                    {
+                                        eprintln!("[unkernel-rs] boot thread trap: {e:#}");
+                                        st_boot.trigger_exit(254);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[unkernel-rs] missing _start: {e:#}");
+                                st_boot.trigger_exit(254);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[unkernel-rs] boot instantiate failed: {e:#}");
+                        st_boot.trigger_exit(254);
+                    }
+                }
+            })
+            .context("spawn boot thread")?;
+
+        // Wait for guest kwtty readiness by running `true`
+        let mut ready_probe = ExecOptions::new("true", Vec::<String>::new());
+        ready_probe.timeout_ms = Some(
+            cfg.vm_timeout
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(30_000),
+        );
+        let probe_res = exec_subprocess(&vsock, &ready_probe);
+        if let Err(e) = probe_res {
+            state.trigger_exit(1);
+            return Err(e.context("guest failed to reach kwtty readiness"));
+        }
+        let ready_ms = t_boot.elapsed().as_millis() as u64;
+
+        // Mount configured host directories via 9P2000.L over vsock
+        for m in &cfg.mounts {
+            if let Err(e) = p9.mount_in_guest(&vsock, &m.host_path, &m.guest_path, m.read_only, 15_000) {
+                state.trigger_exit(1);
+                return Err(e);
+            }
+        }
+
+        let timings = BootTimings {
+            module_load_ms: artifacts.load_ms,
+            from_cwasm_cache: artifacts.from_cwasm_cache,
+            ready_ms,
+            total_boot_ms: t_total.elapsed().as_millis() as u64,
+            peak_rss_mib: peak_rss_mib(),
+        };
+
+        Ok(Self {
+            state,
+            vsock,
+            p9,
+            sandbox_status,
+            timings,
+            boot_thread: Some(boot_thread),
+        })
+    }
+
+    /// Execute a command inside the guest Linux VM and capture stdout, stderr, and exit status.
+    pub fn exec(&self, opts: &ExecOptions) -> Result<ExecResult> {
+        if self.state.exited.load(Ordering::SeqCst) {
+            if self.state.timed_out.load(Ordering::SeqCst) {
+                bail!("VM timed out");
+            }
+            bail!("VM has already exited");
+        }
+        let res = exec_subprocess(&self.vsock, opts);
+        if res.is_err() && self.state.timed_out.load(Ordering::SeqCst) {
+            bail!("VM timed out (epoch interrupted)");
+        }
+        res
+    }
+
+    /// Dynamically mount an additional host directory at runtime via 9P2000.L.
+    pub fn mount(&self, host_path: &std::path::Path, guest_path: &str, read_only: bool) -> Result<()> {
+        self.p9
+            .mount_in_guest(&self.vsock, host_path, guest_path, read_only, 15_000)
+    }
+
+    /// Attach an interactive PTY shell to host stdin/stdout.
+    pub fn interactive_pty(
+        &self,
+        cols: u16,
+        rows: u16,
+        user: Option<&str>,
+        cwd: Option<&str>,
+        program: Option<&str>,
+        args: &[String],
+    ) -> Result<i32> {
+        run_interactive_pty(&self.vsock, cols, rows, user, cwd, program, args)
+    }
+
+    pub fn jit_stats(&self) -> JitStats {
+        self.state.jit.stats()
+    }
+
+    pub fn timings(&self) -> BootTimings {
+        let mut t = self.timings.clone();
+        t.peak_rss_mib = peak_rss_mib();
+        t
+    }
+
+    pub fn sandbox_status(&self) -> &SandboxStatus {
+        &self.sandbox_status
+    }
+
+    pub fn switches(&self) -> i32 {
+        self.state.switches.load(Ordering::Relaxed)
+    }
+
+    pub fn timed_out(&self) -> bool {
+        self.state.timed_out.load(Ordering::SeqCst)
+    }
+
+    /// Gracefully power off the guest Linux kernel and release host resources.
+    pub fn shutdown(&mut self) {
+        if !self.state.exited.load(Ordering::SeqCst) {
+            let mut opts = ExecOptions::new("poweroff", Vec::<String>::new());
+            opts.user = Some("root".to_string());
+            opts.timeout_ms = Some(1500);
+            let _ = exec_subprocess(&self.vsock, &opts);
+
+            let wait_until = Instant::now() + Duration::from_millis(800);
+            while !self.state.exited.load(Ordering::SeqCst) && Instant::now() < wait_until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.state.trigger_exit(0);
+        }
+        if let Some(h) = self.boot_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_spec_parsing() {
+        let rw = MountSpec::parse("./work:/workspace").unwrap();
+        assert_eq!(rw.host_path, PathBuf::from("./work"));
+        assert_eq!(rw.guest_path, "/workspace");
+        assert!(!rw.read_only);
+
+        let ro = MountSpec::parse("/tmp/src:/mnt/src:ro").unwrap();
+        assert!(ro.read_only);
+        assert_eq!(ro.guest_path, "/mnt/src");
+
+        assert!(MountSpec::parse("/only-one").is_err());
+        assert!(MountSpec::parse("a:b:invalid").is_err());
+    }
+}

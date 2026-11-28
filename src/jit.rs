@@ -1,0 +1,317 @@
+//! Cranelift-backed `kw_host_jit_*` implementation for `unkernel`'s `kwemu` aarch64 JIT.
+//!
+//! Each compiled ARM64 basic block is emitted by the guest kernel as a tiny Wasm module
+//! importing `env.memory` and `env.table` and exporting function `f`. We compile each block
+//! ONCE via `wasmtime::Module::new` (which is `Send + Sync`) and share it across all per-task
+//! `Store`s using a lock-free `jit_epoch` check on task resume.
+
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+use wasmtime::{AsContextMut, Engine, Extern, Instance, Module, Ref, Result, SharedMemory, Table, Val, format_err};
+
+// Matches upstream `JitHost` capability bitmask (`core.mjs`)
+const CAP_AVAILABLE: i32 = 1;
+const CAP_MEM32: i32 = 2;
+const CAP_SHARED: i32 = 8;
+const CAP_TABLE: i32 = 16;
+const CAP_SIMD: i32 = 32;
+const WARM_FLAG: i32 = 1;
+const MAX_JIT_MODULE_BYTES: usize = 1 << 20;
+
+/// Runtime statistics for `kwemu` -> Cranelift dynamic guest block compilation.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct JitStats {
+    pub enabled: bool,
+    pub requested: bool,
+    pub compiled: u64,
+    pub live: u64,
+    pub max_live: u64,
+    pub freed: u64,
+    pub failed: u64,
+    pub compile_ms: f64,
+    pub max_compile_ms: f64,
+    pub bytes: u64,
+}
+
+struct JitSlotEntry {
+    epoch: u64,
+    module: Option<Module>, // None = freed, restore original table entry
+}
+
+struct JitInner {
+    slots: HashMap<u32, JitSlotEntry>,
+    live_slots: usize,
+    stats: JitStats,
+}
+
+/// VM-wide shared JIT table synchronized across all kernel task `Store`s via `epoch`.
+pub struct SharedJitState {
+    enabled: bool,
+    epoch: AtomicU64,
+    inner: Mutex<JitInner>,
+}
+
+/// Per-task (`Store`-local) mirror of `__indirect_function_table` JIT slots.
+pub struct TaskJitState {
+    pub table: Option<Table>,
+    saved_originals: HashMap<u32, Ref>,
+    synced_epoch: u64,
+}
+
+impl Default for TaskJitState {
+    fn default() -> Self {
+        Self {
+            table: None,
+            saved_originals: HashMap::new(),
+            synced_epoch: 0,
+        }
+    }
+}
+
+impl SharedJitState {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            epoch: AtomicU64::new(0),
+            inner: Mutex::new(JitInner {
+                slots: HashMap::new(),
+                live_slots: 0,
+                stats: JitStats {
+                    enabled,
+                    ..Default::default()
+                },
+            }),
+        }
+    }
+
+    pub fn stats(&self) -> JitStats {
+        self.inner.lock().unwrap().stats.clone()
+    }
+
+    /// Return the `kw_host_jit_caps()` bitmask.
+    pub fn caps(&self, has_table: bool, memory64: bool) -> i32 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.stats.requested = true;
+        if !self.enabled || !has_table {
+            return 0;
+        }
+        CAP_AVAILABLE
+            | if memory64 { 0 } else { CAP_MEM32 }
+            | CAP_SHARED
+            | CAP_TABLE
+            | CAP_SIMD
+    }
+
+    /// Lock-free fast-path check; instantiates any newly compiled/freed JIT slots into `store`.
+    pub fn sync_task<T: 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        engine: &Engine,
+        memory: &SharedMemory,
+        task_jit: &mut TaskJitState,
+    ) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let current_epoch = self.epoch.load(Ordering::Acquire);
+        if task_jit.synced_epoch == current_epoch {
+            return Ok(());
+        }
+        let Some(table) = task_jit.table else {
+            task_jit.synced_epoch = current_epoch;
+            return Ok(());
+        };
+
+        // Collect updates newer than task_jit.synced_epoch while holding the lock briefly
+        let updates: Vec<(u32, Option<Module>)> = {
+            let inner = self.inner.lock().unwrap();
+            inner
+                .slots
+                .iter()
+                .filter(|(_, e)| e.epoch > task_jit.synced_epoch)
+                .map(|(&slot, e)| (slot, e.module.clone()))
+                .collect()
+        };
+
+        for (slot, maybe_mod) in updates {
+            let idx = slot as u64;
+            if idx >= table.size(&store) {
+                continue;
+            }
+            match maybe_mod {
+                Some(module) => {
+                    let func = instantiate_jit_module(&mut store, engine, memory, table, &module)?;
+                    if !task_jit.saved_originals.contains_key(&slot) {
+                        if let Some(orig) = table.get(&mut store, idx) {
+                            task_jit.saved_originals.insert(slot, orig);
+                        }
+                    }
+                    table.set(&mut store, idx, Ref::Func(Some(func)))?;
+                }
+                None => {
+                    if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                        let _ = table.set(&mut store, idx, orig);
+                    }
+                }
+            }
+        }
+        task_jit.synced_epoch = current_epoch;
+        Ok(())
+    }
+
+    /// Compile a guest-emitted Wasm module for `slot` and install it into the current task + shared cache.
+    pub fn compile<T: 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        engine: &Engine,
+        memory: &SharedMemory,
+        task_jit: &mut TaskJitState,
+        wasm_bytes: &[u8],
+        slot: u32,
+        flags: i32,
+    ) -> i32 {
+        if !self.enabled {
+            return -1;
+        }
+        let t0 = Instant::now();
+        let res = (|| -> Result<()> {
+            let table = task_jit
+                .table
+                .ok_or_else(|| format_err!("kernel exports no __indirect_function_table"))?;
+            if wasm_bytes.is_empty() || wasm_bytes.len() > MAX_JIT_MODULE_BYTES {
+                return Err(format_err!("bad jit module size {}", wasm_bytes.len()));
+            }
+            let idx = slot as u64;
+            if idx >= table.size(&store) {
+                return Err(format_err!("bad jit table slot {slot}"));
+            }
+
+            // Ensure current task is synced before bumping epoch
+            self.sync_task(&mut store, engine, memory, task_jit)?;
+
+            let module = Module::new(engine, wasm_bytes)?;
+            let func = instantiate_jit_module(&mut store, engine, memory, table, &module)?;
+
+            if (flags & WARM_FLAG) != 0 {
+                let ty = func.ty(&store);
+                let args: Vec<Val> = ty
+                    .params()
+                    .map(|p| match p {
+                        wasmtime::ValType::I32 => Val::I32(0),
+                        wasmtime::ValType::I64 => Val::I64(0),
+                        wasmtime::ValType::F32 => Val::F32(0),
+                        wasmtime::ValType::F64 => Val::F64(0),
+                        _ => Val::I64(0),
+                    })
+                    .collect();
+                let mut results = vec![Val::I64(0); ty.results().len()];
+                let _ = func.call(&mut store, &args, &mut results);
+            }
+
+            if !task_jit.saved_originals.contains_key(&slot) {
+                if let Some(orig) = table.get(&mut store, idx) {
+                    task_jit.saved_originals.insert(slot, orig);
+                }
+            }
+            table.set(&mut store, idx, Ref::Func(Some(func)))?;
+
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let new_epoch = {
+                let mut inner = self.inner.lock().unwrap();
+                let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
+                let was_live = inner
+                    .slots
+                    .get(&slot)
+                    .is_some_and(|e| e.module.is_some());
+                if was_live {
+                    inner.stats.freed += 1;
+                } else {
+                    inner.live_slots += 1;
+                }
+                inner.slots.insert(
+                    slot,
+                    JitSlotEntry {
+                        epoch: next_ep,
+                        module: Some(module),
+                    },
+                );
+                inner.stats.compiled += 1;
+                inner.stats.bytes += wasm_bytes.len() as u64;
+                inner.stats.compile_ms += ms;
+                if ms > inner.stats.max_compile_ms {
+                    inner.stats.max_compile_ms = ms;
+                }
+                inner.stats.live = inner.live_slots as u64;
+                if inner.stats.live > inner.stats.max_live {
+                    inner.stats.max_live = inner.stats.live;
+                }
+                self.epoch.store(next_ep, Ordering::Release);
+                next_ep
+            };
+            task_jit.synced_epoch = new_epoch;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => 0,
+            Err(_) => {
+                let mut inner = self.inner.lock().unwrap();
+                inner.stats.failed += 1;
+                -1
+            }
+        }
+    }
+
+    /// Free `slot`, restoring the saved fallback entry in this task and marking it freed globally.
+    pub fn free<T: 'static>(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        task_jit: &mut TaskJitState,
+        slot: u32,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if let Some(table) = task_jit.table {
+            if let Some(orig) = task_jit.saved_originals.remove(&slot) {
+                let _ = table.set(&mut store, slot as u64, orig);
+            }
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.slots.get_mut(&slot) {
+            if entry.module.is_some() {
+                let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
+                entry.module = None;
+                entry.epoch = next_ep;
+                inner.live_slots = inner.live_slots.saturating_sub(1);
+                inner.stats.freed += 1;
+                inner.stats.live = inner.live_slots as u64;
+                self.epoch.store(next_ep, Ordering::Release);
+                task_jit.synced_epoch = next_ep;
+            }
+        }
+    }
+}
+
+fn instantiate_jit_module<T: 'static>(
+    mut store: impl AsContextMut<Data = T>,
+    _engine: &Engine,
+    memory: &SharedMemory,
+    table: Table,
+    module: &Module,
+) -> Result<wasmtime::Func> {
+    let mut imports = Vec::with_capacity(2);
+    for imp in module.imports() {
+        match (imp.module(), imp.name()) {
+            ("env", "memory") => imports.push(Extern::SharedMemory(memory.clone())),
+            ("env", "table") => imports.push(Extern::Table(table)),
+            (m, n) => return Err(format_err!("unexpected jit import {m}.{n}")),
+        }
+    }
+    let inst = Instance::new(&mut store, module, &imports)?;
+    inst.get_func(&mut store, "f")
+        .ok_or_else(|| format_err!("jit module exports no function 'f'"))
+}

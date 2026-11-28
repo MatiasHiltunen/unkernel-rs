@@ -1,0 +1,148 @@
+# unkernel-rs
+
+Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) (**Linux 7.x compiled to WebAssembly**) directly on **`wasmtime`** — with **zero Node.js, zero V8, zero JSPI, zero Docker, and zero `/dev/kvm`**.
+
+> **Status:** Early local v0.1 prototype pinned to `unkernel v0.2.0-261127-3b71fa5` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`).
+
+## Highlights
+
+- **Single native binary (~19 MiB):** Boots an unmodified Linux 7.3.4+ kernel and Alpine `aarch64` rootfs with no Node.js runtime or hypervisor privileges.
+- **Zero-Node bootstrap:** Native Rust `KWP1` kernel patch unpacker ([`src/kwpatch.rs`](src/kwpatch.rs)), pinned HTTPS artifact fetch with SHA-256 verification ([`src/cache.rs`](src/cache.rs)), and version-keyed `.cwasm` AOT precompilation cache (**~5 ms** cached load).
+- **Structured `exec`, interactive PTY, and NDJSON daemon:** Full host virtio-vsock bridge ([`src/vsock.rs`](src/vsock.rs)) speaking `kwtty` ([`src/kwtty.rs`](src/kwtty.rs)) for separated stdout/stderr/exit codes, fake-root (`uid=0`), interactive shells, and a long-lived `serve` mode for AI coding agents.
+- **Scoped 9P2000.L host mounts:** Mount host directories into the guest (`--mount ./work:/workspace[:ro]`) with strict canonical root confinement (blocks `..` and symlink escapes outside the mount) and `EROFS` enforcement ([`src/fs9p.rs`](src/fs9p.rs)).
+- **Cranelift guest JIT (`kw_host_jit_*`):** Compiles guest-emitted `aarch64` basic-block Wasm modules via Cranelift and syncs `__indirect_function_table` slots across per-task `Store`s via a lock-free atomic `jit_epoch` check ([`src/jit.rs`](src/jit.rs)).
+- **Defense-in-depth sandboxing:** Air-gapped by default (no network or host FS imports exposed), `wasmtime` `StoreLimits` + `epoch_interruption` hard VM timeouts, and optional outer Linux **Landlock (ABI v1–v4) + `PR_SET_NO_NEW_PRIVS`** self-sandboxing blocking all host paths outside explicit mounts and blocking host TCP bind/connect on ABI v4+ ([`src/sandbox.rs`](src/sandbox.rs)).
+
+---
+
+## Architecture: Hosting `unkernel` Without JSPI
+
+Upstream `unkernel` relies on V8/Node's experimental WebAssembly JSPI (`WebAssembly.Suspending`) to suspend/resume Linux kernel task stacks during `wasm_switch_to`.
+
+`unkernel-rs` avoids JSPI, `Asyncify`, and unstable stack-switching proposals by unpacking the SMP kernel delta (`unkernel.kernel.smp.kwpatch`) bundled inside `unkernel.wasm`:
+
+1. **`env.memory` is `shared`** (`flags=0x3`) — maps directly to stable `wasmtime::SharedMemory`.
+2. **0 active data segments, 38 passive data segments**, initialized once atomically via `__wasm_init_memory` / `__wasm_init_memory_flag` — instantiating additional `wasmtime::Instance`s on the same `SharedMemory` never overwrites kernel `.data`.
+3. **Only 5 mutable globals** (all exported by name): `__stack_pointer`, `__tls_base`, `current`, `kw_irq_flags`, and `kw_irq_word`.
+
+```text
++-----------------------------------------------------------------------+
+| Outer OS Sandbox (Linux Landlock ABI v4 + PR_SET_NO_NEW_PRIVS)        |
+|   - Host FS restricted strictly to explicit --mount dirs (or none)    |
+|   - Host TCP bind/connect blocked on Landlock ABI v4+                 |
+|                                                                       |
+|  +-----------------------------------------------------------------+  |
+|  | Rust + Wasmtime Host (StoreLimits + Epoch Timeout)              |  |
+|  |                                                                 |  |
+|  |   SharedMemory (128 MiB guest RAM)   <-- shared by all tasks    |  |
+|  |   InstancePre<TaskStore>             <-- pre-linked once        |  |
+|  |                                                                 |  |
+|  |   [kthread 0]  <-- 5 globals + token via sync_channel(1) -->    |  |
+|  |   [kthread 1]      (single-CPU cooperative, wasm_cpu_count=1)   |  |
+|  |                                                                 |  |
+|  |   Drivers: Block RO (.erofs) | Vsock + IRQ | Cranelift JIT      |  |
+|  |   Services: kwtty (port 1022) | 9P2000.L (port 564)             |  |
+|  +-----------------------------------------------------------------+  |
++-----------------------------------------------------------------------+
+```
+
+On `wasm_switch_to(prev, next, is_new, prev_dead)`:
+- The outgoing task saves the 5 mutable globals and transfers them + execution token to `next` over an `mpsc::sync_channel(1)`.
+- When `next` resumes, it restores the 5 globals and performs a single atomic `Acquire` check against `jit_epoch` (zero overhead when no new JIT block was compiled).
+- Dead tasks unwind immediately when `prev_dead != 0` or `wasm_stack_drop` is called.
+- Host interrupts (`vsock` packets, console input) atomically OR bits into the exported `wasm_host_irqs` linear-memory word and wake `poll_oneoff` via `Condvar`.
+
+---
+
+## Quick Start
+
+```bash
+# Build release binary
+cargo build --release
+
+# Download/verify pinned unkernel.wasm + alpine.erofs and precompile .cwasm cache
+./target/release/unkernel-rs fetch
+
+# Run an air-gapped, Landlock-sandboxed Linux command
+./target/release/unkernel-rs exec --sandbox -- uname -a
+
+# Mount a local directory read-write at /workspace (or append :ro for read-only)
+./target/release/unkernel-rs exec --sandbox -m ./work:/workspace -- sh -c 'ls -la /workspace'
+
+# Fake-root inside the disposable guest overlay rootfs
+./target/release/unkernel-rs exec --sandbox -u root -- id
+
+# Hard CPU/wall-clock timeout via Wasmtime epoch interruption
+./target/release/unkernel-rs exec --sandbox --vm-timeout-ms 1500 -- sh -c 'while :; do :; done'
+
+# Interactive PTY shell
+./target/release/unkernel-rs shell --sandbox
+
+# Long-lived NDJSON daemon for external AI agents (Go/Python/Node/shell)
+printf '{"id":1,"cmd":"uname -sr"}\n{"id":2,"cmd":"id -u","user":"root"}\n{"shutdown":true}\n' \
+  | ./target/release/unkernel-rs serve --sandbox
+```
+
+### Rust Library API
+
+```rust
+use std::time::Duration;
+use unkernel_rs::{ExecOptions, MountSpec, Vm, VmConfig};
+
+fn main() -> wasmtime::Result<()> {
+    let mut cfg = VmConfig::default();
+    cfg.sandbox = true;
+    cfg.vm_timeout = Some(Duration::from_secs(10));
+    cfg.mounts.push(MountSpec::parse("./work:/workspace:ro")?);
+
+    let mut vm = Vm::boot(cfg)?;
+    let res = vm.exec(&ExecOptions::shell("uname -sr && ls /workspace"))?;
+    println!("exit={:?}\n{}", res.exit_code, res.stdout_lossy());
+    vm.shutdown();
+    Ok(())
+}
+```
+
+---
+
+## Benchmarks (2026-11-28, Linux x86_64 host, Alpine 3.24.4 / Linux 7.3.4+ `aarch64`, 128 MiB guest)
+
+Reproduce locally with `./target/release/unkernel-rs bench`.
+
+| Metric | Node.js (`v23.11.1` + JSPI) | `unkernel-rs` (`wasmtime 48`) |
+| --- | --- | --- |
+| Runtime footprint | Node.js + `unkernel` npm pkg | **19 MiB** native binary (+ 26 MiB `.cwasm` cache) |
+| Module load / compile | 103 ms (`createKernel`) | ~2.2 s cold AOT → **5–6 ms** cached `.cwasm` |
+| Cold boot → first `exec("true")` | **379 ms** | **254–279 ms** (total process start to ready) |
+| Peak host RSS (`VmHWM`, single VM) | **231.9 MiB** | **72.9 MiB** (**3.2× less RAM**) |
+| `exec("true")` round-trip latency | **3.4 ms** | **6.8 ms** (5-run average) |
+| `seq 50000 \| sort -r` (JIT ON) | **1,340 ms** (V8 Liftoff: 90 ms compile) | **2,419 ms** (Cranelift: 793 ms compile / 1.63 s run, 96 blocks) |
+| `seq 50000 \| sort -r` (JIT OFF) | — | **4,228 ms** (**1.75×** Cranelift JIT speedup) |
+| Native host baseline (`seq 50000 \| sort -r`) | **27–47 ms** | **27–47 ms** |
+
+### Honest Tradeoffs
+
+- **Where `unkernel-rs` shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or developer machines for short untrusted agent scripts/tools where **73 MiB RAM**, **~270 ms cold boot**, disposable fake `root`, and triple-layered isolation matter more than raw CPU throughput.
+- **Where other tools win:** Userspace binaries run via `kwemu` software `aarch64` emulation (even with Cranelift JIT, CPU-bound workloads are much slower than native). For heavy compilation builds (`cargo build`, `npm ci`), prefer `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`nono` / Landlock).
+- **Upstream ABI coupling:** `unkernel` (`v0.2.0`) is actively evolving; this crate pins and SHA-256-verifies `v0.2.0-261127-3b71fa5`.
+- **Headless scope:** Display/framebuffer, GPU (`virgl`/Vulkan), audio, evdev input, and host networking are intentionally omitted.
+
+---
+
+## Verification
+
+```bash
+cargo test --release
+```
+
+Tests verify native `kwpatch` SHA-256 identity, `exec` stdout/stderr/stdin/env/cwd/exit-code, fake-root + air-gap isolation, 9P2000.L read-write/read-only mounts + symlink escape blocking, Cranelift guest JIT block compilation, Wasmtime epoch hard timeout on infinite loops, and Linux Landlock ABI v4 NDJSON `serve` mode.
+
+---
+
+## Licensing
+
+`unkernel-rs` is dual-licensed under **MIT** ([LICENSE-MIT](LICENSE-MIT)) or **Apache-2.0** ([LICENSE-APACHE](LICENSE-APACHE)).
+
+Runtime artifacts downloaded and cached on first use remain under their respective upstream licenses:
+- `unkernel.wasm` (Linux 7.x kernel) — **GPL-2.0-only** (`pithings/unkernel`).
+- Distro images (`alpine.erofs`, etc.) — licenses of their included distribution packages.
