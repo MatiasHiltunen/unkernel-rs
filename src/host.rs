@@ -197,15 +197,21 @@ impl GlobalHandles {
     }
 
     fn restore_caller(&self, caller: &mut Caller<'_, TaskStore>, g: CpuGlobals) {
-        let _ = self.stack_pointer.set(&mut *caller, Val::I64(g.stack_pointer));
+        let _ = self
+            .stack_pointer
+            .set(&mut *caller, Val::I64(g.stack_pointer));
         let _ = self.tls_base.set(&mut *caller, Val::I64(g.tls_base));
         let _ = self.current.set(&mut *caller, Val::I64(g.current));
-        let _ = self.kw_irq_flags.set(&mut *caller, Val::I32(g.kw_irq_flags));
+        let _ = self
+            .kw_irq_flags
+            .set(&mut *caller, Val::I32(g.kw_irq_flags));
         let _ = self.kw_irq_word.set(&mut *caller, Val::I64(g.kw_irq_word));
     }
 
     fn restore_store(&self, store: &mut Store<TaskStore>, g: CpuGlobals) {
-        let _ = self.stack_pointer.set(&mut *store, Val::I64(g.stack_pointer));
+        let _ = self
+            .stack_pointer
+            .set(&mut *store, Val::I64(g.stack_pointer));
         let _ = self.tls_base.set(&mut *store, Val::I64(g.tls_base));
         let _ = self.current.set(&mut *store, Val::I64(g.current));
         let _ = self.kw_irq_flags.set(&mut *store, Val::I32(g.kw_irq_flags));
@@ -488,12 +494,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     handles.restore_caller(&mut caller, msg.globals);
                     // Fast lock-free JIT epoch sync on resume
                     let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
-                    let sync_res = vm.jit.sync_task(
-                        &mut caller,
-                        &vm.engine,
-                        &vm.memory,
-                        &mut task_jit,
-                    );
+                    let sync_res =
+                        vm.jit
+                            .sync_task(&mut caller, &vm.engine, &vm.memory, &mut task_jit);
                     caller.data_mut().jit = task_jit;
                     sync_res?;
                     Ok(msg.prev_task)
@@ -503,21 +506,39 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         },
     )?;
 
-    linker.func_wrap("unkernel", "wasm_stack_drop", |caller: Caller<'_, TaskStore>, task: i64| {
-        caller.data().vm.resumers.lock().unwrap().remove(&task);
-    })?;
-    linker.func_wrap("unkernel", "wasm_init_flag", |caller: Caller<'_, TaskStore>| -> i64 {
-        caller.data().init_flag_val
-    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_stack_drop",
+        |caller: Caller<'_, TaskStore>, task: i64| {
+            caller.data().vm.resumers.lock().unwrap().remove(&task);
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_init_flag",
+        |caller: Caller<'_, TaskStore>| -> i64 { caller.data().init_flag_val },
+    )?;
     linker.func_wrap("unkernel", "wasm_cpu_count", || -> i32 { 1 })?;
-    linker.func_wrap("unkernel", "wasm_cpu_start", |_: i32, _: i64| -> i32 { -ENODEV })?;
-    linker.func_wrap("unkernel", "wasm_snapshot_point", |_: i32, _: i64, _: i64, _: i64| -> i32 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_dump_stacktrace", |caller: Caller<'_, TaskStore>, buf: i64, max: i64| {
-        if max > 0 {
-            caller.data().vm.mem_write(buf as usize, &[0u8]);
-        }
+    linker.func_wrap("unkernel", "wasm_cpu_start", |_: i32, _: i64| -> i32 {
+        -ENODEV
     })?;
-    linker.func_wrap("unkernel", "wasm_driver_console_size", || -> i32 { (120 << 16) | 40 })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_snapshot_point",
+        |_: i32, _: i64, _: i64, _: i64| -> i32 { 0 },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_dump_stacktrace",
+        |caller: Caller<'_, TaskStore>, buf: i64, max: i64| {
+            if max > 0 {
+                caller.data().vm.mem_write(buf as usize, &[0u8]);
+            }
+        },
+    )?;
+    linker.func_wrap("unkernel", "wasm_driver_console_size", || -> i32 {
+        (120 << 16) | 40
+    })?;
 
     // 3. Multi-disk block driver (dev 0 = RO distro EROFS, dev 1 = optional RW/COW persistent ext4)
     linker.func_wrap(
@@ -679,7 +700,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             pkt.len() as i32
         },
     )?;
-    linker.func_wrap("unkernel", "wasm_driver_vsock_keep", |_: i32, _: i32| -> i32 { 0 })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_vsock_keep",
+        |_: i32, _: i32| -> i32 { 0 },
+    )?;
 
     // 5. Cranelift guest JIT (kw_host_jit_*)
     linker.func_wrap(
@@ -728,24 +753,62 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     )?;
 
     // 6. Disabled air-gapped headless stubs (fb, virtio, shm, net, input, sound)
-    linker.func_wrap("unkernel", "wasm_driver_fb_init", || -> i64 { -ENODEV as i64 })?;
+    linker.func_wrap("unkernel", "wasm_driver_fb_init", || -> i64 {
+        -ENODEV as i64
+    })?;
     linker.func_wrap("unkernel", "wasm_driver_fb_mode", || -> i32 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_driver_fb_attach", |_: i64, _: i32, _: i32, _: i32, _: i32| -> i32 { -ENODEV })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_fb_attach",
+        |_: i64, _: i32, _: i32, _: i32, _: i32| -> i32 { -ENODEV },
+    )?;
 
     linker.func_wrap("unkernel", "wasm_driver_virtio_init", |_: i32| -> i32 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_features", |_: i32| -> i64 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_set_features", |_: i32, _: i64| -> i32 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_config", |_: i32, _: i32, _: i64, _: i32, _: i32| {})?;
+    linker.func_wrap("unkernel", "wasm_driver_virtio_features", |_: i32| -> i64 {
+        0
+    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_set_features",
+        |_: i32, _: i64| -> i32 { 0 },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_config",
+        |_: i32, _: i32, _: i64, _: i32, _: i32| {},
+    )?;
     linker.func_wrap("unkernel", "wasm_driver_virtio_status", |_: i32, _: i32| {})?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_queue_max", |_: i32, _: i32| -> i32 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_queue_set", |_: i32, _: i32, _: i32, _: i64, _: i64, _: i64| -> i32 { -ENODEV })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_queue_max",
+        |_: i32, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_queue_set",
+        |_: i32, _: i32, _: i32, _: i64, _: i64, _: i64| -> i32 { -ENODEV },
+    )?;
     linker.func_wrap("unkernel", "wasm_driver_virtio_notify", |_: i32, _: i32| {})?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_interrupt", |_: i32| -> i32 { 0 })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_interrupt",
+        |_: i32| -> i32 { 0 },
+    )?;
 
-    linker.func_wrap("unkernel", "wasm_driver_shm_init", |_: i32| -> i32 { -ENODEV })?;
-    linker.func_wrap("unkernel", "wasm_driver_shm_request", |_: i64, _: i32| -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_shm_init", |_: i32| -> i32 {
+        -ENODEV
+    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_shm_request",
+        |_: i64, _: i32| -> i32 { 0 },
+    )?;
     linker.func_wrap("unkernel", "wasm_driver_shm_reply", |_: i32, _: i32| {})?;
-    linker.func_wrap("unkernel", "wasm_driver_shm_attach", |_: i32, _: i32, _: i32, _: i64, _: i64, _: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_shm_attach",
+        |_: i32, _: i32, _: i32, _: i64, _: i64, _: i32| {},
+    )?;
     linker.func_wrap("unkernel", "wasm_driver_shm_detach", |_: i32| {})?;
 
     // 6b. Opt-in user-space NAT networking (air-gapped when cfg.net.enabled == false)
@@ -803,13 +866,29 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         },
     )?;
 
-    linker.func_wrap("unkernel", "wasm_driver_input_init", || -> i64 { -ENODEV as i64 })?;
-    linker.func_wrap("unkernel", "wasm_driver_input_read", |_: i64, _: i64| -> i64 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_input_init", || -> i64 {
+        -ENODEV as i64
+    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_input_read",
+        |_: i64, _: i64| -> i64 { 0 },
+    )?;
     linker.func_wrap("unkernel", "wasm_driver_input_state", |_: i32| {})?;
 
-    linker.func_wrap("unkernel", "wasm_driver_sound_init", || -> i64 { -ENODEV as i64 })?;
-    linker.func_wrap("unkernel", "wasm_driver_sound_event", |_: i32, _: i32, _: i32, _: i32| {})?;
-    linker.func_wrap("unkernel", "wasm_driver_sound_write", |_: i64, _: i64| -> i64 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_sound_init", || -> i64 {
+        -ENODEV as i64
+    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_sound_event",
+        |_: i32, _: i32, _: i32, _: i32| {},
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_sound_write",
+        |_: i64, _: i64| -> i64 { 0 },
+    )?;
 
     // 7. Minimal WASI (13 imports)
     linker.func_wrap(
@@ -939,13 +1018,25 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             ESUCCESS
         },
     )?;
-    linker.func_wrap("wasi_snapshot_preview1", "fd_close", |caller: Caller<'_, TaskStore>, fd: i32| -> i32 {
-        if caller.data().vm.open_files.lock().unwrap().remove(&(fd as u32)).is_some() {
-            ESUCCESS
-        } else {
-            EBADF
-        }
-    })?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "fd_close",
+        |caller: Caller<'_, TaskStore>, fd: i32| -> i32 {
+            if caller
+                .data()
+                .vm
+                .open_files
+                .lock()
+                .unwrap()
+                .remove(&(fd as u32))
+                .is_some()
+            {
+                ESUCCESS
+            } else {
+                EBADF
+            }
+        },
+    )?;
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "fd_filestat_get",
@@ -1007,7 +1098,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let mut name_bytes = vec![0u8; path_len as usize];
             vm.mem_read(path_ptr as usize, &mut name_bytes);
             let name = String::from_utf8_lossy(&name_bytes);
-            let clean = name.trim_start_matches(|c| c == '/' || c == '.');
+            let clean = name.trim_start_matches(['/', '.']);
             if clean != "initrd" || vm.initrd.is_empty() {
                 return ENOENT;
             }
@@ -1033,7 +1124,12 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "poll_oneoff",
-        |caller: Caller<'_, TaskStore>, inp: i32, out: i32, nsubs: i32, nevents: i32| -> Result<i32> {
+        |caller: Caller<'_, TaskStore>,
+         inp: i32,
+         out: i32,
+         nsubs: i32,
+         nevents: i32|
+         -> Result<i32> {
             let vm = &caller.data().vm;
             if vm.exited.load(Ordering::SeqCst) {
                 return Err(format_err!("vm_exited"));
@@ -1058,19 +1154,36 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 let deadline = if tag == EVENTTYPE_CLOCK {
                     let timeout = vm.mem_read_u64(b + 24);
                     let flags = vm.mem_read_u16(b + 40);
-                    let now = if clock_or_fd == 0 { vm.realtime_ns() } else { vm.monotonic_ns() };
-                    if (flags & SUBCLOCK_ABSTIME) != 0 { timeout } else { now.saturating_add(timeout) }
+                    let now = if clock_or_fd == 0 {
+                        vm.realtime_ns()
+                    } else {
+                        vm.monotonic_ns()
+                    };
+                    if (flags & SUBCLOCK_ABSTIME) != 0 {
+                        timeout
+                    } else {
+                        now.saturating_add(timeout)
+                    }
                 } else {
                     0
                 };
-                subs.push(Sub { userdata, tag, clock_or_fd, deadline });
+                subs.push(Sub {
+                    userdata,
+                    tag,
+                    clock_or_fd,
+                    deadline,
+                });
             }
 
             let collect_ready = |stdin_len: usize| -> Vec<(u64, u16, u8, u64)> {
                 let mut evs = Vec::new();
                 for s in &subs {
                     if s.tag == EVENTTYPE_CLOCK {
-                        let now = if s.clock_or_fd == 0 { vm.realtime_ns() } else { vm.monotonic_ns() };
+                        let now = if s.clock_or_fd == 0 {
+                            vm.realtime_ns()
+                        } else {
+                            vm.monotonic_ns()
+                        };
                         if now >= s.deadline {
                             evs.push((s.userdata, 0, s.tag, 0));
                         }
@@ -1078,7 +1191,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                         if stdin_len > 0 {
                             evs.push((s.userdata, 0, s.tag, stdin_len as u64));
                         }
-                    } else if s.tag == EVENTTYPE_FD_WRITE && (s.clock_or_fd == 1 || s.clock_or_fd == 2) {
+                    } else if s.tag == EVENTTYPE_FD_WRITE
+                        && (s.clock_or_fd == 1 || s.clock_or_fd == 2)
+                    {
                         evs.push((s.userdata, 0, s.tag, 0));
                     } else {
                         evs.push((s.userdata, EBADF as u16, s.tag, 0));
@@ -1094,7 +1209,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 let mut min_wait_ns = u64::MAX;
                 for s in &subs {
                     if s.tag == EVENTTYPE_CLOCK {
-                        let now = if s.clock_or_fd == 0 { vm.realtime_ns() } else { vm.monotonic_ns() };
+                        let now = if s.clock_or_fd == 0 {
+                            vm.realtime_ns()
+                        } else {
+                            vm.monotonic_ns()
+                        };
                         min_wait_ns = min_wait_ns.min(s.deadline.saturating_sub(now));
                     }
                 }
@@ -1126,16 +1245,24 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             Ok(ESUCCESS)
         },
     )?;
-    linker.func_wrap("wasi_snapshot_preview1", "sched_yield", |caller: Caller<'_, TaskStore>| -> Result<i32> {
-        if caller.data().vm.exited.load(Ordering::SeqCst) {
-            return Err(format_err!("vm_exited"));
-        }
-        Ok(ESUCCESS)
-    })?;
-    linker.func_wrap("wasi_snapshot_preview1", "proc_exit", |caller: Caller<'_, TaskStore>, code: i32| -> Result<()> {
-        caller.data().vm.trigger_exit(code);
-        Err(format_err!("vm_exited"))
-    })?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "sched_yield",
+        |caller: Caller<'_, TaskStore>| -> Result<i32> {
+            if caller.data().vm.exited.load(Ordering::SeqCst) {
+                return Err(format_err!("vm_exited"));
+            }
+            Ok(ESUCCESS)
+        },
+    )?;
+    linker.func_wrap(
+        "wasi_snapshot_preview1",
+        "proc_exit",
+        |caller: Caller<'_, TaskStore>, code: i32| -> Result<()> {
+            caller.data().vm.trigger_exit(code);
+            Err(format_err!("vm_exited"))
+        },
+    )?;
 
     Ok(linker)
 }
@@ -1164,12 +1291,12 @@ fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance
         if vm.exited.load(Ordering::SeqCst) {
             return Err(format_err!("vm_exited"));
         }
-        if let Some(dl) = vm.vm_deadline {
-            if Instant::now() >= dl {
-                vm.timed_out.store(true, Ordering::SeqCst);
-                vm.trigger_exit(124);
-                return Err(format_err!("vm_timeout"));
-            }
+        if let Some(dl) = vm.vm_deadline
+            && Instant::now() >= dl
+        {
+            vm.timed_out.store(true, Ordering::SeqCst);
+            vm.trigger_exit(124);
+            return Err(format_err!("vm_timeout"));
         }
         Ok(UpdateDeadline::Continue(1))
     });
@@ -1191,16 +1318,16 @@ fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance
             _ => 0,
         })
         .unwrap_or(0);
-    if vm.irq_addr.load(Ordering::Acquire) == 0 {
-        if let Some(g) = instance.get_global(&mut store, "wasm_host_irqs") {
-            let addr = match g.get(&mut store) {
-                Val::I32(v) => v as u32 as usize,
-                Val::I64(v) => v as usize,
-                _ => 0,
-            };
-            if addr != 0 {
-                vm.irq_addr.store(addr, Ordering::Release);
-            }
+    if vm.irq_addr.load(Ordering::Acquire) == 0
+        && let Some(g) = instance.get_global(&mut store, "wasm_host_irqs")
+    {
+        let addr = match g.get(&mut store) {
+            Val::I32(v) => v as u32 as usize,
+            Val::I64(v) => v as usize,
+            _ => 0,
+        };
+        if addr != 0 {
+            vm.irq_addr.store(addr, Ordering::Release);
         }
     }
 
@@ -1242,7 +1369,10 @@ impl Vm {
     pub fn boot(cfg: VmConfig) -> Result<Self> {
         let t_total = Instant::now();
         if cfg.memory_mib < 48 || cfg.memory_mib > 2048 {
-            bail!("memory_mib {} out of supported range (48..=2048)", cfg.memory_mib);
+            bail!(
+                "memory_mib {} out of supported range (48..=2048)",
+                cfg.memory_mib
+            );
         }
 
         let mut wt_cfg = Config::new();
@@ -1272,7 +1402,10 @@ impl Vm {
         if let Some(data_path) = &cfg.data_disk {
             if !data_path.exists() {
                 if cfg.data_disk_ro {
-                    bail!("read-only data disk does not exist: {}", data_path.display());
+                    bail!(
+                        "read-only data disk does not exist: {}",
+                        data_path.display()
+                    );
                 }
                 create_disk_from_kwsparse(data_path, &artifacts.datadisk_template)?;
             }
@@ -1300,7 +1433,10 @@ impl Vm {
                         format!("create mount directory {}", m.host_path.display())
                     })?;
                 } else {
-                    bail!("read-only mount directory does not exist: {}", m.host_path.display());
+                    bail!(
+                        "read-only mount directory does not exist: {}",
+                        m.host_path.display()
+                    );
                 }
             }
             grants.push(SandboxPathGrant {
@@ -1401,12 +1537,12 @@ impl Vm {
                     while !st_tick.exited.load(Ordering::SeqCst) {
                         std::thread::sleep(Duration::from_millis(50));
                         st_tick.engine.increment_epoch();
-                        if let Some(dl) = st_tick.vm_deadline {
-                            if Instant::now() >= dl {
-                                st_tick.timed_out.store(true, Ordering::SeqCst);
-                                st_tick.trigger_exit(124);
-                                break;
-                            }
+                        if let Some(dl) = st_tick.vm_deadline
+                            && Instant::now() >= dl
+                        {
+                            st_tick.timed_out.store(true, Ordering::SeqCst);
+                            st_tick.trigger_exit(124);
+                            break;
                         }
                     }
                 })
@@ -1418,33 +1554,31 @@ impl Vm {
         let boot_thread = std::thread::Builder::new()
             .name("unkernel-boot".into())
             .stack_size(4 * 1024 * 1024)
-            .spawn(move || {
-                match instantiate_for_task(&st_boot) {
-                    Ok((mut store, instance, _)) => {
-                        match instance.get_typed_func::<(), ()>(&mut store, "_start") {
-                            Ok(start_fn) => {
-                                if let Err(e) = start_fn.call(&mut store, ()) {
-                                    let msg = e.to_string();
-                                    if !msg.contains("vm_exited")
-                                        && !msg.contains("task_dead")
-                                        && !msg.contains("vm_timeout")
-                                        && !st_boot.exited.load(Ordering::SeqCst)
-                                    {
-                                        eprintln!("[unkernel-rs] boot thread trap: {e:#}");
-                                        st_boot.trigger_exit(254);
-                                    }
+            .spawn(move || match instantiate_for_task(&st_boot) {
+                Ok((mut store, instance, _)) => {
+                    match instance.get_typed_func::<(), ()>(&mut store, "_start") {
+                        Ok(start_fn) => {
+                            if let Err(e) = start_fn.call(&mut store, ()) {
+                                let msg = e.to_string();
+                                if !msg.contains("vm_exited")
+                                    && !msg.contains("task_dead")
+                                    && !msg.contains("vm_timeout")
+                                    && !st_boot.exited.load(Ordering::SeqCst)
+                                {
+                                    eprintln!("[unkernel-rs] boot thread trap: {e:#}");
+                                    st_boot.trigger_exit(254);
                                 }
                             }
-                            Err(e) => {
-                                eprintln!("[unkernel-rs] missing _start: {e:#}");
-                                st_boot.trigger_exit(254);
-                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[unkernel-rs] missing _start: {e:#}");
+                            st_boot.trigger_exit(254);
                         }
                     }
-                    Err(e) => {
-                        eprintln!("[unkernel-rs] boot instantiate failed: {e:#}");
-                        st_boot.trigger_exit(254);
-                    }
+                }
+                Err(e) => {
+                    eprintln!("[unkernel-rs] boot instantiate failed: {e:#}");
+                    st_boot.trigger_exit(254);
                 }
             })
             .context("spawn boot thread")?;
@@ -1465,7 +1599,9 @@ impl Vm {
 
         // Mount configured host directories via 9P2000.L over vsock
         for m in &cfg.mounts {
-            if let Err(e) = p9.mount_in_guest(&vsock, &m.host_path, &m.guest_path, m.read_only, 15_000) {
+            if let Err(e) =
+                p9.mount_in_guest(&vsock, &m.host_path, &m.guest_path, m.read_only, 15_000)
+            {
                 state.trigger_exit(1);
                 return Err(e);
             }
@@ -1505,7 +1641,12 @@ impl Vm {
     }
 
     /// Dynamically mount an additional host directory at runtime via 9P2000.L.
-    pub fn mount(&self, host_path: &std::path::Path, guest_path: &str, read_only: bool) -> Result<()> {
+    pub fn mount(
+        &self,
+        host_path: &std::path::Path,
+        guest_path: &str,
+        read_only: bool,
+    ) -> Result<()> {
         self.p9
             .mount_in_guest(&self.vsock, host_path, guest_path, read_only, 15_000)
     }
@@ -1569,7 +1710,8 @@ impl Vm {
             let _ = h.join();
         }
         let drain_until = Instant::now() + Duration::from_millis(500);
-        while self.state.active_kthreads.load(Ordering::SeqCst) > 0 && Instant::now() < drain_until {
+        while self.state.active_kthreads.load(Ordering::SeqCst) > 0 && Instant::now() < drain_until
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
         for d in &self.state.disks {

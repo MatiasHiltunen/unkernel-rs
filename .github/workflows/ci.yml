@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format & Clippy (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+  test-linux:
+    name: Build & VM Integration Tests (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Cache unkernel runtime artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/unkernel-rs
+          key: unkernel-artifacts-${{ runner.os }}-${{ runner.arch }}-v0.2.0-261127-3b71fa5-wt48
+      - name: Fetch & precompile unkernel bundle + Alpine rootfs
+        run: cargo run --release --locked -- fetch
+      - name: Run unit and live Linux VM integration tests
+        run: cargo test --release --locked
+
+  check-macos:
+    name: Build & Unit Tests (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (macOS)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests (macOS)
+        run: cargo test --release --locked --lib

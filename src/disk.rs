@@ -61,11 +61,10 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
         );
     }
 
-    if let Some(parent) = dest.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("mkdir {}", parent.display()))?;
-        }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     }
 
     let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
@@ -203,7 +202,8 @@ impl BlockDevice {
                     std::collections::hash_map::Entry::Vacant(v) => {
                         let mut buf = Box::new([0u8; COW_BLOCK_SIZE]);
                         let blk_off = blk_idx * COW_BLOCK_SIZE as u64;
-                        let valid_len = ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
+                        let valid_len =
+                            ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
                         if valid_len > 0 {
                             self.file.read_exact_at(&mut buf[..valid_len], blk_off)?;
                         }

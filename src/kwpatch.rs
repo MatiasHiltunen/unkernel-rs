@@ -35,11 +35,18 @@ fn parse_sections(wasm: &[u8]) -> Result<Vec<Section>> {
         let id = wasm[p];
         p += 1;
         let size = read_uleb_slice(wasm, &mut p)?;
-        let end = p.checked_add(size).ok_or_else(|| format_err!("section size overflow"))?;
+        let end = p
+            .checked_add(size)
+            .ok_or_else(|| format_err!("section size overflow"))?;
         if end > wasm.len() {
             bail!("truncated wasm section {id}");
         }
-        out.push(Section { id, start, payload: p, end });
+        out.push(Section {
+            id,
+            start,
+            payload: p,
+            end,
+        });
         p = end;
     }
     Ok(out)
@@ -153,10 +160,10 @@ fn parse_custom_name(wasm: &[u8], payload: usize, end: usize) -> Result<(&str, u
 pub fn parse_custom_sections(wasm: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
     let mut out = HashMap::new();
     for s in parse_sections(wasm)? {
-        if s.id == 0 {
-            if let Ok((name, data)) = parse_custom_name(wasm, s.payload, s.end) {
-                out.insert(name.to_string(), wasm[data..s.end].to_vec());
-            }
+        if s.id == 0
+            && let Ok((name, data)) = parse_custom_name(wasm, s.payload, s.end)
+        {
+            out.insert(name.to_string(), wasm[data..s.end].to_vec());
         }
     }
     Ok(out)
@@ -227,7 +234,12 @@ fn decode_remap(r: &mut Reader<'_>) -> Result<Remap> {
         let delta = r.zig()?;
         data.push((start, end, delta));
     }
-    Ok(Remap { funcs, globals, types, data })
+    Ok(Remap {
+        funcs,
+        globals,
+        types,
+        data,
+    })
 }
 
 fn map_data(data: &[(i64, i64, i64)], v: i64) -> i64 {
@@ -439,7 +451,8 @@ fn apply_remap(base: &[u8], m: &Remap) -> Result<Vec<u8>> {
         p = end;
     }
 
-    let mut out = Vec::with_capacity(base.len() + body.len().saturating_sub(code.end - code.payload) + 16);
+    let mut out =
+        Vec::with_capacity(base.len() + body.len().saturating_sub(code.end - code.payload) + 16);
     out.extend_from_slice(&base[0..code.start]);
     out.push(10);
     write_uleb(&mut out, body.len() as u64);
@@ -490,7 +503,9 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
         let add = r.uleb()? as usize;
         let copy = r.uleb()? as usize;
         let seek = r.zig()?;
-        add_total = add_total.checked_add(add).ok_or_else(|| format_err!("add_total overflow"))?;
+        add_total = add_total
+            .checked_add(add)
+            .ok_or_else(|| format_err!("add_total overflow"))?;
         ctrl.push((add, copy, seek));
     }
 
@@ -514,7 +529,11 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
     let mut ep = 0usize;
 
     for (add, copy, seek) in ctrl {
-        if o + add + copy > out.len() || op < 0 || (op as usize) + add > src.len() || ep + copy > extra.len() {
+        if o + add + copy > out.len()
+            || op < 0
+            || (op as usize) + add > src.len()
+            || ep + copy > extra.len()
+        {
             bail!("kernel patch: corrupt control tuple");
         }
         let opu = op as usize;
@@ -566,10 +585,10 @@ pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
                 initrd = bundle[data..s.end].to_vec();
             } else if name == "unkernel.datadisk" {
                 datadisk = bundle[data..s.end].to_vec();
-            } else if name == "unkernel.cmdline" {
-                if let Ok(text) = std::str::from_utf8(&bundle[data..s.end]) {
-                    cmdline = text.to_string();
-                }
+            } else if name == "unkernel.cmdline"
+                && let Ok(text) = std::str::from_utf8(&bundle[data..s.end])
+            {
+                cmdline = text.to_string();
             }
             if name.starts_with(BUNDLE_PREFIX) {
                 extra_sections.push(&bundle[s.start..s.end]);
@@ -587,7 +606,12 @@ pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
         smp_wasm.extend_from_slice(sec);
     }
 
-    Ok(UnpackedBundle { smp_wasm, initrd, cmdline, datadisk })
+    Ok(UnpackedBundle {
+        smp_wasm,
+        initrd,
+        cmdline,
+        datadisk,
+    })
 }
 
 #[cfg(test)]
@@ -619,4 +643,3 @@ mod tests {
         assert!(unpacked.cmdline.contains("console=hvc0"));
     }
 }
-

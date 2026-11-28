@@ -267,12 +267,7 @@ impl P9ConnSession {
             let _afid = r.u32()?;
             let _uname = r.str()?;
             let aname = r.str()?;
-            let exp = exports
-                .lock()
-                .unwrap()
-                .get(aname)
-                .cloned()
-                .ok_or(ENOENT)?;
+            let exp = exports.lock().unwrap().get(aname).cloned().ok_or(ENOENT)?;
             let meta = fs::symlink_metadata(&exp.host_root).map_err(io_to_errno)?;
             if !meta.is_dir() {
                 return Err(ENOTDIR);
@@ -297,7 +292,16 @@ impl P9ConnSession {
         if exp.read_only {
             let mutating = matches!(
                 mtype,
-                TLCREATE | TSYMLINK | TMKNOD | TRENAME | TSETATTR | TLINK | TMKDIR | TRENAMEAT | TUNLINKAT | TWRITE
+                TLCREATE
+                    | TSYMLINK
+                    | TMKNOD
+                    | TRENAME
+                    | TSETATTR
+                    | TLINK
+                    | TMKDIR
+                    | TRENAMEAT
+                    | TUNLINKAT
+                    | TWRITE
             );
             if mutating {
                 return Err(EROFS);
@@ -414,12 +418,12 @@ impl P9ConnSession {
                 w.u32(V9FS_MAGIC);
                 w.u32(4096);
                 w.u64(1024 * 1024); // blocks
-                w.u64(512 * 1024);  // bfree
-                w.u64(512 * 1024);  // bavail
-                w.u64(100_000);     // files
-                w.u64(50_000);      // ffree
-                w.u64(0);           // fsid
-                w.u32(255);         // namelen
+                w.u64(512 * 1024); // bfree
+                w.u64(512 * 1024); // bavail
+                w.u64(100_000); // files
+                w.u64(50_000); // ffree
+                w.u64(0); // fsid
+                w.u32(255); // namelen
                 Ok(w)
             }
             TLOPEN => {
@@ -926,10 +930,10 @@ fn meta_to_qid(meta: &fs::Metadata) -> (u8, u32, u64) {
 }
 
 fn io_to_errno(e: io::Error) -> u32 {
-    if let Some(raw) = e.raw_os_error() {
-        if raw > 0 {
-            return raw as u32;
-        }
+    if let Some(raw) = e.raw_os_error()
+        && raw > 0
+    {
+        return raw as u32;
     }
     match e.kind() {
         io::ErrorKind::NotFound => ENOENT,

@@ -129,7 +129,8 @@ impl ConnHandle {
     }
 
     fn peer_credit(c: &ConnInner) -> u32 {
-        c.peer_buf_alloc.saturating_sub(c.tx_cnt.wrapping_sub(c.peer_fwd_cnt))
+        c.peer_buf_alloc
+            .saturating_sub(c.tx_cnt.wrapping_sub(c.peer_fwd_cnt))
     }
 }
 
@@ -227,13 +228,24 @@ impl VsockHost {
         }
 
         // Incoming guest connection to a host listener (e.g. port 564 for 9p)
-        let listener = { self.state.lock().unwrap().listeners.get(&h.dst_port).cloned() };
+        let listener = {
+            self.state
+                .lock()
+                .unwrap()
+                .listeners
+                .get(&h.dst_port)
+                .cloned()
+        };
         let Some(handler) = listener else {
             self.send_rst(h.src_cid, h.dst_port, h.src_port, h.pkt_type);
             return 0;
         };
 
-        let conn = Arc::new(ConnHandle::new(h.dst_port, h.src_port, ConnState::Established));
+        let conn = Arc::new(ConnHandle::new(
+            h.dst_port,
+            h.src_port,
+            ConnState::Established,
+        ));
         {
             let mut c = conn.inner.lock().unwrap();
             c.peer_buf_alloc = h.buf_alloc;
@@ -264,21 +276,41 @@ impl VsockHost {
     where
         F: Fn(VsockStream) + Send + Sync + 'static,
     {
-        self.state.lock().unwrap().listeners.insert(port, Arc::new(handler));
+        self.state
+            .lock()
+            .unwrap()
+            .listeners
+            .insert(port, Arc::new(handler));
     }
 
     /// Open a host-initiated stream connection to guest `remote_port` (e.g. `1022` for `kwtty`).
-    pub fn connect(self: &Arc<Self>, remote_port: u32, timeout: Duration) -> io::Result<VsockStream> {
+    pub fn connect(
+        self: &Arc<Self>,
+        remote_port: u32,
+        timeout: Duration,
+    ) -> io::Result<VsockStream> {
         let conn = {
             let mut st = self.state.lock().unwrap();
             if st.closed {
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "vsock closed"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "vsock closed",
+                ));
             }
             let mut local = st.next_port;
-            while st.listeners.contains_key(&local) || st.conns.contains_key(&(local, remote_port)) {
-                local = if local >= u32::MAX - 1 { FIRST_HOST_PORT } else { local + 1 };
+            while st.listeners.contains_key(&local) || st.conns.contains_key(&(local, remote_port))
+            {
+                local = if local >= u32::MAX - 1 {
+                    FIRST_HOST_PORT
+                } else {
+                    local + 1
+                };
             }
-            st.next_port = if local >= u32::MAX - 1 { FIRST_HOST_PORT } else { local + 1 };
+            st.next_port = if local >= u32::MAX - 1 {
+                FIRST_HOST_PORT
+            } else {
+                local + 1
+            };
             let c = Arc::new(ConnHandle::new(local, remote_port, ConnState::Connecting));
             st.conns.insert((local, remote_port), c.clone());
             c
@@ -385,10 +417,10 @@ impl VsockHost {
     fn forget(&self, conn: &ConnHandle) {
         let mut st = self.state.lock().unwrap();
         let key = (conn.local_port, conn.remote_port);
-        if let Some(cur) = st.conns.get(&key) {
-            if std::ptr::eq(Arc::as_ptr(cur), conn as *const ConnHandle) {
-                st.conns.remove(&key);
-            }
+        if let Some(cur) = st.conns.get(&key)
+            && std::ptr::eq(Arc::as_ptr(cur), conn as *const ConnHandle)
+        {
+            st.conns.remove(&key);
         }
     }
 
@@ -421,15 +453,8 @@ impl VsockHost {
             c.peer_fwd_cnt = h.fwd_cnt;
 
             match h.op {
-                OP_RESPONSE => {
-                    if c.state == ConnState::Connecting {
-                        c.state = ConnState::Established;
-                    } else {
-                        c.state = ConnState::Closed;
-                        c.error = Some(io::ErrorKind::ConnectionReset);
-                        send_rst = true;
-                        forget = true;
-                    }
+                OP_RESPONSE if c.state == ConnState::Connecting => {
+                    c.state = ConnState::Established;
                 }
                 OP_RW => {
                     if c.state == ConnState::Established && !payload.is_empty() {
@@ -524,7 +549,10 @@ impl VsockStream {
                 if let Some(dl) = deadline {
                     let now = Instant::now();
                     if now >= dl {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "vsock read timed out"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "vsock read timed out",
+                        ));
                     }
                     let (g, _) = self.conn.cv.wait_timeout(c, dl - now).unwrap();
                     c = g;
@@ -535,17 +563,25 @@ impl VsockStream {
         };
 
         if need_credit_update {
-            self.host.send_conn_packet(&self.conn, OP_CREDIT_UPDATE, 0, &[]);
+            self.host
+                .send_conn_packet(&self.conn, OP_CREDIT_UPDATE, 0, &[]);
         }
         Ok(n)
     }
 
     /// Read exact `buf.len()` bytes.
-    pub fn read_exact_deadline(&self, mut buf: &mut [u8], deadline: Option<Instant>) -> io::Result<()> {
+    pub fn read_exact_deadline(
+        &self,
+        mut buf: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
         while !buf.is_empty() {
             let n = self.read_chunk(buf, deadline)?;
             if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "vsock unexpected EOF"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "vsock unexpected EOF",
+                ));
             }
             buf = &mut buf[n..];
         }
@@ -581,14 +617,18 @@ impl VsockStream {
                     if !asked_credit {
                         asked_credit = true;
                         drop(c);
-                        self.host.send_conn_packet(&self.conn, OP_CREDIT_REQUEST, 0, &[]);
+                        self.host
+                            .send_conn_packet(&self.conn, OP_CREDIT_REQUEST, 0, &[]);
                         c = self.conn.inner.lock().unwrap();
                         continue;
                     }
                     let wait = if let Some(dl) = deadline {
                         let now = Instant::now();
                         if now >= dl {
-                            return Err(io::Error::new(io::ErrorKind::TimedOut, "vsock write timed out"));
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "vsock write timed out",
+                            ));
                         }
                         (dl - now).min(Duration::from_millis(200))
                     } else {
@@ -619,7 +659,8 @@ impl VsockStream {
             }
         };
         if let Some(flags) = should_send {
-            self.host.send_conn_packet(&self.conn, OP_SHUTDOWN, flags, &[]);
+            self.host
+                .send_conn_packet(&self.conn, OP_SHUTDOWN, flags, &[]);
         }
     }
 

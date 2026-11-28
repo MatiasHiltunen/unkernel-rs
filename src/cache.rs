@@ -63,43 +63,55 @@ pub struct ResolvedArtifacts {
 
 /// Default cache root (`$UNKERNEL_RS_CACHE_DIR` -> `$XDG_CACHE_HOME/unkernel-rs` -> `~/.cache/unkernel-rs`).
 pub fn default_cache_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("UNKERNEL_RS_CACHE_DIR") {
-        if !dir.is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("UNKERNEL_RS_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if Path::new(&xdg).is_absolute() {
-            return PathBuf::from(xdg).join("unkernel-rs");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && Path::new(&xdg).is_absolute()
+    {
+        return PathBuf::from(xdg).join("unkernel-rs");
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".cache").join("unkernel-rs");
-        }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".cache").join("unkernel-rs");
     }
     std::env::temp_dir().join("unkernel-rs-cache")
 }
 
 fn upstream_unkernel_cache_dir(version: &str) -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR") {
-        if !dir.is_empty() {
-            return Some(PathBuf::from(dir).join(format!("v{version}")));
-        }
+    if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join(format!("v{version}")));
     }
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
-        if Path::new(&xdg).is_absolute() {
-            return Some(PathBuf::from(xdg).join("unkernel").join(format!("v{version}")));
-        }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && Path::new(&xdg).is_absolute()
+    {
+        return Some(
+            PathBuf::from(xdg)
+                .join("unkernel")
+                .join(format!("v{version}")),
+        );
     }
     std::env::var("HOME")
         .ok()
         .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".cache").join("unkernel").join(format!("v{version}")))
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".cache")
+                .join("unkernel")
+                .join(format!("v{version}"))
+        })
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -113,7 +125,11 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 fn download_to_file(urls: &[String], dest: &Path, expected_sha256: Option<&str>) -> Result<()> {
@@ -127,8 +143,8 @@ fn download_to_file(urls: &[String], dest: &Path, expected_sha256: Option<&str>)
         match ureq::get(url).set("User-Agent", "unkernel-rs/0.1").call() {
             Ok(resp) => {
                 let mut reader = resp.into_reader();
-                let mut out = File::create(&tmp)
-                    .with_context(|| format!("create {}", tmp.display()))?;
+                let mut out =
+                    File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
                 let mut hasher = Sha256::new();
                 let mut buf = [0u8; 64 * 1024];
                 loop {
@@ -142,15 +158,19 @@ fn download_to_file(urls: &[String], dest: &Path, expected_sha256: Option<&str>)
                 out.flush()?;
                 drop(out);
 
-                let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-                if let Some(expected) = expected_sha256 {
-                    if got != expected {
-                        let _ = fs::remove_file(&tmp);
-                        last_err = Some(format!(
-                            "{url}: SHA-256 mismatch (got {got}, expected {expected})"
-                        ));
-                        continue;
-                    }
+                let got: String = hasher
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if let Some(expected) = expected_sha256
+                    && got != expected
+                {
+                    let _ = fs::remove_file(&tmp);
+                    last_err = Some(format!(
+                        "{url}: SHA-256 mismatch (got {got}, expected {expected})"
+                    ));
+                    continue;
                 }
                 fs::rename(&tmp, dest)
                     .with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()))?;
@@ -184,12 +204,12 @@ pub fn resolve_bundle_path(
         }
         return Ok(p.to_path_buf());
     }
-    if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH") {
-        if !env_path.is_empty() {
-            let p = PathBuf::from(env_path);
-            if p.exists() {
-                return Ok(p);
-            }
+    if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH")
+        && !env_path.is_empty()
+    {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return Ok(p);
         }
     }
 
@@ -246,7 +266,10 @@ pub fn resolve_distro_path(
     if name.is_empty() || name == "none" {
         return Ok(None);
     }
-    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
         bail!("invalid distro name {name:?} (expected [a-z0-9]+)");
     }
 
@@ -290,8 +313,8 @@ pub fn resolve_distro_path(
         .with_context(|| format!("GET {index_url}"))?
         .into_string()
         .with_context(|| format!("read {index_url}"))?;
-    let index: DistroIndex = serde_json::from_str(&index_text)
-        .with_context(|| format!("parse {index_url}"))?;
+    let index: DistroIndex =
+        serde_json::from_str(&index_text).with_context(|| format!("parse {index_url}"))?;
 
     let entry = index
         .distros
@@ -320,6 +343,7 @@ pub fn resolve_distro_path(
 }
 
 /// Load (or unpack + Cranelift-compile + cache) the SMP Wasm module, initrd, cmdline, and distro.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_artifacts(
     engine: &Engine,
     bundle_override: Option<&Path>,
@@ -335,8 +359,13 @@ pub fn prepare_artifacts(
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
 
     let bundle_path = resolve_bundle_path(bundle_override, cache_root, version, offline)?;
-    let distro_path =
-        resolve_distro_path(distro_name, distro_file_override, cache_root, version, offline)?;
+    let distro_path = resolve_distro_path(
+        distro_name,
+        distro_file_override,
+        cache_root,
+        version,
+        offline,
+    )?;
 
     let t0 = Instant::now();
     let meta_path = ver_dir.join("bundle-meta.json");

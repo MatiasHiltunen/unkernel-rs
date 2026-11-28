@@ -45,7 +45,10 @@ pub struct ExecOptions {
 }
 
 impl ExecOptions {
-    pub fn new(program: impl Into<String>, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    pub fn new(
+        program: impl Into<String>,
+        args: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
         Self {
             program: program.into(),
             args: args.into_iter().map(Into::into).collect(),
@@ -85,7 +88,11 @@ impl ExecResult {
 
 fn encode_frame(ftype: u8, flags: u8, payload: &[u8]) -> Result<Vec<u8>> {
     if payload.len() > TTY_MAX_PAYLOAD {
-        bail!("kwtty frame payload {} exceeds {}", payload.len(), TTY_MAX_PAYLOAD);
+        bail!(
+            "kwtty frame payload {} exceeds {}",
+            payload.len(),
+            TTY_MAX_PAYLOAD
+        );
     }
     let mut out = Vec::with_capacity(4 + payload.len());
     out.push(ftype);
@@ -105,6 +112,7 @@ fn push_opt(buf: &mut Vec<u8>, tag: u8, value: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_open_payload(
     cols: u16,
     rows: u16,
@@ -192,9 +200,12 @@ fn connect_kwtty_retry(vsock: &Arc<VsockHost>, deadline: Instant) -> Result<Vsoc
         match vsock.connect(TTY_PORT, rem) {
             Ok(stream) => return Ok(stream),
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                let sleep_for = Duration::from_millis(15).min(deadline.saturating_duration_since(Instant::now()));
+                let sleep_for = Duration::from_millis(15)
+                    .min(deadline.saturating_duration_since(Instant::now()));
                 if sleep_for.is_zero() {
-                    bail!("kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}");
+                    bail!(
+                        "kwtty: timed out waiting for guest terminal server on vsock port {TTY_PORT}"
+                    );
                 }
                 std::thread::sleep(sleep_for);
             }
@@ -273,10 +284,12 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
         .spawn(move || {
             if let Some(bytes) = stdin_data {
                 for chunk in bytes.chunks(TTY_MAX_WRITE) {
-                    if let Ok(frame) = encode_frame(FRAME_DATA, 0, chunk) {
-                        if tx_stream.write_all_deadline(&frame, Some(deadline)).is_err() {
-                            return;
-                        }
+                    if let Ok(frame) = encode_frame(FRAME_DATA, 0, chunk)
+                        && tx_stream
+                            .write_all_deadline(&frame, Some(deadline))
+                            .is_err()
+                    {
+                        return;
                     }
                 }
             }
@@ -417,10 +430,10 @@ pub fn run_interactive_pty(
                 if n == 0 {
                     break;
                 }
-                if let Ok(frame) = encode_frame(FRAME_DATA, 0, &buf[..n]) {
-                    if tx_stream.write_all_deadline(&frame, None).is_err() {
-                        break;
-                    }
+                if let Ok(frame) = encode_frame(FRAME_DATA, 0, &buf[..n])
+                    && tx_stream.write_all_deadline(&frame, None).is_err()
+                {
+                    break;
                 }
             }
         })

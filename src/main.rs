@@ -640,13 +640,23 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("=== unkernel-rs Benchmark (Alpine / Linux 7.3.4+ aarch64, {} MiB) ===", vm_args.mem);
+        println!(
+            "=== unkernel-rs Benchmark (Alpine / Linux 7.3.4+ aarch64, {} MiB) ===",
+            vm_args.mem
+        );
         println!(
             "Module load ({}):  {} ms",
-            if timings_jit.from_cwasm_cache { "cached .cwasm" } else { "Cranelift AOT" },
+            if timings_jit.from_cwasm_cache {
+                "cached .cwasm"
+            } else {
+                "Cranelift AOT"
+            },
             timings_jit.module_load_ms
         );
-        println!("Boot -> first exec('true'):   {} ms (total {} ms)", timings_jit.ready_ms, timings_jit.total_boot_ms);
+        println!(
+            "Boot -> first exec('true'):   {} ms (total {} ms)",
+            timings_jit.ready_ms, timings_jit.total_boot_ms
+        );
         println!("exec('true') avg latency:     {avg_exec_ms:.2} ms (5 runs)");
         println!(
             "seq 50000 | sort -r (JIT ON): {} ms ({} blocks, {:.1} ms compile, {} KiB wasm)",

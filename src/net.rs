@@ -96,7 +96,7 @@ struct TcpConn {
 
 impl TcpConn {
     fn rcv_wnd(&self) -> u16 {
-        ((RCVBUF >> self.rcv_wscale) as usize).min(65535) as u16
+        (RCVBUF >> self.rcv_wscale).min(65535) as u16
     }
 }
 
@@ -151,13 +151,15 @@ impl NetStack {
         let st_timer = Arc::downgrade(&stack);
         std::thread::Builder::new()
             .name("unkernel-net-timer".into())
-            .spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(100));
-                let Some(s) = st_timer.upgrade() else { break };
-                if s.stop.load(Ordering::Relaxed) {
-                    break;
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let Some(s) = st_timer.upgrade() else { break };
+                    if s.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    s.tick_timers();
                 }
-                s.tick_timers();
             })
             .ok();
 
@@ -304,7 +306,11 @@ impl NetStack {
         let src = u32::from_be_bytes([f[26], f[27], f[28], f[29]]);
         let dst = u32::from_be_bytes([f[30], f[31], f[32], f[33]]);
         let l4 = 14 + ihl;
-        let end = if total > 0 { f.len().min(14 + total) } else { f.len() };
+        let end = if total > 0 {
+            f.len().min(14 + total)
+        } else {
+            f.len()
+        };
         if end < l4 {
             return;
         }
@@ -321,7 +327,14 @@ impl NetStack {
         }
     }
 
-    fn build_ip_frame(&self, src: u32, dst: u32, proto: u8, l4_len: usize, dst_mac: Option<[u8; 6]>) -> Vec<u8> {
+    fn build_ip_frame(
+        &self,
+        src: u32,
+        dst: u32,
+        proto: u8,
+        l4_len: usize,
+        dst_mac: Option<[u8; 6]>,
+    ) -> Vec<u8> {
         let (gmac, ip_id) = {
             let mut inner = self.inner.lock().unwrap();
             inner.ip_id = inner.ip_id.wrapping_add(1);
@@ -344,7 +357,15 @@ impl NetStack {
         f
     }
 
-    fn send_udp(&self, src: u32, sport: u16, dst: u32, dport: u16, payload: &[u8], dst_mac: Option<[u8; 6]>) {
+    fn send_udp(
+        &self,
+        src: u32,
+        sport: u16,
+        dst: u32,
+        dport: u16,
+        payload: &[u8],
+        dst_mac: Option<[u8; 6]>,
+    ) {
         let udp_len = 8 + payload.len();
         let mut f = self.build_ip_frame(src, dst, PROTO_UDP, udp_len, dst_mac);
         f[34..36].copy_from_slice(&sport.to_be_bytes());
@@ -359,6 +380,7 @@ impl NetStack {
         self.emit(f);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_tcp_raw(
         &self,
         src_ip: u32,
@@ -475,7 +497,7 @@ impl NetStack {
             i += 2 + len;
         }
         let reply_type = match msg_type {
-            1 => 2, // DISCOVER -> OFFER
+            1 => 2,     // DISCOVER -> OFFER
             3 | 8 => 5, // REQUEST / INFORM -> ACK
             _ => return,
         };
@@ -724,7 +746,8 @@ impl NetStack {
         if (flags & TCP_ACK) != 0 {
             self.send_tcp_raw(dst_ip, dport, sport, ack, 0, TCP_RST, 0, &[], &[]);
         } else {
-            let rcv = seq.wrapping_add(payload.len() as u32 + if (flags & TCP_FIN) != 0 { 1 } else { 0 });
+            let rcv =
+                seq.wrapping_add(payload.len() as u32 + if (flags & TCP_FIN) != 0 { 1 } else { 0 });
             self.send_tcp_raw(dst_ip, dport, sport, 0, rcv, TCP_RST | TCP_ACK, 0, &[], &[]);
         }
     }
@@ -903,14 +926,22 @@ impl NetStack {
             c.fin_sent = true;
             sent = true;
         }
-        if sent || (!c.sendq.is_empty() && seq_diff(c.snd_wl, c.snd_nxt) <= 0) {
-            if c.deadline.is_none() {
-                c.deadline = Some(Instant::now() + c.rto);
-            }
+        if (sent || (!c.sendq.is_empty() && seq_diff(c.snd_wl, c.snd_nxt) <= 0))
+            && c.deadline.is_none()
+        {
+            c.deadline = Some(Instant::now() + c.rto);
         }
     }
 
-    fn tcp_segment(&self, conn: &Arc<Mutex<TcpConn>>, seq: u32, ack: u32, flags: u8, win: u16, payload: &[u8]) {
+    fn tcp_segment(
+        &self,
+        conn: &Arc<Mutex<TcpConn>>,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        win: u16,
+        payload: &[u8],
+    ) {
         let mut to_write: Option<(TcpStream, Vec<u8>, bool)> = None;
         let mut should_close = false;
 
@@ -983,7 +1014,8 @@ impl NetStack {
                             let slice = &payload[start..];
                             if !slice.is_empty() && !c.guest_fin {
                                 c.rcv_nxt = c.rcv_nxt.wrapping_add(slice.len() as u32);
-                                if let Some(s) = c.stream.as_ref().and_then(|s| s.try_clone().ok()) {
+                                if let Some(s) = c.stream.as_ref().and_then(|s| s.try_clone().ok())
+                                {
                                     to_write = Some((s, slice.to_vec(), false));
                                 }
                             }
@@ -992,7 +1024,9 @@ impl NetStack {
                                 c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
                                 if let Some((_, _, ref mut fin)) = to_write {
                                     *fin = true;
-                                } else if let Some(s) = c.stream.as_ref().and_then(|s| s.try_clone().ok()) {
+                                } else if let Some(s) =
+                                    c.stream.as_ref().and_then(|s| s.try_clone().ok())
+                                {
                                     to_write = Some((s, Vec::new(), true));
                                 }
                             }
@@ -1014,7 +1048,8 @@ impl NetStack {
                         } else {
                             if !payload.is_empty() && !c.guest_fin {
                                 c.rcv_nxt = c.rcv_nxt.wrapping_add(payload.len() as u32);
-                                if let Some(s) = c.stream.as_ref().and_then(|s| s.try_clone().ok()) {
+                                if let Some(s) = c.stream.as_ref().and_then(|s| s.try_clone().ok())
+                                {
                                     to_write = Some((s, payload.to_vec(), false));
                                 }
                             }
@@ -1023,7 +1058,9 @@ impl NetStack {
                                 c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
                                 if let Some((_, _, ref mut fin)) = to_write {
                                     *fin = true;
-                                } else if let Some(s) = c.stream.as_ref().and_then(|s| s.try_clone().ok()) {
+                                } else if let Some(s) =
+                                    c.stream.as_ref().and_then(|s| s.try_clone().ok())
+                                {
                                     to_write = Some((s, Vec::new(), true));
                                 }
                             }
@@ -1069,9 +1106,8 @@ impl NetStack {
 
     fn tick_timers(&self) {
         let now = Instant::now();
-        let conns: Vec<Arc<Mutex<TcpConn>>> = {
-            self.inner.lock().unwrap().tcp.values().cloned().collect()
-        };
+        let conns: Vec<Arc<Mutex<TcpConn>>> =
+            { self.inner.lock().unwrap().tcp.values().cloned().collect() };
         for conn in conns {
             let mut should_close = false;
             {
@@ -1166,12 +1202,11 @@ pub fn load_host_resolvers() -> Vec<SocketAddrV4> {
     if let Ok(text) = std::fs::read_to_string("/etc/resolv.conf") {
         for line in text.lines() {
             let line = line.trim();
-            if let Some(rest) = line.strip_prefix("nameserver") {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    if let Ok(ip) = tok.parse::<Ipv4Addr>() {
-                        out.push(SocketAddrV4::new(ip, 53));
-                    }
-                }
+            if let Some(rest) = line.strip_prefix("nameserver")
+                && let Some(tok) = rest.split_whitespace().next()
+                && let Ok(ip) = tok.parse::<Ipv4Addr>()
+            {
+                out.push(SocketAddrV4::new(ip, 53));
             }
         }
     }
@@ -1215,10 +1250,11 @@ fn resolve_a_records(name: &str, resolvers: &[SocketAddrV4]) -> std::io::Result<
         if sock.send_to(&q, resolver).is_err() {
             continue;
         }
-        if let Ok((n, _)) = sock.recv_from(&mut resp) {
-            if n >= 12 && resp[0..2] == txid {
-                return Ok(parse_dns_a_answers(&resp[..n]));
-            }
+        if let Ok((n, _)) = sock.recv_from(&mut resp)
+            && n >= 12
+            && resp[0..2] == txid
+        {
+            return Ok(parse_dns_a_answers(&resp[..n]));
         }
     }
     Err(std::io::Error::new(
@@ -1235,7 +1271,11 @@ fn skip_dns_name(buf: &[u8], mut p: usize) -> Option<usize> {
             return Some(p + 1);
         }
         if (b & 0xc0) == 0xc0 {
-            return if p + 2 <= buf.len() { Some(p + 2) } else { None };
+            return if p + 2 <= buf.len() {
+                Some(p + 2)
+            } else {
+                None
+            };
         }
         p += 1 + (b as usize);
         jumps += 1;
@@ -1255,14 +1295,18 @@ fn parse_dns_a_answers(resp: &[u8]) -> Vec<Ipv4Addr> {
     let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
     let mut p = 12usize;
     for _ in 0..qd {
-        let Some(next) = skip_dns_name(resp, p) else { return out };
+        let Some(next) = skip_dns_name(resp, p) else {
+            return out;
+        };
         if next + 4 > resp.len() {
             return out;
         }
         p = next + 4;
     }
     for _ in 0..an {
-        let Some(next) = skip_dns_name(resp, p) else { break };
+        let Some(next) = skip_dns_name(resp, p) else {
+            break;
+        };
         if next + 10 > resp.len() {
             break;
         }
@@ -1334,7 +1378,7 @@ mod tests {
     #[test]
     fn non_public_ipv4_blocks_homelab_and_loopback() {
         assert!(is_non_public_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
-        assert!(is_non_public_ipv4(Ipv4Addr::new(192, 168, 178, 136)));
+        assert!(is_non_public_ipv4(Ipv4Addr::new(192, 168, 1, 10)));
         assert!(is_non_public_ipv4(Ipv4Addr::new(10, 0, 0, 1)));
         assert!(is_non_public_ipv4(Ipv4Addr::new(172, 16, 0, 5)));
         assert!(is_non_public_ipv4(Ipv4Addr::new(169, 254, 169, 254)));

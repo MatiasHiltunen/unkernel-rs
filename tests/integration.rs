@@ -17,9 +17,7 @@ fn test_vm_config() -> VmConfig {
 fn exec_stdout_stderr_stdin_env_cwd_exit_code() {
     let mut vm = Vm::boot(test_vm_config()).expect("boot VM");
 
-    let mut opts = ExecOptions::shell(
-        "echo OUT:$MY_VAR:$(pwd); echo ERR_LINE >&2; cat; exit 42",
-    );
+    let mut opts = ExecOptions::shell("echo OUT:$MY_VAR:$(pwd); echo ERR_LINE >&2; cat; exit 42");
     opts.cwd = Some("/tmp".into());
     opts.env.insert("MY_VAR".into(), "rust_wasm".into());
     opts.stdin = Some(b"PIPED_INPUT\n".to_vec());
@@ -35,14 +33,17 @@ fn exec_stdout_stderr_stdin_env_cwd_exit_code() {
 fn fake_root_and_airgap_isolation() {
     let mut vm = Vm::boot(test_vm_config()).expect("boot VM");
 
-    let mut root_opts = ExecOptions::shell("id -u && touch /etc/isolated_test_file && ls /etc/isolated_test_file");
+    let mut root_opts =
+        ExecOptions::shell("id -u && touch /etc/isolated_test_file && ls /etc/isolated_test_file");
     root_opts.user = Some("root".into());
     let r = vm.exec(&root_opts).expect("root exec");
     assert_eq!(r.exit_code, Some(0));
     assert!(r.stdout_lossy().starts_with("0\n"));
 
     let net_res = vm
-        .exec(&ExecOptions::shell("wget -q -T 2 -O - http://1.1.1.1 2>&1; echo RC=$?"))
+        .exec(&ExecOptions::shell(
+            "wget -q -T 2 -O - http://1.1.1.1 2>&1; echo RC=$?",
+        ))
         .expect("net probe");
     assert!(!net_res.stdout_lossy().contains("RC=0"));
     vm.shutdown();
@@ -105,7 +106,9 @@ fn mount_9p_rw_ro_and_escape_prevention() {
 
     // 3. Symlink escape must NOT reveal host_secret.txt
     let esc = vm
-        .exec(&ExecOptions::shell("cat /workspace/escape_link 2>&1 || true"))
+        .exec(&ExecOptions::shell(
+            "cat /workspace/escape_link 2>&1 || true",
+        ))
         .expect("escape test");
     assert!(
         !esc.stdout_lossy().contains("TOP_SECRET_OUTSIDE_MOUNT"),
@@ -128,8 +131,16 @@ fn cranelift_jit_compiles_blocks_without_errors() {
     let stats = vm.jit_stats();
     assert!(stats.enabled);
     assert!(stats.requested);
-    assert!(stats.compiled > 10, "expected JIT blocks compiled, got {:?}", stats);
-    assert_eq!(stats.failed, 0, "expected 0 JIT compile failures: {:?}", stats);
+    assert!(
+        stats.compiled > 10,
+        "expected JIT blocks compiled, got {:?}",
+        stats
+    );
+    assert_eq!(
+        stats.failed, 0,
+        "expected 0 JIT compile failures: {:?}",
+        stats
+    );
     vm.shutdown();
 }
 
@@ -140,7 +151,10 @@ fn epoch_timeout_interrupts_infinite_loop() {
     let t0 = Instant::now();
     let mut vm = Vm::boot(cfg).expect("boot VM");
     let res = vm.exec(&ExecOptions::shell("while :; do :; done"));
-    assert!(res.is_err(), "expected infinite loop to be interrupted by epoch timeout");
+    assert!(
+        res.is_err(),
+        "expected infinite loop to be interrupted by epoch timeout"
+    );
     assert!(vm.timed_out(), "expected vm.timed_out() == true");
     assert!(
         t0.elapsed() < Duration::from_secs(5),
@@ -240,7 +254,10 @@ fn persistent_disk_and_snapshot_cow() {
     vm2.shutdown();
 
     let sha_after = unkernel_rs::cache::sha256_file(&disk_path).expect("hash after cow");
-    assert_eq!(sha_before, sha_after, "--disk-snapshot must never modify host ext4 image");
+    assert_eq!(
+        sha_before, sha_after,
+        "--disk-snapshot must never modify host ext4 image"
+    );
 
     // 3. Reboot again in COW snapshot mode: persisted-marker exists, cow-only does NOT exist!
     let mut cfg3 = test_vm_config();
@@ -274,18 +291,27 @@ fn net_dhcp_icmp_and_ssrf_allowlist_blocking() {
     );
     ping_opts.user = Some("root".into());
     let net_check = vm.exec(&ping_opts).expect("dhcp + ping gw");
-    assert_eq!(net_check.exit_code, Some(0), "stderr: {}", net_check.stderr_lossy());
+    assert_eq!(
+        net_check.exit_code,
+        Some(0),
+        "stderr: {}",
+        net_check.stderr_lossy()
+    );
     assert!(net_check.stdout_lossy().contains("GW_PING_OK"));
 
     // Non-allowlisted domain must be refused at DNS level
     let dns_block = vm
-        .exec(&ExecOptions::shell("wget -q -T 2 -O - http://example.com 2>&1; echo RC=$?"))
+        .exec(&ExecOptions::shell(
+            "wget -q -T 2 -O - http://example.com 2>&1; echo RC=$?",
+        ))
         .expect("blocked domain probe");
     assert!(!dns_block.stdout_lossy().contains("RC=0"));
 
     // Private/LAN IP must be refused with TCP RST
     let lan_block = vm
-        .exec(&ExecOptions::shell("wget -q -T 2 -O - http://192.168.1.1 2>&1; echo RC=$?"))
+        .exec(&ExecOptions::shell(
+            "wget -q -T 2 -O - http://192.168.1.1 2>&1; echo RC=$?",
+        ))
         .expect("blocked LAN probe");
     assert!(!lan_block.stdout_lossy().contains("RC=0"));
 

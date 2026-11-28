@@ -6,7 +6,7 @@ Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pit
 
 ## Highlights
 
-- **Single native binary (~19 MiB):** Boots an unmodified Linux 7.3.4+ kernel and Alpine `aarch64` rootfs with no Node.js runtime or hypervisor privileges.
+- **Single native binary (~15 MiB):** Boots an unmodified Linux 7.3.4+ kernel and Alpine `aarch64` rootfs with no Node.js runtime or hypervisor privileges.
 - **Zero-Node bootstrap:** Native Rust `KWP1` kernel patch unpacker ([`src/kwpatch.rs`](src/kwpatch.rs)), pinned HTTPS artifact fetch with SHA-256 verification ([`src/cache.rs`](src/cache.rs)), and version-keyed `.cwasm` AOT precompilation cache (**~5 ms** cached load).
 - **Structured `exec`, interactive PTY, and NDJSON daemon:** Full host virtio-vsock bridge ([`src/vsock.rs`](src/vsock.rs)) speaking `kwtty` ([`src/kwtty.rs`](src/kwtty.rs)) for separated stdout/stderr/exit codes, fake-root (`uid=0`), interactive shells, and a long-lived `serve` mode for AI coding agents.
 - **Scoped 9P2000.L host mounts:** Mount host directories into the guest (`--mount ./work:/workspace[:ro]`) with strict canonical root confinement (blocks `..` and symlink escapes outside the mount) and `EROFS` enforcement ([`src/fs9p.rs`](src/fs9p.rs)).
@@ -125,7 +125,7 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 
 | Metric | Node.js (`v23.11.1` + JSPI) | `unkernel-rs` (`wasmtime 48`) |
 | --- | --- | --- |
-| Runtime footprint | Node.js + `unkernel` npm pkg | **19 MiB** native binary (+ 26 MiB `.cwasm` cache) |
+| Runtime footprint | Node.js + `unkernel` npm pkg | **15 MiB** native binary (+ 26 MiB `.cwasm` cache) |
 | Module load / compile | 103 ms (`createKernel`) | ~2.2 s cold AOT → **5–6 ms** cached `.cwasm` |
 | Cold boot → first `exec("true")` | **379 ms** | **254–279 ms** (total process start to ready) |
 | Peak host RSS (`VmHWM`, single VM) | **231.9 MiB** | **72.9 MiB** (**3.2× less RAM**) |

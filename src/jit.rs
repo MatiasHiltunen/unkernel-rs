@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use wasmtime::{AsContextMut, Engine, Extern, Instance, Module, Ref, Result, SharedMemory, Table, Val, format_err};
+use wasmtime::{
+    AsContextMut, Engine, Extern, Instance, Module, Ref, Result, SharedMemory, Table, Val,
+    format_err,
+};
 
 // Matches upstream `JitHost` capability bitmask (`core.mjs`)
 const CAP_AVAILABLE: i32 = 1;
@@ -55,20 +58,11 @@ pub struct SharedJitState {
 }
 
 /// Per-task (`Store`-local) mirror of `__indirect_function_table` JIT slots.
+#[derive(Default)]
 pub struct TaskJitState {
     pub table: Option<Table>,
     saved_originals: HashMap<u32, Ref>,
     synced_epoch: u64,
-}
-
-impl Default for TaskJitState {
-    fn default() -> Self {
-        Self {
-            table: None,
-            saved_originals: HashMap::new(),
-            synced_epoch: 0,
-        }
-    }
 }
 
 impl SharedJitState {
@@ -98,11 +92,7 @@ impl SharedJitState {
         if !self.enabled || !has_table {
             return 0;
         }
-        CAP_AVAILABLE
-            | if memory64 { 0 } else { CAP_MEM32 }
-            | CAP_SHARED
-            | CAP_TABLE
-            | CAP_SIMD
+        CAP_AVAILABLE | if memory64 { 0 } else { CAP_MEM32 } | CAP_SHARED | CAP_TABLE | CAP_SIMD
     }
 
     /// Lock-free fast-path check; instantiates any newly compiled/freed JIT slots into `store`.
@@ -148,10 +138,10 @@ impl SharedJitState {
                     if let Ok(func) =
                         instantiate_jit_module(&mut store, engine, memory, table, &module)
                     {
-                        if !task_jit.saved_originals.contains_key(&slot) {
-                            if let Some(orig) = table.get(&mut store, idx) {
-                                task_jit.saved_originals.insert(slot, orig);
-                            }
+                        if !task_jit.saved_originals.contains_key(&slot)
+                            && let Some(orig) = table.get(&mut store, idx)
+                        {
+                            task_jit.saved_originals.insert(slot, orig);
                         }
                         let _ = table.set(&mut store, idx, Ref::Func(Some(func)));
                     }
@@ -168,6 +158,7 @@ impl SharedJitState {
     }
 
     /// Compile a guest-emitted Wasm module for `slot` and install it into the current task + shared cache.
+    #[allow(clippy::too_many_arguments)]
     pub fn compile<T: 'static>(
         &self,
         mut store: impl AsContextMut<Data = T>,
@@ -216,10 +207,10 @@ impl SharedJitState {
                 let _ = func.call(&mut store, &args, &mut results);
             }
 
-            if !task_jit.saved_originals.contains_key(&slot) {
-                if let Some(orig) = table.get(&mut store, idx) {
-                    task_jit.saved_originals.insert(slot, orig);
-                }
+            if !task_jit.saved_originals.contains_key(&slot)
+                && let Some(orig) = table.get(&mut store, idx)
+            {
+                task_jit.saved_originals.insert(slot, orig);
             }
             table.set(&mut store, idx, Ref::Func(Some(func)))?;
 
@@ -227,10 +218,7 @@ impl SharedJitState {
             let new_epoch = {
                 let mut inner = self.inner.lock().unwrap();
                 let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
-                let was_live = inner
-                    .slots
-                    .get(&slot)
-                    .is_some_and(|e| e.module.is_some());
+                let was_live = inner.slots.get(&slot).is_some_and(|e| e.module.is_some());
                 if was_live {
                     inner.stats.freed += 1;
                 } else {
@@ -280,23 +268,23 @@ impl SharedJitState {
         if !self.enabled {
             return;
         }
-        if let Some(table) = task_jit.table {
-            if let Some(orig) = task_jit.saved_originals.remove(&slot) {
-                let _ = table.set(&mut store, slot as u64, orig);
-            }
+        if let Some(table) = task_jit.table
+            && let Some(orig) = task_jit.saved_originals.remove(&slot)
+        {
+            let _ = table.set(&mut store, slot as u64, orig);
         }
         let mut inner = self.inner.lock().unwrap();
-        if let Some(entry) = inner.slots.get_mut(&slot) {
-            if entry.module.is_some() {
-                let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
-                entry.module = None;
-                entry.epoch = next_ep;
-                inner.live_slots = inner.live_slots.saturating_sub(1);
-                inner.stats.freed += 1;
-                inner.stats.live = inner.live_slots as u64;
-                self.epoch.store(next_ep, Ordering::Release);
-                task_jit.synced_epoch = next_ep;
-            }
+        if let Some(entry) = inner.slots.get_mut(&slot)
+            && entry.module.is_some()
+        {
+            let next_ep = self.epoch.load(Ordering::Relaxed) + 1;
+            entry.module = None;
+            entry.epoch = next_ep;
+            inner.live_slots = inner.live_slots.saturating_sub(1);
+            inner.stats.freed += 1;
+            inner.stats.live = inner.live_slots as u64;
+            self.epoch.store(next_ep, Ordering::Release);
+            task_jit.synced_epoch = next_ep;
         }
     }
 }

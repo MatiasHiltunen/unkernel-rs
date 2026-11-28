@@ -73,12 +73,11 @@ fn read_proc_vm_hwm_mib() -> Option<f64> {
     };
     let text = std::str::from_utf8(&buf[..n]).ok()?;
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            if let Some(kb_str) = rest.split_whitespace().next() {
-                if let Ok(kb) = kb_str.parse::<f64>() {
-                    return Some(kb / 1024.0);
-                }
-            }
+        if let Some(rest) = line.strip_prefix("VmHWM:")
+            && let Some(kb_str) = rest.split_whitespace().next()
+            && let Ok(kb) = kb_str.parse::<f64>()
+        {
+            return Some(kb / 1024.0);
         }
     }
     None
@@ -286,7 +285,11 @@ pub fn apply_landlock(
             return Err(format!("open(O_PATH) {}: {err}", canonical.display()));
         }
         let rule = LandlockPathBeneathAttr {
-            allowed_access: if grant.read_only { ro_rights } else { rw_rights },
+            allowed_access: if grant.read_only {
+                ro_rights
+            } else {
+                rw_rights
+            },
             parent_fd: fd,
         };
         let ret = unsafe {
