@@ -3,8 +3,8 @@
 //! `StoreLimits`, `epoch_interruption`, and optional Landlock self-sandboxing.
 
 use crate::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
-use crate::disk::{BlockDevice, create_disk_from_kwsparse};
-use crate::fs9p::P9Server;
+use crate::disk::{BlockDevice, DiskSnapshot, create_disk_from_kwsparse};
+use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{ExecOptions, ExecResult, exec_subprocess, run_interactive_pty};
 use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
@@ -12,6 +12,8 @@ use crate::net::{NetConfig, NetStack, load_host_resolvers};
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
+use crate::tls_inspect::{MitmCa, VmiTlsContext};
+use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -71,10 +73,13 @@ pub struct MountSpec {
     pub host_path: PathBuf,
     pub guest_path: String,
     pub read_only: bool,
+    /// Stage all guest writes/deletes/renames in a pure-Rust in-memory Copy-on-Write overlay
+    /// without mutating `host_path` (supports `diff`, `snapshot`, `commit`, and `discard`).
+    pub copy_on_write: bool,
 }
 
 impl MountSpec {
-    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw]` (supports Windows drive letters like `C:\work:/workspace:ro`).
+    /// Parse `HOST_DIR:GUEST_PATH[:ro|rw|cow]` (supports Windows drive letters like `C:\work:/workspace:cow`).
     pub fn parse(spec: &str) -> Result<Self> {
         let bytes = spec.as_bytes();
         let prefix_len = if bytes.len() >= 6
@@ -95,18 +100,22 @@ impl MountSpec {
 
         let parts: Vec<&str> = spec[prefix_len..].split(':').collect();
         if parts.len() < 2 || parts.len() > 3 {
-            bail!("invalid mount spec {spec:?} (expected HOST_DIR:GUEST_PATH[:ro|rw])");
+            bail!("invalid mount spec {spec:?} (expected HOST_DIR:GUEST_PATH[:ro|rw|cow])");
         }
-        let read_only = match parts.get(2).copied() {
-            None | Some("rw") => false,
-            Some("ro") => true,
-            Some(other) => bail!("invalid mount mode {other:?} (expected 'ro' or 'rw')"),
+        let (read_only, copy_on_write) = match parts.get(2).copied() {
+            None | Some("rw") => (false, false),
+            Some("ro") => (true, false),
+            Some("cow") => (false, true),
+            Some(other) => {
+                bail!("invalid mount mode {other:?} (expected 'ro', 'rw', or 'cow')")
+            }
         };
         let host_path = format!("{}{}", &spec[..prefix_len], parts[0]);
         Ok(Self {
             host_path: PathBuf::from(host_path),
             guest_path: parts[1].to_string(),
             read_only,
+            copy_on_write,
         })
     }
 }
@@ -131,6 +140,10 @@ pub struct VmConfig {
     pub data_disk_ro: bool,
     /// Keep writes to `data_disk` in an in-memory 4 KiB COW overlay (never mutates host file).
     pub data_disk_snapshot: bool,
+    /// Optional pre-populated [`DiskSnapshot`] used to branch a VM from an existing ext4 COW state.
+    pub data_disk_snapshot_state: Option<DiskSnapshot>,
+    /// Optional pre-populated [`WorkspaceSnapshot`] overlays seeded onto matching `:cow` mounts.
+    pub workspace_snapshots: Vec<WorkspaceSnapshot>,
     /// Opt-in outbound user-space networking (air-gapped by default).
     pub net: NetConfig,
     /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
@@ -157,6 +170,8 @@ impl Default for VmConfig {
             data_disk: None,
             data_disk_ro: false,
             data_disk_snapshot: false,
+            data_disk_snapshot_state: None,
+            workspace_snapshots: Vec::new(),
             net: NetConfig::default(),
             monitor: MonitorConfig::default(),
             vm_timeout: None,
@@ -164,6 +179,41 @@ impl Default for VmConfig {
             require_sandbox: false,
             forward_console: false,
         }
+    }
+}
+
+/// Forkable Tier-A snapshot of a VM's persistent ext4 disk overlay and all `:cow` 9P workspaces.
+///
+/// Cloning a `VmSnapshot` is an in-memory copy of dirty 4 KiB disk blocks and staged workspace
+/// entries. Calling [`VmSnapshot::boot_branch`] (or [`Vm::branch_from_snapshot`]) launches an
+/// independent Linux VM from that exact filesystem state without mutating the parent VM, the host
+/// disk image, or any host workspace directory.
+#[derive(Clone)]
+pub struct VmSnapshot {
+    base_config: VmConfig,
+    pub disk: Option<DiskSnapshot>,
+    pub workspaces: Vec<WorkspaceSnapshot>,
+}
+
+impl std::fmt::Debug for VmSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmSnapshot")
+            .field("disk", &self.disk)
+            .field("workspaces", &self.workspaces)
+            .finish()
+    }
+}
+
+impl VmSnapshot {
+    /// Boot an independent branch VM from this snapshot, optionally overriding network or
+    /// host monitoring/approval policies (e.g., to compare agent behavior when a sensitive read
+    /// or outbound domain is allowed vs. blocked).
+    pub fn boot_branch(
+        &self,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<Vm> {
+        Vm::branch_from_snapshot(self, net, monitor)
     }
 }
 
@@ -286,6 +336,7 @@ struct VmState {
     net: Mutex<Option<Arc<NetStack>>>,
     pause: Arc<PauseController>,
     monitor: Arc<Monitor>,
+    vmi: Arc<VmiTracker>,
     last_monotonic_ns: AtomicU64,
 
     // Shutdown coordination
@@ -448,6 +499,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 return Err(format_err!("vm_exited"));
             }
             vm.switches.fetch_add(1, Ordering::Relaxed);
+            vm.vmi.on_switch(prev, next, prev_dead, &vm.monitor);
 
             let handles = caller.data().globals.expect("globals attached");
             let saved_globals = handles.save(&mut caller);
@@ -541,7 +593,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "unkernel",
         "wasm_stack_drop",
         |caller: Caller<'_, TaskStore>, task: i64| {
-            caller.data().vm.resumers.lock().unwrap().remove(&task);
+            let vm = &caller.data().vm;
+            vm.resumers.lock().unwrap().remove(&task);
+            vm.vmi.on_stack_drop(task, &vm.monitor);
         },
     )?;
     linker.func_wrap(
@@ -700,6 +754,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             vm.mem_read(hdr_ptr as usize, &mut pkt[0..44]);
             if n > 0 {
                 vm.mem_read(data_ptr as usize, &mut pkt[44..]);
+            }
+            let dst_port = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
+            if dst_port == P9_VSOCK_PORT {
+                vm.vmi.record_p9_tx(&vm.monitor);
             }
             vsock.driver_send(&pkt)
         },
@@ -892,6 +950,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let n = len.max(0) as usize;
             let mut frame = vec![0u8; n];
             vm.mem_read(buf_ptr as usize, &mut frame);
+            vm.vmi.record_net_tx(&vm.monitor);
             net.send_frame(&frame);
             len
         },
@@ -1394,6 +1453,10 @@ pub struct Vm {
     vsock: Arc<VsockHost>,
     p9: Arc<P9Server>,
     monitor: Arc<Monitor>,
+    vmi: Arc<VmiTracker>,
+    mitm_ca_pem: Option<String>,
+    boot_config: VmConfig,
+    has_data_disk: bool,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
     boot_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -1410,6 +1473,13 @@ impl Vm {
                 cfg.memory_mib
             );
         }
+
+        // Preserve a clean blueprint config for Tier-A snapshot branching (without transient
+        // snapshot payloads or callback closures).
+        let mut boot_config = cfg.clone();
+        boot_config.monitor = MonitorConfig::default();
+        boot_config.data_disk_snapshot_state = None;
+        boot_config.workspace_snapshots.clear();
 
         let mut wt_cfg = Config::new();
         wt_cfg.wasm_threads(true);
@@ -1435,7 +1505,14 @@ impl Vm {
         if let Some(dp) = &artifacts.distro_path {
             disks.push(BlockDevice::open_readonly(dp)?);
         }
-        if let Some(data_path) = &cfg.data_disk {
+        let mut has_data_disk = false;
+        if let Some(disk_snap) = &cfg.data_disk_snapshot_state {
+            disks.push(BlockDevice::from_snapshot(disk_snap)?);
+            boot_config.data_disk = Some(disk_snap.base_path.clone());
+            boot_config.data_disk_snapshot = true;
+            boot_config.data_disk_ro = false;
+            has_data_disk = true;
+        } else if let Some(data_path) = &cfg.data_disk {
             if !data_path.exists() {
                 if cfg.data_disk_ro {
                     bail!(
@@ -1450,10 +1527,15 @@ impl Vm {
                 cfg.data_disk_ro,
                 cfg.data_disk_snapshot,
             )?);
+            has_data_disk = true;
         }
 
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
-        let net_enabled = cfg.net.enabled || !cfg.net.allow_hosts.is_empty() || cfg.monitor.ask_net;
+        let net_enabled = cfg.net.enabled
+            || !cfg.net.allow_hosts.is_empty()
+            || cfg.net.vmi_tls
+            || cfg.net.mitm_tls
+            || cfg.monitor.ask_net;
         let host_resolvers = if net_enabled {
             load_host_resolvers()
         } else {
@@ -1464,20 +1546,17 @@ impl Vm {
         let mut grants = Vec::with_capacity(cfg.mounts.len());
         for m in &cfg.mounts {
             if !m.host_path.exists() {
-                if !m.read_only {
+                if !m.read_only && !m.copy_on_write {
                     std::fs::create_dir_all(&m.host_path).with_context(|| {
                         format!("create mount directory {}", m.host_path.display())
                     })?;
                 } else {
-                    bail!(
-                        "read-only mount directory does not exist: {}",
-                        m.host_path.display()
-                    );
+                    bail!("mount directory does not exist: {}", m.host_path.display());
                 }
             }
             grants.push(SandboxPathGrant {
                 path: m.host_path.clone(),
-                read_only: m.read_only,
+                read_only: m.read_only || m.copy_on_write,
             });
         }
 
@@ -1513,6 +1592,8 @@ impl Vm {
 
         let pause = PauseController::new(engine.clone());
         let monitor = Monitor::new(cfg.monitor, pause.clone());
+        let vmi = VmiTracker::new(memory.clone(), memory_bytes);
+        monitor.attach_vmi(vmi.clone());
 
         let vm_deadline = cfg.vm_timeout.map(|d| Instant::now() + d);
         let state = Arc::new(VmState {
@@ -1541,6 +1622,7 @@ impl Vm {
             net: Mutex::new(None),
             pause,
             monitor: monitor.clone(),
+            vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(0),
             active_kthreads: AtomicUsize::new(0),
             exited: AtomicBool::new(false),
@@ -1554,14 +1636,32 @@ impl Vm {
         }));
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
+        let mitm_ca = if cfg.net.mitm_tls {
+            Some(MitmCa::generate(cfg.net.mitm_insecure_upstream)?)
+        } else {
+            None
+        };
+        let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
+
         if net_enabled {
             let mut net_cfg = cfg.net.clone();
             net_cfg.enabled = true;
+            let vmi_tls_ctx = if net_cfg.vmi_tls {
+                Some(VmiTlsContext::new(
+                    state.memory.clone(),
+                    state.memory_bytes,
+                    net_cfg.tls_keylog_file.clone(),
+                ))
+            } else {
+                None
+            };
             let st_net = state.clone();
-            let net = NetStack::new_with_resolvers(
+            let net = NetStack::new_with_tls(
                 net_cfg,
                 host_resolvers,
                 Some(monitor.clone()),
+                vmi_tls_ctx,
+                mitm_ca.clone(),
                 Arc::new(move || {
                     st_net.set_irq_bits(IRQ_NET_BIT);
                 }),
@@ -1640,15 +1740,45 @@ impl Vm {
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
 
-        // Mount configured host directories via 9P2000.L over vsock
+        // If transparent MITM TLS inspection is enabled, install the ephemeral lab Root CA into
+        // the disposable guest trust store (never touches host files).
+        if let Some(ca_pem) = &mitm_ca_pem {
+            let mut install_ca = ExecOptions::shell(
+                "mkdir -p /etc/ssl/certs && printf '\\n' >> /etc/ssl/certs/ca-certificates.crt && cat >> /etc/ssl/certs/ca-certificates.crt",
+            );
+            install_ca.user = Some("root".to_string());
+            install_ca.stdin = Some(ca_pem.as_bytes().to_vec());
+            install_ca.timeout_ms = Some(5_000);
+            if let Err(e) = exec_subprocess(&vsock, &install_ca) {
+                state.trigger_exit(1);
+                return Err(e.context("install ephemeral MITM Root CA in guest"));
+            }
+        }
+
+        // Mount configured host directories via 9P2000.L over vsock (including :cow overlays)
         for m in &cfg.mounts {
-            if let Err(e) =
-                p9.mount_in_guest(&vsock, &m.host_path, &m.guest_path, m.read_only, 15_000)
-            {
+            let want = m.guest_path.trim_end_matches('/');
+            let snap = cfg
+                .workspace_snapshots
+                .iter()
+                .find(|s| s.guest_path.trim_end_matches('/') == want);
+            if let Err(e) = p9.mount_in_guest_ext(
+                &vsock,
+                &m.host_path,
+                &m.guest_path,
+                m.read_only,
+                m.copy_on_write || snap.is_some(),
+                snap,
+                15_000,
+            ) {
                 state.trigger_exit(1);
                 return Err(e);
             }
         }
+
+        // Auto-calibrate Level-3 VMI task_struct offsets directly from SharedMemory once boot +
+        // initial mounts have settled so boot-time helper processes don't spam proc.exec events.
+        let _ = vmi.calibrate();
 
         let timings = BootTimings {
             module_load_ms: artifacts.load_ms,
@@ -1663,6 +1793,10 @@ impl Vm {
             vsock,
             p9,
             monitor,
+            vmi,
+            mitm_ca_pem,
+            boot_config,
+            has_data_disk,
             sandbox_status,
             timings,
             boot_thread: Mutex::new(Some(boot_thread)),
@@ -1693,6 +1827,151 @@ impl Vm {
     ) -> Result<()> {
         self.p9
             .mount_in_guest(&self.vsock, host_path, guest_path, read_only, 15_000)
+    }
+
+    /// Dynamically mount an additional host directory in copy-on-write (`:cow`) staging mode.
+    pub fn mount_cow(&self, host_path: &std::path::Path, guest_path: &str) -> Result<()> {
+        self.p9.mount_in_guest_ext(
+            &self.vsock,
+            host_path,
+            guest_path,
+            false,
+            true,
+            None,
+            15_000,
+        )
+    }
+
+    /// Capture a forkable Tier-A [`VmSnapshot`] of the persistent ext4 data disk (if attached)
+    /// and every `:cow` 9P workspace overlay.
+    ///
+    /// When a writable data disk is attached and the VM is running, flushes the guest ext4 page
+    /// cache with `sync` first so all OS/package writes are persisted in the snapshot.
+    pub fn snapshot(&self) -> Result<VmSnapshot> {
+        let disk = if self.has_data_disk {
+            let data_dev = self
+                .state
+                .disks
+                .last()
+                .ok_or_else(|| format_err!("missing data disk device"))?;
+            if !data_dev.read_only && !self.is_paused() && !self.state.exited.load(Ordering::SeqCst)
+            {
+                let mut opts = ExecOptions::new("sync", Vec::<String>::new());
+                opts.user = Some("root".to_string());
+                opts.timeout_ms = Some(5_000);
+                let _ = exec_subprocess(&self.vsock, &opts);
+            }
+            Some(data_dev.snapshot()?)
+        } else {
+            None
+        };
+        let workspaces = self.p9.snapshot_all_workspaces();
+        Ok(VmSnapshot {
+            base_config: self.boot_config.clone(),
+            disk,
+            workspaces,
+        })
+    }
+
+    /// Boot an independent branch VM from an existing [`VmSnapshot`].
+    ///
+    /// Both the branch's ext4 disk overlay and all `:cow` workspaces start from the exact captured
+    /// state and diverge completely independently without touching the host disk or host files.
+    pub fn branch_from_snapshot(
+        snap: &VmSnapshot,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<Self> {
+        let mut cfg = snap.base_config.clone();
+        if let Some(n) = net {
+            cfg.net = n;
+        }
+        if let Some(m) = monitor {
+            cfg.monitor = m;
+        }
+        if let Some(d) = &snap.disk {
+            cfg.data_disk = Some(d.base_path.clone());
+            cfg.data_disk_ro = false;
+            cfg.data_disk_snapshot = true;
+            cfg.data_disk_snapshot_state = Some(d.clone());
+        }
+        cfg.workspace_snapshots = snap.workspaces.clone();
+        // Ensure every snapshotted workspace is mounted as :cow on the branch
+        for ws in &snap.workspaces {
+            let want = ws.guest_path.trim_end_matches('/');
+            if let Some(m) = cfg
+                .mounts
+                .iter_mut()
+                .find(|m| m.guest_path.trim_end_matches('/') == want)
+            {
+                m.copy_on_write = true;
+                m.read_only = false;
+            } else {
+                cfg.mounts.push(MountSpec {
+                    host_path: ws.host_root.clone(),
+                    guest_path: ws.guest_path.clone(),
+                    read_only: false,
+                    copy_on_write: true,
+                });
+            }
+        }
+        Self::boot(cfg)
+    }
+
+    /// Return the pending created/modified/deleted file diff for a `:cow` workspace mount.
+    pub fn workspace_diff(&self, guest_path: &str) -> Result<WorkspaceDiff> {
+        self.p9.diff_workspace(guest_path)
+    }
+
+    /// Return pending diffs for all `:cow` workspace mounts.
+    pub fn diff_all_workspaces(&self) -> Vec<WorkspaceDiff> {
+        self.p9.diff_all_cow_workspaces()
+    }
+
+    /// Read the staged (or underlying host) bytes of `rel_path` inside a `:cow` workspace mount.
+    pub fn read_workspace_file(&self, guest_path: &str, rel_path: &str) -> Result<Option<Vec<u8>>> {
+        self.p9.read_workspace_file(guest_path, rel_path)
+    }
+
+    /// Commit staged `:cow` changes for `guest_path` back to the real host directory and return
+    /// the diff that was applied.
+    pub fn commit_workspace(&self, guest_path: &str) -> Result<WorkspaceDiff> {
+        self.p9.commit_workspace(guest_path)
+    }
+
+    /// Discard all staged `:cow` mutations for `guest_path`, rolling the workspace back to the
+    /// unmodified host directory contents and invalidating guest VFS dentries/page caches.
+    pub fn discard_workspace(&self, guest_path: &str) -> Result<()> {
+        self.p9.discard_workspace(guest_path)?;
+        if !self.is_paused() && !self.state.exited.load(Ordering::SeqCst) {
+            let mut opts = ExecOptions::shell("echo 3 > /proc/sys/vm/drop_caches");
+            opts.user = Some("root".to_string());
+            opts.timeout_ms = Some(3_000);
+            let _ = exec_subprocess(&self.vsock, &opts);
+        }
+        Ok(())
+    }
+
+    /// List live guest Linux processes via untamperable host-side `SharedMemory` VMI.
+    ///
+    /// Works even while the VM is completely frozen via [`Vm::pause`].
+    pub fn active_processes(&self) -> Vec<ProcInfo> {
+        self.vmi.active_processes()
+    }
+
+    /// Return the currently scheduled guest Linux process via host-side VMI (if calibrated).
+    pub fn current_process(&self) -> Option<ProcInfo> {
+        self.vmi.current_proc()
+    }
+
+    /// Return the dynamically auto-calibrated Linux `task_struct` offsets (if calibration succeeded).
+    pub fn vmi_offsets(&self) -> Option<TaskStructOffsets> {
+        self.vmi.offsets()
+    }
+
+    /// Return the ephemeral MITM Root CA PEM certificate if `--mitm-tls` is active on this VM.
+    pub fn mitm_ca_pem(&self) -> Option<&str> {
+        self.mitm_ca_pem.as_deref()
     }
 
     /// Attach an interactive PTY shell to host stdin/stdout.
@@ -1815,25 +2094,41 @@ mod tests {
         assert_eq!(rw.host_path, PathBuf::from("./work"));
         assert_eq!(rw.guest_path, "/workspace");
         assert!(!rw.read_only);
+        assert!(!rw.copy_on_write);
 
         let ro = MountSpec::parse("/tmp/src:/mnt/src:ro").unwrap();
         assert!(ro.read_only);
+        assert!(!ro.copy_on_write);
         assert_eq!(ro.guest_path, "/mnt/src");
+
+        let cow = MountSpec::parse("/tmp/src:/workspace:cow").unwrap();
+        assert!(!cow.read_only);
+        assert!(cow.copy_on_write);
+        assert_eq!(cow.guest_path, "/workspace");
 
         let win_rw = MountSpec::parse(r"C:\work:/workspace").unwrap();
         assert_eq!(win_rw.host_path, PathBuf::from(r"C:\work"));
         assert_eq!(win_rw.guest_path, "/workspace");
         assert!(!win_rw.read_only);
+        assert!(!win_rw.copy_on_write);
 
         let win_ro = MountSpec::parse("C:/Users/me/repo:/workspace:ro").unwrap();
         assert_eq!(win_ro.host_path, PathBuf::from("C:/Users/me/repo"));
         assert_eq!(win_ro.guest_path, "/workspace");
         assert!(win_ro.read_only);
+        assert!(!win_ro.copy_on_write);
+
+        let win_cow = MountSpec::parse(r"C:\work:/workspace:cow").unwrap();
+        assert_eq!(win_cow.host_path, PathBuf::from(r"C:\work"));
+        assert_eq!(win_cow.guest_path, "/workspace");
+        assert!(!win_cow.read_only);
+        assert!(win_cow.copy_on_write);
 
         let win_verbatim = MountSpec::parse(r"\\?\C:\work:/workspace:rw").unwrap();
         assert_eq!(win_verbatim.host_path, PathBuf::from(r"\\?\C:\work"));
         assert_eq!(win_verbatim.guest_path, "/workspace");
         assert!(!win_verbatim.read_only);
+        assert!(!win_verbatim.copy_on_write);
 
         assert!(MountSpec::parse("/only-one").is_err());
         assert!(MountSpec::parse("a:b:invalid").is_err());

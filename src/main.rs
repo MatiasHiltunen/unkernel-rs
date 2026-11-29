@@ -1,15 +1,16 @@
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
 use unkernel_rs::{
     ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig, Vm, VmConfig,
-    open_audit_file, peak_rss_mib, terminal_approval_callback,
+    VmSnapshot, open_audit_file, peak_rss_mib, terminal_approval_callback,
 };
 use wasmtime::{Config, Engine, Result, bail};
 
@@ -62,7 +63,7 @@ struct CommonVmArgs {
     #[arg(long)]
     no_jit: bool,
 
-    /// Mount host directory inside guest via 9P2000.L: HOST_DIR:GUEST_PATH[:ro|rw]
+    /// Mount host directory inside guest via 9P2000.L: HOST_DIR:GUEST_PATH[:ro|rw|cow]
     #[arg(short = 'm', long = "mount")]
     mounts: Vec<String>,
 
@@ -89,6 +90,22 @@ struct CommonVmArgs {
     /// Allow outbound connections to private/LAN/loopback IPv4 ranges when --net is enabled
     #[arg(long)]
     allow_lan: bool,
+
+    /// Method 1: Zero-touch VMI SharedMemory TLS key extraction & HTTPS plaintext auditing (implies --net)
+    #[arg(long)]
+    vmi_tls: bool,
+
+    /// Append Wireshark SSLKEYLOGFILE entries extracted via --vmi-tls to a host file (pre-opened before Landlock)
+    #[arg(long)]
+    tls_keylog: Option<PathBuf>,
+
+    /// Method 2: Transparent host TLS MITM proxy with an ephemeral per-VM lab Root CA (implies --net)
+    #[arg(long)]
+    mitm_tls: bool,
+
+    /// Skip upstream server certificate verification in --mitm-tls mode (for self-signed local lab servers)
+    #[arg(long)]
+    mitm_insecure_upstream: bool,
 
     /// Hard VM wall-clock timeout in milliseconds (enforced via Wasmtime epoch interruption)
     #[arg(long)]
@@ -133,12 +150,13 @@ struct CommonVmArgs {
 
 impl CommonVmArgs {
     fn to_vm_config(&self) -> Result<VmConfig> {
-        self.to_vm_config_with_serve_out(None)
+        self.to_vm_config_with_serve_out(None, None)
     }
 
     fn to_vm_config_with_serve_out(
         &self,
         serve_out: Option<Arc<Mutex<io::Stdout>>>,
+        ready_gate: Option<Arc<AtomicBool>>,
     ) -> Result<VmConfig> {
         let mut mounts = Vec::with_capacity(self.mounts.len());
         for spec in &self.mounts {
@@ -149,12 +167,22 @@ impl CommonVmArgs {
             Some(path) => Some(open_audit_file(path)?),
             None => None,
         };
+        let tls_keylog_file = match &self.tls_keylog {
+            Some(path) => Some(open_audit_file(path)?),
+            None => None,
+        };
+        let vmi_tls = self.vmi_tls || tls_keylog_file.is_some();
         let any_ask = self.ask_net || self.ask_fs_write || self.ask_sensitive;
 
         let (audit_callback, approval_callback) = if let Some(out) = serve_out {
             let emit_all = self.audit;
             let cb = if emit_all || any_ask {
                 Some(Arc::new(move |ev: AuditEvent| {
+                    if let Some(gate) = &ready_gate
+                        && !gate.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
                     let should_emit = emit_all
                         || matches!(
                             ev,
@@ -211,10 +239,20 @@ impl CommonVmArgs {
             data_disk: self.data_disk.clone(),
             data_disk_ro: self.disk_ro,
             data_disk_snapshot: self.disk_snapshot,
+            data_disk_snapshot_state: None,
+            workspace_snapshots: Vec::new(),
             net: NetConfig {
-                enabled: self.net || !self.allow_hosts.is_empty() || self.ask_net,
+                enabled: self.net
+                    || !self.allow_hosts.is_empty()
+                    || vmi_tls
+                    || self.mitm_tls
+                    || self.ask_net,
                 allow_lan: self.allow_lan,
                 allow_hosts: self.allow_hosts.clone(),
+                vmi_tls,
+                tls_keylog_file,
+                mitm_tls: self.mitm_tls,
+                mitm_insecure_upstream: self.mitm_insecure_upstream,
             },
             monitor: MonitorConfig {
                 audit_callback,
@@ -271,6 +309,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
+        /// Print pending created/modified/deleted file diffs for `:cow` mounts after command exit
+        #[arg(long)]
+        show_diff: bool,
+
+        /// Commit `:cow` workspace changes back to the host directory if the command exits 0
+        #[arg(long)]
+        commit_cow: bool,
+
         /// Program and arguments to run inside Linux (pass after `--`)
         #[arg(required = true, trailing_var_arg = true)]
         cmd: Vec<String>,
@@ -319,6 +365,18 @@ struct ServeRequest {
     resume: bool,
     #[serde(default)]
     pending: bool,
+    #[serde(default)]
+    procs: bool,
+    #[serde(default)]
+    diff: Option<String>,
+    #[serde(default)]
+    discard: Option<String>,
+    #[serde(default)]
+    commit: Option<String>,
+    #[serde(default)]
+    snapshot: Option<String>,
+    #[serde(default)]
+    restore: Option<String>,
     #[serde(default)]
     approve: Option<u64>,
     #[serde(default)]
@@ -378,8 +436,12 @@ fn run() -> Result<i32> {
             timeout_ms,
             stdin,
             json,
+            show_diff,
+            commit_cow,
             cmd,
-        } => cmd_exec(vm, user, cwd, env, timeout_ms, stdin, json, cmd),
+        } => cmd_exec(
+            vm, user, cwd, env, timeout_ms, stdin, json, show_diff, commit_cow, cmd,
+        ),
         Commands::Shell { vm, user, cwd } => cmd_shell(vm, user, cwd),
         Commands::Serve { vm } => cmd_serve(vm),
         Commands::Bench { vm, json } => cmd_bench(vm, json),
@@ -440,6 +502,8 @@ fn cmd_exec(
     timeout_ms: u64,
     read_stdin: bool,
     json: bool,
+    show_diff: bool,
+    commit_cow: bool,
     cmd: Vec<String>,
 ) -> Result<i32> {
     let mut env = BTreeMap::new();
@@ -472,11 +536,18 @@ fn cmd_exec(
     let timings = vm.timings();
     let jit = vm.jit_stats();
     let sb = vm.sandbox_status().clone();
-    vm.shutdown();
-
+    let cow_diffs = vm.diff_all_workspaces();
     let code = res
         .exit_code
         .unwrap_or_else(|| res.signal.map(|s| 128 + s).unwrap_or(1));
+    let mut committed = false;
+    if commit_cow && code == 0 && !cow_diffs.is_empty() {
+        for d in &cow_diffs {
+            vm.commit_workspace(&d.guest_path)?;
+        }
+        committed = true;
+    }
+    vm.shutdown();
 
     if json {
         let payload = serde_json::json!({
@@ -487,6 +558,8 @@ fn cmd_exec(
             "pid": res.pid,
             "timings": timings,
             "jit": jit,
+            "workspace_diffs": cow_diffs,
+            "committed": committed,
             "sandbox": {
                 "enabled": sb.enabled,
                 "landlock_abi": sb.landlock_abi,
@@ -501,6 +574,29 @@ fn cmd_exec(
         out.flush()?;
         let mut err = io::stderr().lock();
         err.write_all(&res.stderr)?;
+        if show_diff {
+            for d in &cow_diffs {
+                let status = if committed { "committed" } else { "staged" };
+                let _ = writeln!(
+                    err,
+                    "[unkernel-rs :cow {} ({})]: +{} ~{} -{}",
+                    d.guest_path,
+                    status,
+                    d.created.len(),
+                    d.modified.len(),
+                    d.deleted.len()
+                );
+                for p in &d.created {
+                    let _ = writeln!(err, "  + {p}");
+                }
+                for p in &d.modified {
+                    let _ = writeln!(err, "  ~ {p}");
+                }
+                for p in &d.deleted {
+                    let _ = writeln!(err, "  - {p}");
+                }
+            }
+        }
         err.flush()?;
     }
 
@@ -588,14 +684,17 @@ fn write_json_line(out: &Arc<Mutex<io::Stdout>>, value: &impl Serialize) -> Resu
 
 fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
     let out = Arc::new(Mutex::new(io::stdout()));
-    let cfg = vm_args.to_vm_config_with_serve_out(Some(out.clone()))?;
-    let vm = Arc::new(Vm::boot(cfg)?);
+    let ready_gate = Arc::new(AtomicBool::new(false));
+    let cfg = vm_args.to_vm_config_with_serve_out(Some(out.clone()), Some(ready_gate.clone()))?;
+    let mut vm = Arc::new(Vm::boot(cfg)?);
+    let mut snapshots: HashMap<String, VmSnapshot> = HashMap::new();
     let timings = vm.timings();
     let sb = vm.sandbox_status().clone();
 
     let ready = serde_json::json!({
         "ready": true,
         "timings": timings,
+        "vmi_calibrated": vm.vmi_offsets().is_some(),
         "sandbox": {
             "enabled": sb.enabled,
             "landlock_abi": sb.landlock_abi,
@@ -610,6 +709,7 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
         }
     });
     write_json_line(&out, &ready)?;
+    ready_gate.store(true, Ordering::Release);
 
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let stdin = io::stdin();
@@ -671,6 +771,140 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
             write_json_line(&out, &resp)?;
             continue;
         }
+        if req.procs {
+            let procs = vm.active_processes();
+            let resp = serde_json::json!({
+                "id": req.id,
+                "ok": true,
+                "paused": vm.is_paused(),
+                "vmi_calibrated": vm.vmi_offsets().is_some(),
+                "procs": procs,
+            });
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some(guest_path) = req.diff {
+            let resp = if guest_path == "*" || guest_path.is_empty() {
+                serde_json::json!({
+                    "id": req.id,
+                    "ok": true,
+                    "diffs": vm.diff_all_workspaces(),
+                })
+            } else {
+                match vm.workspace_diff(&guest_path) {
+                    Ok(diff) => serde_json::json!({
+                        "id": req.id,
+                        "ok": true,
+                        "diff": diff,
+                    }),
+                    Err(e) => serde_json::json!({
+                        "id": req.id,
+                        "ok": false,
+                        "error": format!("{e:#}"),
+                    }),
+                }
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some(guest_path) = req.discard {
+            let resp = match vm.discard_workspace(&guest_path) {
+                Ok(()) => serde_json::json!({
+                    "id": req.id,
+                    "ok": true,
+                    "guest_path": guest_path,
+                }),
+                Err(e) => serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": format!("{e:#}"),
+                }),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some(guest_path) = req.commit {
+            let resp = match vm.commit_workspace(&guest_path) {
+                Ok(diff) => serde_json::json!({
+                    "id": req.id,
+                    "ok": true,
+                    "diff": diff,
+                }),
+                Err(e) => serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": format!("{e:#}"),
+                }),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some(name) = req.snapshot {
+            let resp = match vm.snapshot() {
+                Ok(snap) => {
+                    let dirty_bytes = snap.disk.as_ref().map(|d| d.dirty_bytes()).unwrap_or(0);
+                    let workspaces = snap.workspaces.len();
+                    snapshots.insert(name.clone(), snap);
+                    serde_json::json!({
+                        "id": req.id,
+                        "ok": true,
+                        "snapshot": name,
+                        "dirty_disk_bytes": dirty_bytes,
+                        "cow_workspaces": workspaces,
+                    })
+                }
+                Err(e) => serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": format!("{e:#}"),
+                }),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
+        if let Some(name) = req.restore {
+            let resp = match snapshots.get(&name).cloned() {
+                Some(snap) => match vm_args
+                    .to_vm_config_with_serve_out(Some(out.clone()), Some(ready_gate.clone()))
+                {
+                    Ok(mon_base) => match snap.boot_branch(None, Some(mon_base.monitor)) {
+                        Ok(branch_vm) => {
+                            let timings = branch_vm.timings();
+                            let vmi_calibrated = branch_vm.vmi_offsets().is_some();
+                            let old_vm = std::mem::replace(&mut vm, Arc::new(branch_vm));
+                            if old_vm.is_paused() || !old_vm.pending_approvals().is_empty() {
+                                old_vm.monitor().shutdown();
+                            }
+                            old_vm.shutdown();
+                            serde_json::json!({
+                                "id": req.id,
+                                "ok": true,
+                                "restored": name,
+                                "vmi_calibrated": vmi_calibrated,
+                                "timings": timings,
+                            })
+                        }
+                        Err(e) => serde_json::json!({
+                            "id": req.id,
+                            "ok": false,
+                            "error": format!("branch boot failed: {e:#}"),
+                        }),
+                    },
+                    Err(e) => serde_json::json!({
+                        "id": req.id,
+                        "ok": false,
+                        "error": format!("{e:#}"),
+                    }),
+                },
+                None => serde_json::json!({
+                    "id": req.id,
+                    "ok": false,
+                    "error": format!("unknown snapshot {name:?}"),
+                }),
+            };
+            write_json_line(&out, &resp)?;
+            continue;
+        }
         if let Some(approval_id) = req.approve {
             let Some(decision) = req.decision else {
                 let resp = serde_json::json!({
@@ -705,7 +939,7 @@ fn cmd_serve(vm_args: CommonVmArgs) -> Result<i32> {
                 exit_code: None,
                 signal: None,
                 error: Some(
-                    "request must include 'cmd', 'program', 'approve', 'pause', 'resume', 'pending', or 'shutdown'"
+                    "request must include 'cmd', 'program', 'procs', 'diff', 'discard', 'commit', 'snapshot', 'restore', 'approve', 'pause', 'resume', 'pending', or 'shutdown'"
                         .into(),
                 ),
             };

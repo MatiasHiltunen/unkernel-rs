@@ -9,9 +9,9 @@ Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pit
 - **Single native binary (~15 MiB):** Boots an unmodified Linux 7.3.4+ kernel and Alpine `aarch64` rootfs with no Node.js runtime or hypervisor privileges.
 - **Zero-Node bootstrap:** Native Rust `KWP1` kernel patch unpacker ([`src/kwpatch.rs`](src/kwpatch.rs)), pinned HTTPS artifact fetch with SHA-256 verification ([`src/cache.rs`](src/cache.rs)), and version-keyed `.cwasm` AOT precompilation cache (**~5 ms** cached load).
 - **Structured `exec`, interactive PTY, and concurrent NDJSON daemon:** Full host virtio-vsock bridge ([`src/vsock.rs`](src/vsock.rs)) speaking `kwtty` ([`src/kwtty.rs`](src/kwtty.rs)) for separated stdout/stderr/exit codes, fake-root (`uid=0`), interactive shells, and a concurrent `serve` mode for AI coding agents (`nono-agent`, Go/Python/Node controllers).
-- **Untamperable host-side telemetry, whole-VM freeze/resume & interactive approvals:** Observe and gate network (`net.dns`, `net.connect`, TLS `ClientHello` SNI `net.tls_sni`, HTTP request line `net.http`, `net.close`) and 9P filesystem activity (`fs.op` with automatic credential/secret detection for `.env`, `.npmrc`, `.ssh/*`, `.aws/*`, `.kube/*`, etc.) directly from the host Rust runtime — invisible and untamperable even by guest `root`. Hold suspicious TCP `SYN`s or file operations with `--ask-net`, `--ask-fs-write`, `--ask-sensitive`, and optionally freeze the entire guest Linux VM + monotonic clock with `--freeze-on-ask` until approved (`allow_once`, `allow_always`, `deny_once`, `deny_always`) ([`src/monitor.rs`](src/monitor.rs)).
-- **Scoped 9P2000.L host mounts:** Mount host directories into the guest (`--mount ./work:/workspace[:ro]`) with strict canonical root confinement (blocks `..` and symlink escapes outside the mount) and `EROFS` enforcement ([`src/fs9p.rs`](src/fs9p.rs)).
-- **Persistent ext4 disks & golden COW snapshots (`--disk`):** Auto-unpacks the bundled 4 GiB sparse ext4 overlay template (`unkernel.datadisk` / `KWSPARS1`) so `apk add` / `apt-get install` persist across restarts, or boot immutable golden images with `--disk-snapshot` in-memory COW ([`src/disk.rs`](src/disk.rs)).
+- **Untamperable host-side telemetry, Level-3 VMI process monitoring, HTTPS forensic decryption (`--vmi-tls` / `--mitm-tls`), whole-VM freeze/resume & interactive approvals:** Observe and gate network (`net.dns`, `net.connect`, TLS `ClientHello` SNI `net.tls_sni`, decrypted HTTPS plaintext `net.tls_decrypted`, HTTP request line `net.http`, `net.close`), 9P filesystem activity (`fs.op` with automatic credential/secret detection for `.env`, `.npmrc`, `.ssh/*`, `.aws/*`, `.kube/*`, etc.), and live guest Linux processes (`proc.exec`, `proc.exit`, `vm.active_processes()`). Level-3 Virtual Machine Introspection ([`src/vmi.rs`](src/vmi.rs)) dynamically auto-calibrates Linux `struct task_struct` offsets directly from `wasmtime::SharedMemory` at boot (zero guest agents, zero kernel patches, zero hardcoded offsets), attaches originating `ProcInfo` (`pid`, `ppid`, `comm`) to network/filesystem/approval events, and lets you inspect live guest processes **even while the VM is completely frozen** via `--freeze-on-ask` or `vm.pause()` ([`src/monitor.rs`](src/monitor.rs)). For forensic HTTPS inspection ([`src/tls_inspect.rs`](src/tls_inspect.rs)), choose **Method 1 (`--vmi-tls` / `--tls-keylog`)** to extract live TLS 1.3/1.2 session keys directly from `SharedMemory` with zero CA injection (invisible to guest `root`, works even with certificate pinning, covers OpenSSL/BoringSSL as well as Go `crypto/tls` and `rustls` across AES-128/256-GCM and ChaCha20-Poly1305 via 3-pass VMI scanning, and writes Wireshark `SSLKEYLOGFILE`), or **Method 2 (`--mitm-tls`)** for a transparent Sans-I/O `rustls` MITM proxy using an ephemeral per-VM Root CA installed only in the disposable guest overlay.
+- **Scoped 9P2000.L host mounts + Copy-on-Write (`:cow`) workspace staging:** Mount host directories into the guest (`--mount ./work:/workspace[:ro|rw|cow]`) with strict canonical root confinement (blocks `..` and symlink escapes outside the mount) and `EROFS` enforcement. In `:cow` mode, all guest creates, edits, renames, truncates, symlinks, and deletes stay in a pure-Rust in-memory overlay (never touching the host directory), with `diff`, `read_workspace_file`, `discard`, and atomic `commit` ([`src/fs9p.rs`](src/fs9p.rs)).
+- **Persistent ext4 disks & forkable Tier-A OS branching (`--disk`, `Vm::snapshot`):** Auto-unpacks the bundled 4 GiB sparse ext4 overlay template (`unkernel.datadisk` / `KWSPARS1`) so `apk add` / `apt-get install` persist across restarts, or boot immutable golden images with `--disk-snapshot` in-memory 4 KiB COW ([`src/disk.rs`](src/disk.rs)). Capture a cloneable [`VmSnapshot`](src/host.rs) (`DiskSnapshot` + all `:cow` `WorkspaceSnapshot`s) and fork independent parallel branch VMs (`snap.boot_branch(...)`) with different network or approval policies for counterfactual agent evaluation.
 - **Opt-in user-space NAT networking (`--net`):** Air-gapped by default. When `--net` is passed, provides ARP/DHCP/ICMP/DNS/TCP NAT (`10.0.2.15/24`) over host sockets with **SSRF/LAN protection** (blocks loopback & RFC1918/homelab ranges by default unless `--allow-lan`, which also maps `10.0.2.2` to host `127.0.0.1` via QEMU SLIRP convention) and optional **`--allow-host <domain>`** allowlisting enforced on both DNS and TCP ([`src/net.rs`](src/net.rs)).
 - **Cranelift guest JIT (`kw_host_jit_*`):** Compiles guest-emitted `aarch64` basic-block Wasm modules via Cranelift and syncs `__indirect_function_table` slots across per-task `Store`s via a lock-free atomic `jit_epoch` check ([`src/jit.rs`](src/jit.rs)).
 - **Defense-in-depth sandboxing:** Air-gapped by default (no network or host FS imports exposed), `wasmtime` `StoreLimits` + `epoch_interruption` hard VM timeouts, and optional outer Linux **Landlock (ABI v1–v4) + `PR_SET_NO_NEW_PRIVS`** self-sandboxing blocking all host paths outside explicit mounts and blocking host TCP bind (and connect when air-gapped) on ABI v4+ ([`src/sandbox.rs`](src/sandbox.rs)).
@@ -69,8 +69,20 @@ cargo build --release
 # Run an air-gapped, Landlock-sandboxed Linux command
 ./target/release/unkernel-rs exec --sandbox -- uname -a
 
-# Mount a local directory read-write at /workspace (or append :ro for read-only)
+# Mount a local directory read-write at /workspace (or append :ro for read-only, :cow for staged copy-on-write)
 ./target/release/unkernel-rs exec --sandbox -m ./work:/workspace -- sh -c 'ls -la /workspace'
+
+# Stage agent edits in a Copy-on-Write (:cow) overlay and inspect the diff without touching host files
+./target/release/unkernel-rs exec --sandbox -m ./work:/workspace:cow --show-diff \
+  -- sh -c 'echo staged > /workspace/new.txt'
+
+# Forensic HTTPS inspection (Method 1: zero-touch VMI SharedMemory key extraction + Wireshark keylog)
+./target/release/unkernel-rs exec --sandbox --vmi-tls --tls-keylog ./sslkeylog.txt --audit \
+  -- wget -qO- https://example.com
+
+# Forensic HTTPS inspection (Method 2: transparent host TLS MITM with ephemeral per-VM lab CA)
+./target/release/unkernel-rs exec --sandbox --mitm-tls --audit \
+  -- wget -qO- https://example.com
 
 # Fake-root inside the disposable guest overlay rootfs
 ./target/release/unkernel-rs exec --sandbox -u root -- id
@@ -162,17 +174,54 @@ While commands execute asynchronously in worker threads, `serve` streams real-ti
 
 | Direction | Message Example | Purpose |
 | --- | --- | --- |
-| Host → Controller | `{"event":"approval.required","approval_id":1,"kind":"fs_sensitive_read","target":"/workspace/.env",...}` | Operation paused awaiting judgment |
+| Host → Controller | `{"event":"proc.exec","pid":42,"ppid":41,"comm":"curl",...}` / `{"event":"proc.exit",...}` | Untamperable Level-3 VMI guest process lifecycle from `SharedMemory` |
+| Host → Controller | `{"event":"approval.required","approval_id":1,"kind":"fs_sensitive_read","target":"/workspace/.env","proc":{"pid":43,"comm":"cat",...}}` | Operation paused awaiting judgment (with originating guest process) |
 | Host → Controller | `{"event":"vm.paused","ts_ms":...,"reason":"approval #1: /workspace/.env"}` | Whole VM frozen via epoch interruption |
-| Host → Controller | `{"event":"net.tls_sni","ip":"...","port":443,"sni":"registry.npmjs.org"}` | Extracted TLS ClientHello SNI |
-| Host → Controller | `{"event":"net.http","ip":"...","port":80,"method":"POST","path":"/exfil","host":"..."}` | Extracted plaintext HTTP request line |
+| Host → Controller | `{"event":"net.tls_sni","ip":"...","port":443,"sni":"registry.npmjs.org","proc":{...}}` | Extracted TLS ClientHello SNI |
+| Host → Controller | `{"event":"net.tls_decrypted","ip":"...","port":443,"method":"vmi","direction":"tx","http_summary":"GET /...","preview":"..."}` | Decrypted HTTPS payload (via `--vmi-tls` or `--mitm-tls`) |
+| Host → Controller | `{"event":"net.http","ip":"...","port":80,"method":"POST","path":"/exfil","host":"...","proc":{...}}` | Extracted HTTP request line (plaintext or decrypted HTTPS) |
 | Controller → Host | `{"id":"a1","approve":1,"decision":"deny_once"}` | Resolve approval (`allow_once` \| `allow_always` \| `deny_once` \| `deny_always`) |
 | Controller → Host | `{"id":"p1","pause":true}` / `{"id":"p2","resume":true}` | Manually freeze / resume entire guest VM & clock |
+| Controller → Host | `{"id":"ps1","procs":true}` | List live guest Linux processes via VMI (**works even while VM is frozen**) |
+| Controller → Host | `{"id":"d1","diff":"/workspace"}` / `{"id":"x1","discard":"/workspace"}` / `{"id":"c1","commit":"/workspace"}` | Inspect, roll back, or commit staged `:cow` workspace changes |
+| Controller → Host | `{"id":"s1","snapshot":"cp1"}` / `{"id":"r1","restore":"cp1"}` | Capture a named Tier-A disk+workspace snapshot or branch/restore from it |
 | Controller → Host | `{"id":"q1","pending":true}` | List currently waiting approval requests |
 | Controller → Host | `{"id":1,"cmd":"npm test","cwd":"/workspace"}` | Execute command inside sandbox |
 | Controller → Host | `{"shutdown":true}` | Cleanly flush disks and power off |
 
-The same controls are exposed directly on the Rust [`Vm`](src/host.rs) struct via `vm.pause()`, `vm.resume()`, `vm.is_paused()`, `vm.pending_approvals()`, `vm.resolve_approval(...)`, and [`MonitorConfig`](src/monitor.rs).
+The same controls are exposed directly on the Rust [`Vm`](src/host.rs) struct via `vm.pause()`, `vm.resume()`, `vm.is_paused()`, `vm.active_processes()`, `vm.current_process()`, `vm.vmi_offsets()`, `vm.workspace_diff(...)`, `vm.discard_workspace(...)`, `vm.commit_workspace(...)`, `vm.snapshot()`, `Vm::branch_from_snapshot(...)`, `vm.pending_approvals()`, `vm.resolve_approval(...)`, and [`MonitorConfig`](src/monitor.rs).
+
+### Level-3 VMI & Counterfactual OS Branching (Rust API)
+
+```rust
+use std::sync::Arc;
+use unkernel_rs::{ApprovalDecision, ExecOptions, MonitorConfig, MountSpec, Vm, VmConfig};
+
+// 1. Boot parent VM with COW ext4 disk + :cow workspace and prepare shared base state
+let mut cfg = VmConfig::default();
+cfg.data_disk = Some("./state.ext4".into());
+cfg.data_disk_snapshot = true;
+cfg.mounts.push(MountSpec::parse("./repo:/workspace:cow")?);
+let parent = Vm::boot(cfg)?;
+parent.exec(&ExecOptions::shell("echo ready > /workspace/setup.txt"))?;
+
+// 2. Snapshot disk + :cow workspace (0 host mutations) and fork two counterfactual branches
+let snap = parent.snapshot()?;
+let branch_allow = snap.boot_branch(None, Some(MonitorConfig {
+    ask_sensitive_read: true,
+    approval_callback: Some(Arc::new(|_| ApprovalDecision::AllowOnce)),
+    ..MonitorConfig::default()
+}))?;
+let branch_deny = snap.boot_branch(None, Some(MonitorConfig {
+    ask_sensitive_read: true,
+    approval_callback: Some(Arc::new(|_| ApprovalDecision::DenyOnce)),
+    ..MonitorConfig::default()
+}))?;
+
+// Inspect live guest processes from SharedMemory even while frozen!
+branch_deny.pause();
+let procs_while_frozen = branch_deny.active_processes();
+```
 
 ### Interactive WebUI Demo: "Catch Me If You Can"
 
@@ -222,7 +271,7 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 cargo test --release
 ```
 
-Tests verify native `kwpatch` SHA-256 identity, `exec` stdout/stderr/stdin/env/cwd/exit-code, fake-root + air-gap isolation, 9P2000.L read-write/read-only mounts + symlink escape blocking, persistent sparse ext4 disks + immutable `--disk-snapshot` COW overlays, user-space NAT DHCP/ICMP + SSRF/LAN blocking + `--allow-host` domain refusal, Cranelift guest JIT block compilation, Wasmtime epoch hard timeout on infinite loops, Linux Landlock ABI v4 NDJSON `serve` mode, host-side audit telemetry (TLS SNI, HTTP request line, sensitive credential detection), whole-VM freeze/resume with frozen guest monotonic clock, and interactive approve/deny gates across both Rust API and concurrent NDJSON `serve`.
+Tests verify native `kwpatch` SHA-256 identity, `exec` stdout/stderr/stdin/env/cwd/exit-code, fake-root + air-gap isolation, 9P2000.L read-write/read-only/`:cow` mounts + symlink escape blocking + `diff`/`discard`/`commit`, persistent sparse ext4 disks + immutable `--disk-snapshot` COW overlays + multi-branch Tier-A OS snapshot branching (`Vm::snapshot` / `boot_branch`), Level-3 VMI dynamic `task_struct` calibration + process attribution + frozen-VM process listing, forensic HTTPS decryption via both zero-touch `SharedMemory` VMI key extraction (`--vmi-tls` + Wireshark `SSLKEYLOGFILE`) and transparent ephemeral-CA MITM (`--mitm-tls`), user-space NAT DHCP/ICMP + SSRF/LAN blocking + `--allow-host` domain refusal, Cranelift guest JIT block compilation, Wasmtime epoch hard timeout on infinite loops, Linux Landlock ABI v4 NDJSON `serve` mode (including `procs`, `diff`, `snapshot`, `restore`), host-side audit telemetry (TLS SNI, HTTP request line, sensitive credential detection), whole-VM freeze/resume with frozen guest monotonic clock, and interactive approve/deny gates across both Rust API and concurrent NDJSON `serve`.
 
 ---
 

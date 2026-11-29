@@ -7,7 +7,8 @@
 use crate::kwtty::{ExecOptions, exec_subprocess};
 use crate::monitor::{ApprovalKind, AuditEvent, Monitor, is_sensitive_path, now_unix_ms};
 use crate::vsock::{VsockHost, VsockStream};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -88,13 +89,643 @@ const ENOTEMPTY: u32 = 39;
 const EPROTO: u32 = 71;
 const EOPNOTSUPP: u32 = 95;
 
+/// Structured summary of mutations staged inside a copy-on-write (`:cow`) 9P workspace.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDiff {
+    pub guest_path: String,
+    pub created: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+impl WorkspaceDiff {
+    pub fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.modified.is_empty() && self.deleted.is_empty()
+    }
+}
+
+/// Cloneable in-memory snapshot of a `:cow` 9P workspace overlay anchored to `host_root`.
+#[derive(Clone, Debug)]
+pub struct WorkspaceSnapshot {
+    pub host_root: PathBuf,
+    pub guest_path: String,
+    layer: CowLayer,
+}
+
+impl WorkspaceSnapshot {
+    pub fn diff(&self) -> WorkspaceDiff {
+        self.layer.diff(&self.host_root, &self.guest_path)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CowEntry {
+    File {
+        data: Vec<u8>,
+        mode: u32,
+        mtime: u64,
+    },
+    Dir {
+        mode: u32,
+        mtime: u64,
+    },
+    Symlink {
+        target: String,
+        mtime: u64,
+    },
+    Whiteout,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CowLayer {
+    entries: BTreeMap<String, CowEntry>,
+    opaque_dirs: HashSet<String>,
+    /// Incremented on `discard_workspace` so Linux `v9fs` allocates fresh inodes with exact
+    /// reverted `i_size` instead of reusing stale cached `struct inode` entries.
+    discard_gen: u64,
+}
+
+struct CowStat {
+    qtype: u8,
+    fmt: u32,
+    perm: u32,
+    len: u64,
+    nlink: u64,
+    mtime: u64,
+    is_dir: bool,
+    is_file: bool,
+    ino: u64,
+    epoch: u64,
+}
+
+fn now_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn norm_rel_key(rel: &Path) -> String {
+    rel.to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string()
+}
+
+fn rel_from_key(key: &str) -> PathBuf {
+    let mut p = PathBuf::new();
+    for seg in key.split('/').filter(|s| !s.is_empty()) {
+        p.push(seg);
+    }
+    p
+}
+
+fn parent_key(key: &str) -> &str {
+    match key.rfind('/') {
+        Some(idx) => &key[..idx],
+        None => "",
+    }
+}
+
+fn synthetic_ino_with_epoch(rel: &Path, epoch: u64) -> u64 {
+    let norm = norm_rel_key(rel);
+    if norm.is_empty() {
+        return 1;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ epoch.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    for b in norm.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h | 2
+}
+
+impl CowLayer {
+    fn ino_for(&self, rel: &Path) -> u64 {
+        synthetic_ino_with_epoch(rel, self.discard_gen)
+    }
+
+    fn is_host_hidden(&self, key: &str) -> bool {
+        if matches!(self.entries.get(key), Some(CowEntry::Whiteout)) {
+            return true;
+        }
+        let mut cur = key;
+        while let Some(idx) = cur.rfind('/') {
+            cur = &cur[..idx];
+            if matches!(self.entries.get(cur), Some(CowEntry::Whiteout))
+                || self.opaque_dirs.contains(cur)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stat_entry(&self, host_root: &Path, rel: &Path) -> std::result::Result<CowStat, u32> {
+        let key = norm_rel_key(rel);
+        let ino = self.ino_for(rel);
+        let epoch = self.discard_gen;
+        if let Some(entry) = self.entries.get(&key) {
+            return match entry {
+                CowEntry::Whiteout => Err(ENOENT),
+                CowEntry::File { data, mode, mtime } => Ok(CowStat {
+                    qtype: QTFILE,
+                    fmt: S_IFREG,
+                    perm: *mode & 0o7777,
+                    len: data.len() as u64,
+                    nlink: 1,
+                    mtime: *mtime,
+                    is_dir: false,
+                    is_file: true,
+                    ino,
+                    epoch,
+                }),
+                CowEntry::Dir { mode, mtime } => Ok(CowStat {
+                    qtype: QTDIR,
+                    fmt: S_IFDIR,
+                    perm: *mode & 0o7777,
+                    len: 0,
+                    nlink: 2,
+                    mtime: *mtime,
+                    is_dir: true,
+                    is_file: false,
+                    ino,
+                    epoch,
+                }),
+                CowEntry::Symlink { target, mtime } => Ok(CowStat {
+                    qtype: QTSYMLINK,
+                    fmt: S_IFLNK,
+                    perm: 0o777,
+                    len: target.len() as u64,
+                    nlink: 1,
+                    mtime: *mtime,
+                    is_dir: false,
+                    is_file: false,
+                    ino,
+                    epoch,
+                }),
+            };
+        }
+        if self.is_host_hidden(&key) {
+            return Err(ENOENT);
+        }
+        let host_path = resolve_confined(host_root, rel, false)?;
+        let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+        let ft = meta.file_type();
+        let (qtype, fmt) = if ft.is_dir() {
+            (QTDIR, S_IFDIR)
+        } else if ft.is_symlink() {
+            (QTSYMLINK, S_IFLNK)
+        } else {
+            (QTFILE, S_IFREG)
+        };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Ok(CowStat {
+            qtype,
+            fmt,
+            perm: meta_perm(&meta),
+            len: meta.len(),
+            nlink: meta_nlink(&meta),
+            mtime,
+            is_dir: ft.is_dir(),
+            is_file: ft.is_file(),
+            ino,
+            epoch,
+        })
+    }
+
+    fn copy_up_file(&mut self, host_root: &Path, rel: &Path) -> std::result::Result<(), u32> {
+        let key = norm_rel_key(rel);
+        if let Some(entry) = self.entries.get(&key) {
+            return match entry {
+                CowEntry::File { .. } => Ok(()),
+                CowEntry::Dir { .. } => Err(EISDIR),
+                CowEntry::Symlink { .. } => Err(EACCES),
+                CowEntry::Whiteout => Err(ENOENT),
+            };
+        }
+        if self.is_host_hidden(&key) {
+            return Err(ENOENT);
+        }
+        let host_path = resolve_confined(host_root, rel, false)?;
+        let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+        if meta.file_type().is_symlink() {
+            return Err(EACCES);
+        }
+        if meta.is_dir() {
+            return Err(EISDIR);
+        }
+        let data = fs::read(&host_path).map_err(io_to_errno)?;
+        let mode = meta_perm(&meta);
+        self.entries.insert(
+            key,
+            CowEntry::File {
+                data,
+                mode,
+                mtime: now_sec(),
+            },
+        );
+        Ok(())
+    }
+
+    fn merged_children(
+        &self,
+        host_root: &Path,
+        dir_rel: &Path,
+    ) -> std::result::Result<Vec<DirCacheEntry>, u32> {
+        let dir_key = norm_rel_key(dir_rel);
+        let mut by_name: BTreeMap<String, DirCacheEntry> = BTreeMap::new();
+
+        if !self.is_host_hidden(&dir_key)
+            && !self.opaque_dirs.contains(&dir_key)
+            && let Ok(host_path) = resolve_confined(host_root, dir_rel, false)
+            && let Ok(rd) = fs::read_dir(&host_path)
+        {
+            for dent in rd.flatten() {
+                let Ok(meta) = dent.metadata() else { continue };
+                let name = dent.file_name().to_string_lossy().into_owned();
+                let child_rel = dir_rel.join(&name);
+                let ft = meta.file_type();
+                let (qtype, dtype) = if ft.is_dir() {
+                    (QTDIR, DT_DIR)
+                } else if ft.is_symlink() {
+                    (QTSYMLINK, DT_LNK)
+                } else {
+                    (QTFILE, DT_REG)
+                };
+                by_name.insert(
+                    name.clone(),
+                    DirCacheEntry {
+                        ino: self.ino_for(&child_rel),
+                        rel_path: child_rel,
+                        name,
+                        qtype,
+                        dtype,
+                    },
+                );
+            }
+        }
+
+        for (k, entry) in &self.entries {
+            if k.is_empty() || parent_key(k) != dir_key {
+                continue;
+            }
+            let name = k.rsplit('/').next().unwrap_or(k).to_string();
+            match entry {
+                CowEntry::Whiteout => {
+                    by_name.remove(&name);
+                }
+                CowEntry::File { .. } => {
+                    let child_rel = dir_rel.join(&name);
+                    by_name.insert(
+                        name.clone(),
+                        DirCacheEntry {
+                            ino: self.ino_for(&child_rel),
+                            rel_path: child_rel,
+                            name,
+                            qtype: QTFILE,
+                            dtype: DT_REG,
+                        },
+                    );
+                }
+                CowEntry::Dir { .. } => {
+                    let child_rel = dir_rel.join(&name);
+                    by_name.insert(
+                        name.clone(),
+                        DirCacheEntry {
+                            ino: self.ino_for(&child_rel),
+                            rel_path: child_rel,
+                            name,
+                            qtype: QTDIR,
+                            dtype: DT_DIR,
+                        },
+                    );
+                }
+                CowEntry::Symlink { .. } => {
+                    let child_rel = dir_rel.join(&name);
+                    by_name.insert(
+                        name.clone(),
+                        DirCacheEntry {
+                            ino: self.ino_for(&child_rel),
+                            rel_path: child_rel,
+                            name,
+                            qtype: QTSYMLINK,
+                            dtype: DT_LNK,
+                        },
+                    );
+                }
+            }
+        }
+        Ok(by_name.into_values().collect())
+    }
+
+    fn purge_subtree(&mut self, key: &str) {
+        let prefix = format!("{key}/");
+        self.entries.retain(|k, _| !k.starts_with(&prefix));
+        self.opaque_dirs
+            .retain(|k| k != key && !k.starts_with(&prefix));
+    }
+
+    fn remove_entry(
+        &mut self,
+        host_root: &Path,
+        rel: &Path,
+        expect_dir: bool,
+    ) -> std::result::Result<(), u32> {
+        let key = norm_rel_key(rel);
+        if key.is_empty() {
+            return Err(EBUSY);
+        }
+        let st = self.stat_entry(host_root, rel)?;
+        if expect_dir && !st.is_dir {
+            return Err(ENOTDIR);
+        }
+        if !expect_dir && st.is_dir {
+            return Err(EISDIR);
+        }
+        if st.is_dir && !self.merged_children(host_root, rel)?.is_empty() {
+            return Err(ENOTEMPTY);
+        }
+        self.purge_subtree(&key);
+        self.entries.insert(key, CowEntry::Whiteout);
+        Ok(())
+    }
+
+    fn copy_subtree(
+        &mut self,
+        host_root: &Path,
+        src_rel: &Path,
+        dst_rel: &Path,
+    ) -> std::result::Result<(), u32> {
+        let src_key = norm_rel_key(src_rel);
+        let dst_key = norm_rel_key(dst_rel);
+        let st = self.stat_entry(host_root, src_rel)?;
+        if st.is_dir {
+            let children = self.merged_children(host_root, src_rel)?;
+            self.purge_subtree(&dst_key);
+            self.opaque_dirs.insert(dst_key.clone());
+            self.entries.insert(
+                dst_key,
+                CowEntry::Dir {
+                    mode: st.perm,
+                    mtime: now_sec(),
+                },
+            );
+            for child in children {
+                let c_src = src_rel.join(&child.name);
+                let c_dst = dst_rel.join(&child.name);
+                self.copy_subtree(host_root, &c_src, &c_dst)?;
+            }
+        } else if st.is_file {
+            self.copy_up_file(host_root, src_rel)?;
+            if let Some(CowEntry::File { data, mode, .. }) = self.entries.get(&src_key).cloned() {
+                self.entries.insert(
+                    dst_key,
+                    CowEntry::File {
+                        data,
+                        mode,
+                        mtime: now_sec(),
+                    },
+                );
+            }
+        } else {
+            let target = if let Some(CowEntry::Symlink { target, .. }) = self.entries.get(&src_key)
+            {
+                target.clone()
+            } else {
+                let hp = resolve_confined(host_root, src_rel, false)?;
+                fs::read_link(&hp)
+                    .map_err(io_to_errno)?
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            self.entries.insert(
+                dst_key,
+                CowEntry::Symlink {
+                    target,
+                    mtime: now_sec(),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn rename_entry(
+        &mut self,
+        host_root: &Path,
+        from_rel: &Path,
+        to_rel: &Path,
+    ) -> std::result::Result<(), u32> {
+        let from_key = norm_rel_key(from_rel);
+        let to_key = norm_rel_key(to_rel);
+        if from_key == to_key {
+            return Ok(());
+        }
+        if from_key.is_empty() {
+            return Err(EBUSY);
+        }
+        self.copy_subtree(host_root, from_rel, to_rel)?;
+        self.purge_subtree(&from_key);
+        self.entries.insert(from_key, CowEntry::Whiteout);
+        Ok(())
+    }
+
+    fn read_file(&self, host_root: &Path, rel: &Path) -> std::result::Result<Option<Vec<u8>>, u32> {
+        let key = norm_rel_key(rel);
+        if let Some(entry) = self.entries.get(&key) {
+            return match entry {
+                CowEntry::File { data, .. } => Ok(Some(data.clone())),
+                CowEntry::Whiteout => Ok(None),
+                _ => Err(EISDIR),
+            };
+        }
+        if self.is_host_hidden(&key) {
+            return Ok(None);
+        }
+        match resolve_confined(host_root, rel, false) {
+            Ok(hp) => match fs::read(&hp) {
+                Ok(b) => Ok(Some(b)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(io_to_errno(e)),
+            },
+            Err(ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn diff(&self, host_root: &Path, guest_path: &str) -> WorkspaceDiff {
+        let mut created = Vec::new();
+        let mut modified = Vec::new();
+        let mut deleted = Vec::new();
+
+        for (k, entry) in &self.entries {
+            if k.is_empty() {
+                continue;
+            }
+            let rel = rel_from_key(k);
+            let host_exists = resolve_confined(host_root, &rel, false)
+                .ok()
+                .and_then(|hp| fs::symlink_metadata(&hp).ok());
+            match entry {
+                CowEntry::Whiteout => {
+                    if host_exists.is_some() {
+                        deleted.push(k.clone());
+                    }
+                }
+                CowEntry::File { data, .. } => match host_exists {
+                    None => created.push(k.clone()),
+                    Some(meta) => {
+                        let same = meta.is_file()
+                            && resolve_confined(host_root, &rel, false)
+                                .ok()
+                                .and_then(|hp| fs::read(&hp).ok())
+                                .is_some_and(|hb| hb == *data);
+                        if !same {
+                            modified.push(k.clone());
+                        }
+                    }
+                },
+                CowEntry::Dir { .. } => {
+                    if host_exists.is_none() {
+                        created.push(k.clone());
+                    } else if host_exists.as_ref().is_some_and(|m| !m.is_dir()) {
+                        modified.push(k.clone());
+                    }
+                }
+                CowEntry::Symlink { .. } => {
+                    if host_exists.is_none() {
+                        created.push(k.clone());
+                    } else {
+                        modified.push(k.clone());
+                    }
+                }
+            }
+        }
+
+        created.sort();
+        modified.sort();
+        deleted.sort();
+        WorkspaceDiff {
+            guest_path: guest_path.to_string(),
+            created,
+            modified,
+            deleted,
+        }
+    }
+
+    fn commit(&mut self, host_root: &Path, guest_path: &str) -> Result<WorkspaceDiff> {
+        let diff = self.diff(host_root, guest_path);
+
+        // 1. Apply deletions (deepest paths first)
+        let mut whiteouts: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| matches!(e, CowEntry::Whiteout))
+            .map(|(k, _)| k.clone())
+            .collect();
+        whiteouts.sort_by_key(|k| std::cmp::Reverse(k.len()));
+        for k in whiteouts {
+            let rel = rel_from_key(&k);
+            if let Ok(hp) = resolve_confined(host_root, &rel, false)
+                && let Ok(meta) = fs::symlink_metadata(&hp)
+            {
+                if meta.is_dir() {
+                    fs::remove_dir_all(&hp)?;
+                } else {
+                    fs::remove_file(&hp)?;
+                }
+            }
+        }
+
+        // 2. Clear replaced opaque directories on host before materializing new children
+        let mut opaques: Vec<String> = self.opaque_dirs.iter().cloned().collect();
+        opaques.sort_by_key(|k| k.len());
+        for k in opaques {
+            let rel = rel_from_key(&k);
+            if let Ok(hp) = resolve_confined(host_root, &rel, false)
+                && hp.is_dir()
+            {
+                fs::remove_dir_all(&hp)?;
+            }
+        }
+
+        // 3. Create directories (shortest paths first)
+        let mut dirs: Vec<(String, u32)> = self
+            .entries
+            .iter()
+            .filter_map(|(k, e)| match e {
+                CowEntry::Dir { mode, .. } => Some((k.clone(), *mode)),
+                _ => None,
+            })
+            .collect();
+        dirs.sort_by_key(|(k, _)| k.len());
+        for (k, mode) in dirs {
+            let rel = rel_from_key(&k);
+            let hp = resolve_confined(host_root, &rel, true)
+                .map_err(|e| format_err!("commit mkdir {k}: errno {e}"))?;
+            fs::create_dir_all(&hp)?;
+            let _ = set_unix_mode(&hp, mode);
+        }
+
+        // 4. Write created/modified files and symlinks
+        for (k, entry) in &self.entries {
+            if k.is_empty() {
+                continue;
+            }
+            let rel = rel_from_key(k);
+            match entry {
+                CowEntry::File { data, mode, .. } => {
+                    let hp = resolve_confined(host_root, &rel, true)
+                        .map_err(|e| format_err!("commit file {k}: errno {e}"))?;
+                    if let Some(parent) = hp.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&hp, data)?;
+                    let _ = set_unix_mode(&hp, *mode);
+                }
+                CowEntry::Symlink { target, .. } => {
+                    let hp = resolve_confined(host_root, &rel, true)
+                        .map_err(|e| format_err!("commit symlink {k}: errno {e}"))?;
+                    if hp.exists() {
+                        let _ = fs::remove_file(&hp);
+                    }
+                    let _ = create_symlink(target, &hp);
+                }
+                CowEntry::Dir { .. } | CowEntry::Whiteout => {}
+            }
+        }
+
+        self.entries.clear();
+        self.opaque_dirs.clear();
+        Ok(diff)
+    }
+}
+
 /// Host directory export registered with the 9P server.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExportSpec {
     pub name: String,
     pub guest_path: String,
     pub host_root: PathBuf,
     pub read_only: bool,
+    cow: Option<Arc<Mutex<CowLayer>>>,
+}
+
+impl std::fmt::Debug for ExportSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportSpec")
+            .field("name", &self.name)
+            .field("guest_path", &self.guest_path)
+            .field("host_root", &self.host_root)
+            .field("read_only", &self.read_only)
+            .field("copy_on_write", &self.cow.is_some())
+            .finish()
+    }
 }
 
 /// Manages the port-564 9P2000.L listener and active exports.
@@ -124,6 +755,16 @@ impl P9Server {
         guest_path: &str,
         read_only: bool,
     ) -> Result<Arc<ExportSpec>> {
+        self.add_export_with_cow(host_dir, guest_path, read_only, None)
+    }
+
+    fn add_export_with_cow(
+        &self,
+        host_dir: &Path,
+        guest_path: &str,
+        read_only: bool,
+        cow_layer: Option<CowLayer>,
+    ) -> Result<Arc<ExportSpec>> {
         let canonical = fs::canonicalize(host_dir)
             .map_err(|e| format_err!("mount host dir {}: {e}", host_dir.display()))?;
         if !canonical.is_dir() {
@@ -136,7 +777,8 @@ impl P9Server {
             name: name.clone(),
             guest_path: guest_path.to_string(),
             host_root: canonical,
-            read_only,
+            read_only: read_only && cow_layer.is_none(),
+            cow: cow_layer.map(|l| Arc::new(Mutex::new(l))),
         });
         self.exports.lock().unwrap().insert(name, spec.clone());
         Ok(spec)
@@ -152,12 +794,37 @@ impl P9Server {
         read_only: bool,
         timeout_ms: u64,
     ) -> Result<()> {
+        self.mount_in_guest_ext(
+            vsock, host_dir, guest_path, read_only, false, None, timeout_ms,
+        )
+    }
+
+    /// Mount `host_dir` in copy-on-write (`:cow`) mode, optionally seeded from a [`WorkspaceSnapshot`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_in_guest_ext(
+        &self,
+        vsock: &Arc<VsockHost>,
+        host_dir: &Path,
+        guest_path: &str,
+        read_only: bool,
+        copy_on_write: bool,
+        initial_snapshot: Option<&WorkspaceSnapshot>,
+        timeout_ms: u64,
+    ) -> Result<()> {
         if !guest_path.starts_with('/') || guest_path == "/" || guest_path.contains('\0') {
             bail!("invalid guest mount path {guest_path:?}");
         }
-        let exp = self.add_export(host_dir, guest_path, read_only)?;
+        let cow_layer = if let Some(snap) = initial_snapshot {
+            Some(snap.layer.clone())
+        } else if copy_on_write {
+            Some(CowLayer::default())
+        } else {
+            None
+        };
+        let eff_ro = read_only && cow_layer.is_none();
+        let exp = self.add_export_with_cow(host_dir, guest_path, eff_ro, cow_layer)?;
         let mut args = vec!["9p".to_string(), exp.name.clone(), guest_path.to_string()];
-        if read_only {
+        if eff_ro {
             args.push("ro".to_string());
         }
         let mut opts = ExecOptions::new("/usr/bin/kwbox", args);
@@ -177,6 +844,88 @@ impl P9Server {
                 msg.trim()
             );
         }
+        Ok(())
+    }
+
+    fn find_cow_export(&self, guest_path: &str) -> Result<(Arc<ExportSpec>, Arc<Mutex<CowLayer>>)> {
+        let want = guest_path.trim_end_matches('/');
+        let exports = self.exports.lock().unwrap();
+        for exp in exports.values() {
+            if exp.guest_path.trim_end_matches('/') == want {
+                let Some(cow) = &exp.cow else {
+                    bail!("mount {guest_path:?} is not a copy-on-write (:cow) workspace");
+                };
+                return Ok((exp.clone(), cow.clone()));
+            }
+        }
+        bail!("no 9P mount found at {guest_path:?}")
+    }
+
+    pub fn diff_workspace(&self, guest_path: &str) -> Result<WorkspaceDiff> {
+        let (exp, cow) = self.find_cow_export(guest_path)?;
+        let guard = cow.lock().unwrap();
+        Ok(guard.diff(&exp.host_root, &exp.guest_path))
+    }
+
+    pub fn diff_all_cow_workspaces(&self) -> Vec<WorkspaceDiff> {
+        let exports: Vec<Arc<ExportSpec>> =
+            self.exports.lock().unwrap().values().cloned().collect();
+        let mut out = Vec::new();
+        for exp in exports {
+            if let Some(cow) = &exp.cow {
+                out.push(cow.lock().unwrap().diff(&exp.host_root, &exp.guest_path));
+            }
+        }
+        out.sort_by(|a, b| a.guest_path.cmp(&b.guest_path));
+        out
+    }
+
+    pub fn snapshot_workspace(&self, guest_path: &str) -> Result<WorkspaceSnapshot> {
+        let (exp, cow) = self.find_cow_export(guest_path)?;
+        Ok(WorkspaceSnapshot {
+            host_root: exp.host_root.clone(),
+            guest_path: exp.guest_path.clone(),
+            layer: cow.lock().unwrap().clone(),
+        })
+    }
+
+    pub fn snapshot_all_workspaces(&self) -> Vec<WorkspaceSnapshot> {
+        let exports: Vec<Arc<ExportSpec>> =
+            self.exports.lock().unwrap().values().cloned().collect();
+        let mut out = Vec::new();
+        for exp in exports {
+            if let Some(cow) = &exp.cow {
+                out.push(WorkspaceSnapshot {
+                    host_root: exp.host_root.clone(),
+                    guest_path: exp.guest_path.clone(),
+                    layer: cow.lock().unwrap().clone(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.guest_path.cmp(&b.guest_path));
+        out
+    }
+
+    pub fn read_workspace_file(&self, guest_path: &str, rel_path: &str) -> Result<Option<Vec<u8>>> {
+        let (exp, cow) = self.find_cow_export(guest_path)?;
+        let rel = rel_from_key(rel_path);
+        cow.lock()
+            .unwrap()
+            .read_file(&exp.host_root, &rel)
+            .map_err(|e| format_err!("read workspace file {rel_path:?}: errno {e}"))
+    }
+
+    pub fn commit_workspace(&self, guest_path: &str) -> Result<WorkspaceDiff> {
+        let (exp, cow) = self.find_cow_export(guest_path)?;
+        cow.lock().unwrap().commit(&exp.host_root, &exp.guest_path)
+    }
+
+    pub fn discard_workspace(&self, guest_path: &str) -> Result<()> {
+        let (_exp, cow) = self.find_cow_export(guest_path)?;
+        let mut g = cow.lock().unwrap();
+        g.entries.clear();
+        g.opaque_dirs.clear();
+        g.discard_gen = g.discard_gen.wrapping_add(1);
         Ok(())
     }
 
@@ -233,6 +982,7 @@ struct FidState {
     rel_path: PathBuf, // relative to export.host_root ("" = root)
     is_dir: bool,
     file: Option<File>,
+    cow_open: bool,
     dir_entries: Option<Vec<DirCacheEntry>>,
     write_approved: bool,
 }
@@ -268,6 +1018,7 @@ impl P9ConnSession {
             bytes,
             sensitive,
             decision: decision.to_string(),
+            proc: mon.p9_proc(),
         });
     }
 
@@ -364,6 +1115,7 @@ impl P9ConnSession {
             if !meta.is_dir() {
                 return Err(ENOTDIR);
             }
+            let is_cow = exp.cow.is_some();
             self.export = Some(exp);
             self.fids.insert(
                 fid,
@@ -371,12 +1123,19 @@ impl P9ConnSession {
                     rel_path: PathBuf::new(),
                     is_dir: true,
                     file: None,
+                    cow_open: false,
                     dir_entries: None,
                     write_approved: false,
                 },
             );
             let mut w = Writer::new(24);
-            w.qid(&meta, Path::new(""));
+            if is_cow {
+                w.u8(QTDIR);
+                w.u32(0);
+                w.u64(1);
+            } else {
+                w.qid(&meta, Path::new(""));
+            }
             return Ok(w);
         }
 
@@ -439,26 +1198,46 @@ impl P9ConnSession {
                             break;
                         }
                     };
-                    let host_path = match resolve_confined(&exp.host_root, &next_rel, false) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            if i == 0 {
-                                return Err(e);
+                    if let Some(cow) = &exp.cow {
+                        match cow.lock().unwrap().stat_entry(&exp.host_root, &next_rel) {
+                            Ok(st) => {
+                                qids.push((
+                                    st.qtype,
+                                    (st.mtime as u32).wrapping_add(st.epoch as u32),
+                                    st.ino,
+                                ));
+                                cur_is_dir = st.is_dir;
+                                cur_rel = next_rel;
                             }
-                            break;
-                        }
-                    };
-                    match fs::symlink_metadata(&host_path) {
-                        Ok(meta) => {
-                            qids.push(meta_to_qid(&meta, &next_rel));
-                            cur_is_dir = meta.is_dir();
-                            cur_rel = next_rel;
-                        }
-                        Err(e) => {
-                            if i == 0 {
-                                return Err(io_to_errno(e));
+                            Err(e) => {
+                                if i == 0 {
+                                    return Err(e);
+                                }
+                                break;
                             }
-                            break;
+                        }
+                    } else {
+                        let host_path = match resolve_confined(&exp.host_root, &next_rel, false) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                if i == 0 {
+                                    return Err(e);
+                                }
+                                break;
+                            }
+                        };
+                        match fs::symlink_metadata(&host_path) {
+                            Ok(meta) => {
+                                qids.push(meta_to_qid(&meta, &next_rel));
+                                cur_is_dir = meta.is_dir();
+                                cur_rel = next_rel;
+                            }
+                            Err(e) => {
+                                if i == 0 {
+                                    return Err(io_to_errno(e));
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -470,6 +1249,7 @@ impl P9ConnSession {
                             rel_path: cur_rel,
                             is_dir: cur_is_dir,
                             file: None,
+                            cow_open: false,
                             dir_entries: None,
                             write_approved: false,
                         },
@@ -496,11 +1276,17 @@ impl P9ConnSession {
                     return Err(EBUSY);
                 }
                 self.gate_fs_write(&exp, "remove", &f.rel_path, None)?;
-                let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
-                if f.is_dir {
-                    fs::remove_dir(&host_path).map_err(io_to_errno)?;
+                if let Some(cow) = &exp.cow {
+                    cow.lock()
+                        .unwrap()
+                        .remove_entry(&exp.host_root, &f.rel_path, f.is_dir)?;
                 } else {
-                    fs::remove_file(&host_path).map_err(io_to_errno)?;
+                    let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                    if f.is_dir {
+                        fs::remove_dir(&host_path).map_err(io_to_errno)?;
+                    } else {
+                        fs::remove_file(&host_path).map_err(io_to_errno)?;
+                    }
                 }
                 self.audit_fs(&exp, "remove", &f.rel_path, None, None, "allow");
                 Ok(Writer::new(HDR_LEN))
@@ -526,6 +1312,66 @@ impl P9ConnSession {
                 let fid = r.u32()?;
                 let flags = r.u32()?;
                 let rel_path = self.fids.get(&fid).ok_or(EBADF)?.rel_path.clone();
+                if let Some(cow) = &exp.cow {
+                    let st = cow.lock().unwrap().stat_entry(&exp.host_root, &rel_path)?;
+                    if st.is_file {
+                        let acc = flags & O_ACCMODE;
+                        let read = acc != 1;
+                        let write = acc != 0;
+                        let truncate = (flags & O_TRUNC) != 0;
+                        if read {
+                            self.gate_sensitive_read(&exp, &rel_path)?;
+                        }
+                        if write || truncate {
+                            self.gate_fs_write(&exp, "open_write", &rel_path, None)?;
+                        }
+                        let st2 = if write || truncate {
+                            let mut g = cow.lock().unwrap();
+                            g.copy_up_file(&exp.host_root, &rel_path)?;
+                            if truncate
+                                && let Some(CowEntry::File { data, mtime, .. }) =
+                                    g.entries.get_mut(&norm_rel_key(&rel_path))
+                            {
+                                data.clear();
+                                *mtime = now_sec();
+                            }
+                            g.stat_entry(&exp.host_root, &rel_path)?
+                        } else {
+                            st
+                        };
+                        let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                        f.is_dir = false;
+                        f.dir_entries = None;
+                        f.file = None;
+                        f.cow_open = true;
+                        f.write_approved = write || truncate;
+                        self.audit_fs(
+                            &exp,
+                            if write || truncate {
+                                "open_write"
+                            } else {
+                                "open_read"
+                            },
+                            &rel_path,
+                            None,
+                            None,
+                            "allow",
+                        );
+                        let mut w = Writer::new(32);
+                        w.cow_qid(&st2);
+                        w.u32(0);
+                        return Ok(w);
+                    }
+                    let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                    f.is_dir = st.is_dir;
+                    f.dir_entries = None;
+                    f.file = None;
+                    f.cow_open = false;
+                    let mut w = Writer::new(32);
+                    w.cow_qid(&st);
+                    w.u32(0);
+                    return Ok(w);
+                }
                 let host_path = resolve_confined(&exp.host_root, &rel_path, false)?;
                 let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
 
@@ -550,6 +1396,7 @@ impl P9ConnSession {
                     f.is_dir = false;
                     f.dir_entries = None;
                     f.file = Some(file);
+                    f.cow_open = false;
                     f.write_approved = write || truncate;
                     self.audit_fs(
                         &exp,
@@ -591,6 +1438,60 @@ impl P9ConnSession {
                     f.rel_path.clone()
                 };
                 let new_rel = parent_rel.join(name);
+                if let Some(cow) = &exp.cow {
+                    let existing = cow
+                        .lock()
+                        .unwrap()
+                        .stat_entry(&exp.host_root, &new_rel)
+                        .ok();
+                    if (flags & O_ACCMODE) != 1 && existing.is_some() {
+                        self.gate_sensitive_read(&exp, &new_rel)?;
+                    }
+                    self.gate_fs_write(&exp, "create", &new_rel, None)?;
+                    let st = {
+                        let mut g = cow.lock().unwrap();
+                        if existing.is_some() {
+                            if (flags & O_EXCL) != 0 {
+                                return Err(EEXIST);
+                            }
+                            if (flags & O_TRUNC) != 0 {
+                                g.entries.insert(
+                                    norm_rel_key(&new_rel),
+                                    CowEntry::File {
+                                        data: Vec::new(),
+                                        mode: mode & 0o7777,
+                                        mtime: now_sec(),
+                                    },
+                                );
+                            } else {
+                                g.copy_up_file(&exp.host_root, &new_rel)?;
+                            }
+                        } else {
+                            g.entries.insert(
+                                norm_rel_key(&new_rel),
+                                CowEntry::File {
+                                    data: Vec::new(),
+                                    mode: mode & 0o7777,
+                                    mtime: now_sec(),
+                                },
+                            );
+                        }
+                        g.stat_entry(&exp.host_root, &new_rel)?
+                    };
+                    self.audit_fs(&exp, "create", &new_rel, None, None, "allow");
+                    let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
+                    f.rel_path = new_rel;
+                    f.is_dir = false;
+                    f.file = None;
+                    f.cow_open = true;
+                    f.dir_entries = None;
+                    f.write_approved = true;
+                    let mut w = Writer::new(32);
+                    w.cow_qid(&st);
+                    w.u32(0);
+                    return Ok(w);
+                }
+
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
                 if (flags & O_ACCMODE) != 1 && host_path.exists() {
                     self.gate_sensitive_read(&exp, &new_rel)?;
@@ -617,6 +1518,7 @@ impl P9ConnSession {
                 f.rel_path = new_rel;
                 f.is_dir = false;
                 f.file = Some(file);
+                f.cow_open = false;
                 f.dir_entries = None;
                 f.write_approved = true;
 
@@ -639,6 +1541,35 @@ impl P9ConnSession {
                 };
                 let new_rel = parent_rel.join(name);
                 self.gate_fs_write(&exp, "mkdir", &new_rel, None)?;
+                if let Some(cow) = &exp.cow {
+                    let st = {
+                        let mut g = cow.lock().unwrap();
+                        if g.stat_entry(&exp.host_root, &new_rel).is_ok() {
+                            return Err(EEXIST);
+                        }
+                        let key = norm_rel_key(&new_rel);
+                        if matches!(g.entries.get(&key), Some(CowEntry::Whiteout))
+                            || resolve_confined(&exp.host_root, &new_rel, false)
+                                .ok()
+                                .and_then(|hp| fs::symlink_metadata(&hp).ok())
+                                .is_some()
+                        {
+                            g.opaque_dirs.insert(key.clone());
+                        }
+                        g.entries.insert(
+                            key,
+                            CowEntry::Dir {
+                                mode: mode & 0o7777,
+                                mtime: now_sec(),
+                            },
+                        );
+                        g.stat_entry(&exp.host_root, &new_rel)?
+                    };
+                    self.audit_fs(&exp, "mkdir", &new_rel, None, None, "allow");
+                    let mut w = Writer::new(24);
+                    w.cow_qid(&st);
+                    return Ok(w);
+                }
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
                 fs::create_dir(&host_path).map_err(io_to_errno)?;
                 let _ = set_unix_mode(&host_path, mode & 0o7777);
@@ -662,6 +1593,26 @@ impl P9ConnSession {
                 };
                 let new_rel = parent_rel.join(name);
                 self.gate_fs_write(&exp, "symlink", &new_rel, None)?;
+                if let Some(cow) = &exp.cow {
+                    let st = {
+                        let mut g = cow.lock().unwrap();
+                        if g.stat_entry(&exp.host_root, &new_rel).is_ok() {
+                            return Err(EEXIST);
+                        }
+                        g.entries.insert(
+                            norm_rel_key(&new_rel),
+                            CowEntry::Symlink {
+                                target: target.to_string(),
+                                mtime: now_sec(),
+                            },
+                        );
+                        g.stat_entry(&exp.host_root, &new_rel)?
+                    };
+                    self.audit_fs(&exp, "symlink", &new_rel, None, None, "allow");
+                    let mut w = Writer::new(24);
+                    w.cow_qid(&st);
+                    return Ok(w);
+                }
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
                 create_symlink(target, &host_path)?;
                 let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
@@ -691,11 +1642,19 @@ impl P9ConnSession {
                     "unlink"
                 };
                 self.gate_fs_write(&exp, op, &target_rel, None)?;
-                let host_path = resolve_confined(&exp.host_root, &target_rel, false)?;
-                if (flags & AT_REMOVEDIR) != 0 {
-                    fs::remove_dir(&host_path).map_err(io_to_errno)?;
+                if let Some(cow) = &exp.cow {
+                    cow.lock().unwrap().remove_entry(
+                        &exp.host_root,
+                        &target_rel,
+                        (flags & AT_REMOVEDIR) != 0,
+                    )?;
                 } else {
-                    fs::remove_file(&host_path).map_err(io_to_errno)?;
+                    let host_path = resolve_confined(&exp.host_root, &target_rel, false)?;
+                    if (flags & AT_REMOVEDIR) != 0 {
+                        fs::remove_dir(&host_path).map_err(io_to_errno)?;
+                    } else {
+                        fs::remove_file(&host_path).map_err(io_to_errno)?;
+                    }
                 }
                 self.audit_fs(&exp, op, &target_rel, None, None, "allow");
                 Ok(Writer::new(HDR_LEN))
@@ -731,17 +1690,28 @@ impl P9ConnSession {
                 }
                 self.gate_sensitive_read(&exp, &from_rel)?;
                 self.gate_fs_write(&exp, "rename", &from_rel, Some(&to_rel))?;
-                let from_host = resolve_confined(&exp.host_root, &from_rel, false)?;
-                let to_host = resolve_confined(&exp.host_root, &to_rel, true)?;
-                if from_host != to_host {
-                    #[cfg(windows)]
-                    if to_host.is_file() {
-                        let _ = fs::remove_file(&to_host);
-                    }
-                    fs::rename(&from_host, &to_host).map_err(io_to_errno)?;
+                if let Some(cow) = &exp.cow {
+                    cow.lock()
+                        .unwrap()
+                        .rename_entry(&exp.host_root, &from_rel, &to_rel)?;
                     for f in self.fids.values_mut() {
                         if let Ok(rest) = f.rel_path.strip_prefix(&from_rel) {
                             f.rel_path = to_rel.join(rest);
+                        }
+                    }
+                } else {
+                    let from_host = resolve_confined(&exp.host_root, &from_rel, false)?;
+                    let to_host = resolve_confined(&exp.host_root, &to_rel, true)?;
+                    if from_host != to_host {
+                        #[cfg(windows)]
+                        if to_host.is_file() {
+                            let _ = fs::remove_file(&to_host);
+                        }
+                        fs::rename(&from_host, &to_host).map_err(io_to_errno)?;
+                        for f in self.fids.values_mut() {
+                            if let Ok(rest) = f.rel_path.strip_prefix(&from_rel) {
+                                f.rel_path = to_rel.join(rest);
+                            }
                         }
                     }
                 }
@@ -751,16 +1721,67 @@ impl P9ConnSession {
             TREADLINK => {
                 let fid = r.u32()?;
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
-                let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
-                let target = fs::read_link(&host_path).map_err(io_to_errno)?;
+                let target = if let Some(cow) = &exp.cow {
+                    let g = cow.lock().unwrap();
+                    let key = norm_rel_key(&f.rel_path);
+                    if let Some(entry) = g.entries.get(&key) {
+                        match entry {
+                            CowEntry::Symlink { target, .. } => target.clone(),
+                            CowEntry::Whiteout => return Err(ENOENT),
+                            _ => return Err(EINVAL),
+                        }
+                    } else if g.is_host_hidden(&key) {
+                        return Err(ENOENT);
+                    } else {
+                        let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                        fs::read_link(&host_path)
+                            .map_err(io_to_errno)?
+                            .to_string_lossy()
+                            .into_owned()
+                    }
+                } else {
+                    let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                    fs::read_link(&host_path)
+                        .map_err(io_to_errno)?
+                        .to_string_lossy()
+                        .into_owned()
+                };
                 let mut w = Writer::new(64);
-                w.str(&target.to_string_lossy());
+                w.str(&target);
                 Ok(w)
             }
             TGETATTR => {
                 let fid = r.u32()?;
                 let _mask = r.u64()?;
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
+                if let Some(cow) = &exp.cow {
+                    let st = cow
+                        .lock()
+                        .unwrap()
+                        .stat_entry(&exp.host_root, &f.rel_path)?;
+                    let mut w = Writer::new(160);
+                    w.u64(P9_STATS_BASIC);
+                    w.cow_qid(&st);
+                    w.u32(st.fmt | st.perm);
+                    w.u32(1000); // uid mapped to guest default user
+                    w.u32(1000); // gid
+                    w.u64(st.nlink);
+                    w.u64(0); // rdev
+                    w.u64(st.len);
+                    w.u64(4096);
+                    w.u64(st.len.div_ceil(512));
+                    w.u64(st.mtime);
+                    w.u64(0);
+                    w.u64(st.mtime);
+                    w.u64(0);
+                    w.u64(st.mtime);
+                    w.u64(0);
+                    w.u64(0);
+                    w.u64(0);
+                    w.u64(st.epoch); // gen
+                    w.u64(st.epoch); // data_version
+                    return Ok(w);
+                }
                 let meta = if let Some(file) = &f.file {
                     file.metadata().map_err(io_to_errno)?
                 } else {
@@ -824,20 +1845,52 @@ impl P9ConnSession {
                     };
                     self.gate_fs_write(&exp, op, &rel_path, None)?;
                 }
-                let f = self.fids.get(&fid).ok_or(EBADF)?;
-                let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
-                if (valid & 1) != 0 {
-                    set_unix_mode(&host_path, mode & 0o7777)?;
-                }
-                if (valid & 8) != 0 {
-                    if let Some(file) = &f.file {
-                        file.set_len(size).map_err(io_to_errno)?;
-                    } else {
-                        let mut oo = OpenOptions::new();
-                        oo.write(true);
-                        configure_open_options(&mut oo, None);
-                        let file = open_nofollow(&oo, &host_path)?;
-                        file.set_len(size).map_err(io_to_errno)?;
+                if let Some(cow) = &exp.cow {
+                    let mut g = cow.lock().unwrap();
+                    let key = norm_rel_key(&rel_path);
+                    if (valid & 8) != 0 {
+                        g.copy_up_file(&exp.host_root, &rel_path)?;
+                        if let Some(CowEntry::File { data, mtime, .. }) = g.entries.get_mut(&key) {
+                            data.resize(size as usize, 0);
+                            *mtime = now_sec();
+                        }
+                    }
+                    if (valid & 1) != 0 {
+                        let st = g.stat_entry(&exp.host_root, &rel_path)?;
+                        if st.is_file {
+                            g.copy_up_file(&exp.host_root, &rel_path)?;
+                            if let Some(CowEntry::File { mode: m, mtime, .. }) =
+                                g.entries.get_mut(&key)
+                            {
+                                *m = mode & 0o7777;
+                                *mtime = now_sec();
+                            }
+                        } else if st.is_dir {
+                            g.entries.insert(
+                                key,
+                                CowEntry::Dir {
+                                    mode: mode & 0o7777,
+                                    mtime: now_sec(),
+                                },
+                            );
+                        }
+                    }
+                } else {
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                    if (valid & 1) != 0 {
+                        set_unix_mode(&host_path, mode & 0o7777)?;
+                    }
+                    if (valid & 8) != 0 {
+                        if let Some(file) = &f.file {
+                            file.set_len(size).map_err(io_to_errno)?;
+                        } else {
+                            let mut oo = OpenOptions::new();
+                            oo.write(true);
+                            configure_open_options(&mut oo, None);
+                            let file = open_nofollow(&oo, &host_path)?;
+                            file.set_len(size).map_err(io_to_errno)?;
+                        }
                     }
                 }
                 if (valid & 9) != 0 {
@@ -859,49 +1912,73 @@ impl P9ConnSession {
                     return Err(ENOTDIR);
                 }
                 if offset == 0 || f.dir_entries.is_none() {
-                    let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
-                    let self_meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
-                    let self_ino = meta_ino(&self_meta, &f.rel_path);
                     let parent_rel = f.rel_path.parent().unwrap_or(Path::new("")).to_path_buf();
-                    let mut entries = vec![
-                        DirCacheEntry {
-                            name: ".".into(),
-                            rel_path: f.rel_path.clone(),
-                            qtype: QTDIR,
-                            dtype: DT_DIR,
-                            ino: self_ino,
-                        },
-                        DirCacheEntry {
-                            name: "..".into(),
-                            rel_path: parent_rel,
-                            qtype: QTDIR,
-                            dtype: DT_DIR,
-                            ino: self_ino,
-                        },
-                    ];
-                    for dent in fs::read_dir(&host_path).map_err(io_to_errno)? {
-                        let Ok(dent) = dent else { continue };
-                        let Ok(meta) = dent.metadata() else { continue };
-                        let name = dent.file_name().to_string_lossy().into_owned();
-                        let ft = meta.file_type();
-                        let (qtype, dtype) = if ft.is_dir() {
-                            (QTDIR, DT_DIR)
-                        } else if ft.is_symlink() {
-                            (QTSYMLINK, DT_LNK)
-                        } else {
-                            (QTFILE, DT_REG)
-                        };
-                        let child_rel = f.rel_path.join(&name);
-                        let child_ino = meta_ino(&meta, &child_rel);
-                        entries.push(DirCacheEntry {
-                            rel_path: child_rel,
-                            name,
-                            qtype,
-                            dtype,
-                            ino: child_ino,
-                        });
+                    if let Some(cow) = &exp.cow {
+                        let g = cow.lock().unwrap();
+                        let self_ino = g.ino_for(&f.rel_path);
+                        let parent_ino = g.ino_for(&parent_rel);
+                        let mut entries = vec![
+                            DirCacheEntry {
+                                name: ".".into(),
+                                rel_path: f.rel_path.clone(),
+                                qtype: QTDIR,
+                                dtype: DT_DIR,
+                                ino: self_ino,
+                            },
+                            DirCacheEntry {
+                                name: "..".into(),
+                                rel_path: parent_rel,
+                                qtype: QTDIR,
+                                dtype: DT_DIR,
+                                ino: parent_ino,
+                            },
+                        ];
+                        entries.extend(g.merged_children(&exp.host_root, &f.rel_path)?);
+                        f.dir_entries = Some(entries);
+                    } else {
+                        let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
+                        let self_meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
+                        let self_ino = meta_ino(&self_meta, &f.rel_path);
+                        let mut entries = vec![
+                            DirCacheEntry {
+                                name: ".".into(),
+                                rel_path: f.rel_path.clone(),
+                                qtype: QTDIR,
+                                dtype: DT_DIR,
+                                ino: self_ino,
+                            },
+                            DirCacheEntry {
+                                name: "..".into(),
+                                rel_path: parent_rel,
+                                qtype: QTDIR,
+                                dtype: DT_DIR,
+                                ino: self_ino,
+                            },
+                        ];
+                        for dent in fs::read_dir(&host_path).map_err(io_to_errno)? {
+                            let Ok(dent) = dent else { continue };
+                            let Ok(meta) = dent.metadata() else { continue };
+                            let name = dent.file_name().to_string_lossy().into_owned();
+                            let ft = meta.file_type();
+                            let (qtype, dtype) = if ft.is_dir() {
+                                (QTDIR, DT_DIR)
+                            } else if ft.is_symlink() {
+                                (QTSYMLINK, DT_LNK)
+                            } else {
+                                (QTFILE, DT_REG)
+                            };
+                            let child_rel = f.rel_path.join(&name);
+                            let child_ino = meta_ino(&meta, &child_rel);
+                            entries.push(DirCacheEntry {
+                                rel_path: child_rel,
+                                name,
+                                qtype,
+                                dtype,
+                                ino: child_ino,
+                            });
+                        }
+                        f.dir_entries = Some(entries);
                     }
-                    f.dir_entries = Some(entries);
                 }
 
                 let max = count.min((self.msize as usize).saturating_sub(HDR_LEN + 4));
@@ -936,6 +2013,23 @@ impl P9ConnSession {
                 let req_count = r.u32()? as usize;
                 let count = req_count.min((self.msize as usize).saturating_sub(HDR_LEN + 4));
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
+                if let Some(cow) = &exp.cow {
+                    if !f.cow_open {
+                        return Err(if f.is_dir { EISDIR } else { EBADF });
+                    }
+                    let data = cow
+                        .lock()
+                        .unwrap()
+                        .read_file(&exp.host_root, &f.rel_path)?
+                        .ok_or(ENOENT)?;
+                    let start = (offset as usize).min(data.len());
+                    let end = start.saturating_add(count).min(data.len());
+                    let slice = &data[start..end];
+                    let mut w = Writer::new(HDR_LEN + 4 + slice.len());
+                    w.u32(slice.len() as u32);
+                    w.bytes(slice);
+                    return Ok(w);
+                }
                 let Some(file) = &f.file else {
                     return Err(if f.is_dir { EISDIR } else { EBADF });
                 };
@@ -960,6 +2054,33 @@ impl P9ConnSession {
                     if let Some(f) = self.fids.get_mut(&fid) {
                         f.write_approved = true;
                     }
+                }
+                if let Some(cow) = &exp.cow {
+                    let f = self.fids.get(&fid).ok_or(EBADF)?;
+                    if !f.cow_open {
+                        return Err(if f.is_dir { EISDIR } else { EBADF });
+                    }
+                    let mut g = cow.lock().unwrap();
+                    g.copy_up_file(&exp.host_root, &rel_path)?;
+                    let key = norm_rel_key(&rel_path);
+                    let Some(CowEntry::File {
+                        data: buf, mtime, ..
+                    }) = g.entries.get_mut(&key)
+                    else {
+                        return Err(EISDIR);
+                    };
+                    let start = offset as usize;
+                    let end = start.checked_add(data.len()).ok_or(EINVAL)?;
+                    if end > buf.len() {
+                        buf.resize(end, 0);
+                    }
+                    buf[start..end].copy_from_slice(data);
+                    *mtime = now_sec();
+                    drop(g);
+                    self.audit_fs(&exp, "write", &rel_path, None, Some(data.len()), "allow");
+                    let mut w = Writer::new(16);
+                    w.u32(data.len() as u32);
+                    return Ok(w);
                 }
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
                 let Some(file) = &f.file else {
@@ -1406,6 +2527,11 @@ impl Writer {
         self.u8(qt);
         self.u32(ver);
         self.u64(ino);
+    }
+    fn cow_qid(&mut self, st: &CowStat) {
+        self.u8(st.qtype);
+        self.u32((st.mtime as u32).wrapping_add(st.epoch as u32));
+        self.u64(st.ino);
     }
     fn finish(mut self, mtype: u8, tag: u16) -> Vec<u8> {
         let sz = self.buf.len() as u32;

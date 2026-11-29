@@ -12,13 +12,17 @@ pub mod kwtty;
 pub mod monitor;
 pub mod net;
 pub mod sandbox;
+pub mod tls_inspect;
+pub mod vmi;
 pub mod vsock;
 
 pub use cache::{
     DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_SMP_SHA256, DEFAULT_UNKERNEL_VERSION,
     default_cache_dir,
 };
-pub use host::{BootTimings, MountSpec, Vm, VmConfig};
+pub use disk::DiskSnapshot;
+pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
+pub use host::{BootTimings, MountSpec, Vm, VmConfig, VmSnapshot};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
 pub use monitor::{
@@ -28,3 +32,5 @@ pub use monitor::{
 };
 pub use net::NetConfig;
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
+pub use tls_inspect::{MitmCa, VmiTlsContext};
+pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};

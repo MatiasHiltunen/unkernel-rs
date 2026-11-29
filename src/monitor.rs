@@ -1,6 +1,7 @@
 //! Untamperable host-side runtime monitoring, audit event streaming, interactive approval gates
 //! (network + 9P filesystem + sensitive credential reads), and whole-VM time-stop pause/resume.
 
+use crate::vmi::{ProcInfo, VmiTracker};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -8,7 +9,7 @@ use std::io::{BufRead, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::{Engine, Result};
 
@@ -45,12 +46,23 @@ pub struct ApprovalRequest {
     pub target: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proc: Option<ProcInfo>,
 }
 
 /// Structured host-side audit event emitted outside the guest VM (untamperable by guest root).
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AuditEvent {
+    #[serde(rename = "proc.exec")]
+    ProcExec {
+        ts_ms: u64,
+        pid: u32,
+        ppid: u32,
+        comm: String,
+    },
+    #[serde(rename = "proc.exit")]
+    ProcExit { ts_ms: u64, pid: u32, comm: String },
     #[serde(rename = "net.dns")]
     NetDns {
         ts_ms: u64,
@@ -58,6 +70,8 @@ pub enum AuditEvent {
         qtype: u16,
         resolved_ips: Vec<String>,
         decision: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
     },
     #[serde(rename = "net.connect")]
     NetConnect {
@@ -67,6 +81,8 @@ pub enum AuditEvent {
         domain: Option<String>,
         port: u16,
         decision: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
     },
     #[serde(rename = "net.tls_sni")]
     NetTlsSni {
@@ -74,6 +90,26 @@ pub enum AuditEvent {
         ip: String,
         port: u16,
         sni: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
+    },
+    #[serde(rename = "net.tls_decrypted")]
+    NetTlsDecrypted {
+        ts_ms: u64,
+        ip: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        port: u16,
+        /// `"vmi"` (zero-touch SharedMemory key extraction) or `"mitm"` (host TLS proxy).
+        method: String,
+        /// `"tx"` (guest -> remote) or `"rx"` (remote -> guest).
+        direction: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        http_summary: Option<String>,
+        preview: String,
+        bytes: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
     },
     #[serde(rename = "net.http")]
     NetHttp {
@@ -84,6 +120,8 @@ pub enum AuditEvent {
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
     },
     #[serde(rename = "net.close")]
     NetClose {
@@ -95,6 +133,8 @@ pub enum AuditEvent {
         bytes_tx: u64,
         bytes_rx: u64,
         duration_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
     },
     #[serde(rename = "fs.op")]
     FsOp {
@@ -108,6 +148,8 @@ pub enum AuditEvent {
         bytes: Option<usize>,
         sensitive: bool,
         decision: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
     },
     #[serde(rename = "vm.paused")]
     VmPaused { ts_ms: u64, reason: String },
@@ -121,6 +163,8 @@ pub enum AuditEvent {
         target: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
     },
     #[serde(rename = "approval.resolved")]
     ApprovalResolved {
@@ -313,6 +357,7 @@ impl PauseController {
 pub struct Monitor {
     cfg: MonitorConfig,
     pause: Arc<PauseController>,
+    vmi: OnceLock<Arc<VmiTracker>>,
     next_approval_id: AtomicU64,
     closed: AtomicBool,
     rules: Mutex<PolicyCache>,
@@ -335,11 +380,24 @@ impl Monitor {
         Arc::new(Self {
             cfg,
             pause,
+            vmi: OnceLock::new(),
             next_approval_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
             rules: Mutex::new(PolicyCache::default()),
             pending: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn attach_vmi(&self, vmi: Arc<VmiTracker>) {
+        let _ = self.vmi.set(vmi);
+    }
+
+    pub fn p9_proc(&self) -> Option<ProcInfo> {
+        self.vmi.get().and_then(|v| v.last_p9_proc())
+    }
+
+    pub fn net_proc(&self) -> Option<ProcInfo> {
+        self.vmi.get().and_then(|v| v.last_net_proc())
     }
 
     pub fn is_active(&self) -> bool {
@@ -430,11 +488,16 @@ impl Monitor {
         }
 
         let id = self.next_approval_id.fetch_add(1, Ordering::SeqCst);
+        let proc_info = match kind {
+            ApprovalKind::NetConnect => self.net_proc(),
+            ApprovalKind::FsWrite | ApprovalKind::FsSensitiveRead => self.p9_proc(),
+        };
         let req = ApprovalRequest {
             approval_id: id,
             kind,
             target: target.clone(),
             detail: detail.clone(),
+            proc: proc_info.clone(),
         };
 
         let froze = if self.cfg.freeze_on_ask {
@@ -449,6 +512,7 @@ impl Monitor {
             kind,
             target: target.clone(),
             detail,
+            proc: proc_info,
         });
 
         let decision = if let Some(cb) = &self.cfg.approval_callback {
@@ -573,10 +637,15 @@ pub fn terminal_approval_callback() -> ApprovalCallback {
             .as_deref()
             .map(|d| format!(" ({d})"))
             .unwrap_or_default();
+        let proc_tag = req
+            .proc
+            .as_ref()
+            .map(|p| format!(" [proc={} pid={}]", p.comm, p.pid))
+            .unwrap_or_default();
         let _ = write!(
             wr,
-            "\n[SANDBOX APPROVAL #{}] {:?}: {}{}\n  [a]llow once / [A]llow always / [d]eny once / [D]eny always > ",
-            req.approval_id, req.kind, req.target, detail
+            "\n[SANDBOX APPROVAL #{}] {:?}: {}{}{}\n  [a]llow once / [A]llow always / [d]eny once / [D]eny always > ",
+            req.approval_id, req.kind, req.target, detail, proc_tag
         );
         let _ = wr.flush();
 
