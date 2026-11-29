@@ -7,7 +7,6 @@ authors = ["Nils Jannasch"]
 description = "Native Rust + Wasmtime host library and CLI for unkernel (Linux 7.x on WebAssembly) — zero Node, zero JSPI, zero KVM"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/NJannasch/unkernel-rs"
-homepage = "https://github.com/NJannasch/unkernel-rs"
 readme = "README.md"
 keywords = ["wasm", "wasmtime", "linux", "sandbox", "unkernel"]
 categories = ["virtualization", "wasm", "command-line-utilities"]

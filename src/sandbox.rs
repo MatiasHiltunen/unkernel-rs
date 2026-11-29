@@ -176,9 +176,6 @@ pub fn fill_random(dst: &mut [u8]) {
                 break;
             }
         }
-        if offset == dst.len() {
-            return;
-        }
     }
 
     // Fallback for non-Linux Unix targets (e.g. macOS)
