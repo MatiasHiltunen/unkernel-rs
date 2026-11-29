@@ -51,11 +51,26 @@ Captured proposals and inspiration for evolving `unkernel-rs` as a fast, rootles
 
 ### 5. Forkable In-Memory Disk Snapshots & Warm VM Pool — *Tier-A Branching Implemented*
 - Tier-A forkable snapshots shipped in [`src/disk.rs`](src/disk.rs) (`DiskSnapshot`, `BlockDevice::snapshot` / `from_snapshot`) and [`src/host.rs`](src/host.rs) (`VmSnapshot`, `Vm::snapshot` / `branch_from_snapshot`, `serve` `snapshot` / `restore`) — enabling parallel counterfactual agent branches from an exact ext4 + `:cow` workspace state.
-- Remaining optional follow-up: warm standby VM pool and serialized-to-disk snapshot bundles.
+- Remaining optional follow-up:
+  - **Git-style persistent delta overlays (`.ovl`):** Serialize `VmSnapshot` (dirty 4 KiB disk blocks + `:cow` workspace entries/whiteouts + parent/base SHA-256) to compact parent-chained overlay files on disk so branches survive restarts without duplicating base images, plus export `:cow` changes directly as `git diff` / patches.
+  - Warm standby VM pool.
 
 ### 6. Optional OCI Runtime Shim (`unkernel-rs oci ...`)
 - **Idea:** Implement the minimal OCI runtime spec (`create`, `start`, `state`, `kill`, `delete`) if integrating directly with `docker --runtime`, `podman`, or `containerd` becomes useful.
 - **Status:** Lower priority than native CLI / Rust library / `serve` NDJSON ergonomics.
+
+### 7. Native MCP Server (`unkernel-rs mcp`)
+- **Idea:** Expose `exec`, VMI `procs`, `:cow` `diff`/`commit`/`discard`, `snapshot`/`restore`, and `pause`/`resume` as first-class MCP tools (inspired by `agent-desktop-fleet`) so coding agents can plug in directly without custom NDJSON glue.
+
+---
+
+## Known Gaps & Follow-Ups for VMI & TLS Forensic Inspection (`v0.4.0+`)
+
+- **`--vmi-tls` HTTP/2 & `gzip` decoding:** Passive decryption sees raw HTTP/2 frames + HPACK headers and compressed response bodies when a client (e.g. Go `net/http`) negotiates `h2` (`--tls-keylog` lets Wireshark decode HTTP/2 + gzip offline, and `--mitm-tls` forces readable `HTTP/1.1` via ALPN). Adding a lightweight host-side HTTP/2 frame + HPACK + `gzip` decoder would make passive `net.tls_decrypted` summaries human-readable for `h2` clients too.
+- **`--vmi-tls` TLS 1.3 `KeyUpdate`:** Long-lived connections that rotate traffic secrets mid-stream will fail AEAD tag verification after the `KeyUpdate` record; trigger an automatic Pass-1/Pass-3 re-scan on decryption failure (or derive `HKDF-Expand-Label(secret, "traffic upd", "", hash_len)` automatically when inner `ContentType == 0x16` `KeyUpdate` is observed!).
+- **`--vmi-tls` Pass-3 scan latency:** Pass 1 (`client_random` anchor for OpenSSL/BoringSSL) takes ~10–25 ms; Pass 3 (parallel full-RAM high-entropy `traffic_secret` scan for Go `crypto/tls` / `rustls`) adds ~100–300 ms once per new TLS connection on the first Application Data record. Narrowing scans to recently dirty guest pages or caching the Go `mspan` region could cut Pass-3 latency by 5–10×.
+- **`--vmi-tls` TLS 1.2 without `client_random` + ChaCha20:** Pass 3 targets TLS 1.3 `traffic_secret`s; TLS 1.2 currently relies on Pass 1 (`client_random` adjacency) or Pass 2 (*FindAES* for AES-GCM).
+- **Level-3 VMI full `argv` / command line:** Currently reads 15-byte Linux `task_struct.comm` (`pid`, `tgid`, `ppid`, `comm`), not full process `argv`/`cmdline` (which lives in guest user virtual memory via `mm->arg_start..arg_end`).
 
 ---
 
