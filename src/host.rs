@@ -12,6 +12,7 @@ use crate::net::{NetConfig, NetStack, load_host_resolvers};
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
+use crate::tls_inspect::{MitmCa, VmiTlsContext};
 use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
 use serde::Serialize;
@@ -1453,6 +1454,7 @@ pub struct Vm {
     p9: Arc<P9Server>,
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
+    mitm_ca_pem: Option<String>,
     boot_config: VmConfig,
     has_data_disk: bool,
     sandbox_status: SandboxStatus,
@@ -1529,7 +1531,11 @@ impl Vm {
         }
 
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
-        let net_enabled = cfg.net.enabled || !cfg.net.allow_hosts.is_empty() || cfg.monitor.ask_net;
+        let net_enabled = cfg.net.enabled
+            || !cfg.net.allow_hosts.is_empty()
+            || cfg.net.vmi_tls
+            || cfg.net.mitm_tls
+            || cfg.monitor.ask_net;
         let host_resolvers = if net_enabled {
             load_host_resolvers()
         } else {
@@ -1630,14 +1636,32 @@ impl Vm {
         }));
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
+        let mitm_ca = if cfg.net.mitm_tls {
+            Some(MitmCa::generate(cfg.net.mitm_insecure_upstream)?)
+        } else {
+            None
+        };
+        let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
+
         if net_enabled {
             let mut net_cfg = cfg.net.clone();
             net_cfg.enabled = true;
+            let vmi_tls_ctx = if net_cfg.vmi_tls {
+                Some(VmiTlsContext::new(
+                    state.memory.clone(),
+                    state.memory_bytes,
+                    net_cfg.tls_keylog_file.clone(),
+                ))
+            } else {
+                None
+            };
             let st_net = state.clone();
-            let net = NetStack::new_with_resolvers(
+            let net = NetStack::new_with_tls(
                 net_cfg,
                 host_resolvers,
                 Some(monitor.clone()),
+                vmi_tls_ctx,
+                mitm_ca.clone(),
                 Arc::new(move || {
                     st_net.set_irq_bits(IRQ_NET_BIT);
                 }),
@@ -1716,6 +1740,21 @@ impl Vm {
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
 
+        // If transparent MITM TLS inspection is enabled, install the ephemeral lab Root CA into
+        // the disposable guest trust store (never touches host files).
+        if let Some(ca_pem) = &mitm_ca_pem {
+            let mut install_ca = ExecOptions::shell(
+                "mkdir -p /etc/ssl/certs && printf '\\n' >> /etc/ssl/certs/ca-certificates.crt && cat >> /etc/ssl/certs/ca-certificates.crt",
+            );
+            install_ca.user = Some("root".to_string());
+            install_ca.stdin = Some(ca_pem.as_bytes().to_vec());
+            install_ca.timeout_ms = Some(5_000);
+            if let Err(e) = exec_subprocess(&vsock, &install_ca) {
+                state.trigger_exit(1);
+                return Err(e.context("install ephemeral MITM Root CA in guest"));
+            }
+        }
+
         // Mount configured host directories via 9P2000.L over vsock (including :cow overlays)
         for m in &cfg.mounts {
             let want = m.guest_path.trim_end_matches('/');
@@ -1755,6 +1794,7 @@ impl Vm {
             p9,
             monitor,
             vmi,
+            mitm_ca_pem,
             boot_config,
             has_data_disk,
             sandbox_status,
@@ -1927,6 +1967,11 @@ impl Vm {
     /// Return the dynamically auto-calibrated Linux `task_struct` offsets (if calibration succeeded).
     pub fn vmi_offsets(&self) -> Option<TaskStructOffsets> {
         self.vmi.offsets()
+    }
+
+    /// Return the ephemeral MITM Root CA PEM certificate if `--mitm-tls` is active on this VM.
+    pub fn mitm_ca_pem(&self) -> Option<&str> {
+        self.mitm_ca_pem.as_deref()
     }
 
     /// Attach an interactive PTY shell to host stdin/stdout.

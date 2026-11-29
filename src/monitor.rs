@@ -93,6 +93,24 @@ pub enum AuditEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         proc: Option<ProcInfo>,
     },
+    #[serde(rename = "net.tls_decrypted")]
+    NetTlsDecrypted {
+        ts_ms: u64,
+        ip: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        port: u16,
+        /// `"vmi"` (zero-touch SharedMemory key extraction) or `"mitm"` (host TLS proxy).
+        method: String,
+        /// `"tx"` (guest -> remote) or `"rx"` (remote -> guest).
+        direction: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        http_summary: Option<String>,
+        preview: String,
+        bytes: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        proc: Option<ProcInfo>,
+    },
     #[serde(rename = "net.http")]
     NetHttp {
         ts_ms: u64,

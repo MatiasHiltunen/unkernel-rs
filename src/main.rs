@@ -91,6 +91,22 @@ struct CommonVmArgs {
     #[arg(long)]
     allow_lan: bool,
 
+    /// Method 1: Zero-touch VMI SharedMemory TLS key extraction & HTTPS plaintext auditing (implies --net)
+    #[arg(long)]
+    vmi_tls: bool,
+
+    /// Append Wireshark SSLKEYLOGFILE entries extracted via --vmi-tls to a host file (pre-opened before Landlock)
+    #[arg(long)]
+    tls_keylog: Option<PathBuf>,
+
+    /// Method 2: Transparent host TLS MITM proxy with an ephemeral per-VM lab Root CA (implies --net)
+    #[arg(long)]
+    mitm_tls: bool,
+
+    /// Skip upstream server certificate verification in --mitm-tls mode (for self-signed local lab servers)
+    #[arg(long)]
+    mitm_insecure_upstream: bool,
+
     /// Hard VM wall-clock timeout in milliseconds (enforced via Wasmtime epoch interruption)
     #[arg(long)]
     vm_timeout_ms: Option<u64>,
@@ -151,6 +167,11 @@ impl CommonVmArgs {
             Some(path) => Some(open_audit_file(path)?),
             None => None,
         };
+        let tls_keylog_file = match &self.tls_keylog {
+            Some(path) => Some(open_audit_file(path)?),
+            None => None,
+        };
+        let vmi_tls = self.vmi_tls || tls_keylog_file.is_some();
         let any_ask = self.ask_net || self.ask_fs_write || self.ask_sensitive;
 
         let (audit_callback, approval_callback) = if let Some(out) = serve_out {
@@ -221,9 +242,17 @@ impl CommonVmArgs {
             data_disk_snapshot_state: None,
             workspace_snapshots: Vec::new(),
             net: NetConfig {
-                enabled: self.net || !self.allow_hosts.is_empty() || self.ask_net,
+                enabled: self.net
+                    || !self.allow_hosts.is_empty()
+                    || vmi_tls
+                    || self.mitm_tls
+                    || self.ask_net,
                 allow_lan: self.allow_lan,
                 allow_hosts: self.allow_hosts.clone(),
+                vmi_tls,
+                tls_keylog_file,
+                mitm_tls: self.mitm_tls,
+                mitm_insecure_upstream: self.mitm_insecure_upstream,
             },
             monitor: MonitorConfig {
                 audit_callback,

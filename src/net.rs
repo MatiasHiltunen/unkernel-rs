@@ -12,8 +12,13 @@ use crate::monitor::{
     ApprovalKind, AuditEvent, Monitor, extract_http_request, extract_tls_sni, format_net_target,
     now_unix_ms,
 };
+use crate::tls_inspect::{
+    MitmCa, MitmSession, VmiTlsContext, VmiTlsInspector, looks_like_tls_client_hello,
+    summarize_tls_plaintext,
+};
 use crate::vmi::ProcInfo;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +63,16 @@ pub struct NetConfig {
     /// Matches exact domain or subdomains; when non-empty, raw-IP connections are blocked unless
     /// resolved via an allowed DNS query.
     pub allow_hosts: Vec<String>,
+    /// Method 1: Zero-touch host-side VMI `SharedMemory` TLS key extraction & HTTPS plaintext auditing.
+    pub vmi_tls: bool,
+    /// Optional pre-opened host file where Method 1 appends Wireshark `SSLKEYLOGFILE` entries.
+    pub tls_keylog_file: Option<Arc<Mutex<File>>>,
+    /// Method 2: Opt-in transparent host TLS MITM proxy using an ephemeral per-VM Root CA
+    /// installed into the disposable guest trust store.
+    pub mitm_tls: bool,
+    /// Skip upstream server certificate verification in `--mitm-tls` mode (for local self-signed
+    /// forensic lab servers; defaults to `false`).
+    pub mitm_insecure_upstream: bool,
 }
 
 type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
@@ -80,12 +95,15 @@ struct TcpKey {
 struct TcpConn {
     key: TcpKey,
     domain: Option<String>,
+    sni: Option<String>,
     proc: Option<ProcInfo>,
     opened_at: Instant,
     bytes_tx: u64,
     bytes_rx: u64,
     inspected_first_tx: bool,
     connected_ok: bool,
+    vmi_tls: Option<Arc<Mutex<VmiTlsInspector>>>,
+    mitm: Option<Arc<Mutex<MitmSession>>>,
     irs: u32,
     rcv_nxt: u32,
     iss: u32,
@@ -129,6 +147,8 @@ pub struct NetStack {
     cfg: NetConfig,
     resolvers: Vec<SocketAddrV4>,
     monitor: Option<Arc<Monitor>>,
+    vmi_tls: Option<Arc<VmiTlsContext>>,
+    mitm_ca: Option<Arc<MitmCa>>,
     inner: Mutex<NetInner>,
     raise_irq: RaiseIrqFn,
     stop: AtomicBool,
@@ -148,10 +168,24 @@ impl NetStack {
         monitor: Option<Arc<Monitor>>,
         raise_irq: RaiseIrqFn,
     ) -> Arc<Self> {
+        Self::new_with_tls(cfg, resolvers, monitor, None, None, raise_irq)
+    }
+
+    /// Construct a `NetStack` with optional Method-1 VMI TLS key extraction and/or Method-2 MITM CA.
+    pub fn new_with_tls(
+        cfg: NetConfig,
+        resolvers: Vec<SocketAddrV4>,
+        monitor: Option<Arc<Monitor>>,
+        vmi_tls: Option<Arc<VmiTlsContext>>,
+        mitm_ca: Option<Arc<MitmCa>>,
+        raise_irq: RaiseIrqFn,
+    ) -> Arc<Self> {
         let stack = Arc::new(Self {
             cfg,
             resolvers,
             monitor,
+            vmi_tls,
+            mitm_ca,
             inner: Mutex::new(NetInner {
                 guest_mac: GUEST_MAC_DEFAULT,
                 ip_id: 1,
@@ -774,12 +808,15 @@ impl NetStack {
             let conn = Arc::new(Mutex::new(TcpConn {
                 key,
                 domain,
+                sni: None,
                 proc: init_proc,
                 opened_at: Instant::now(),
                 bytes_tx: 0,
                 bytes_rx: 0,
                 inspected_first_tx: false,
                 connected_ok: false,
+                vmi_tls: None,
+                mitm: None,
                 irs: seq,
                 rcv_nxt: seq.wrapping_add(1),
                 iss,
@@ -825,6 +862,50 @@ impl NetStack {
                 seq.wrapping_add(payload.len() as u32 + if (flags & TCP_FIN) != 0 { 1 } else { 0 });
             self.send_tcp_raw(dst_ip, dport, sport, 0, rcv, TCP_RST | TCP_ACK, 0, &[], &[]);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_decrypted_tls(
+        &self,
+        ip: u32,
+        domain: Option<String>,
+        port: u16,
+        method: &str,
+        direction: &str,
+        plain: &[u8],
+        proc_info: Option<ProcInfo>,
+    ) {
+        let Some(mon) = &self.monitor else { return };
+        if plain.is_empty() {
+            return;
+        }
+        let ip_s = Ipv4Addr::from(ip).to_string();
+        let (http_summary, preview) = summarize_tls_plaintext(plain);
+        if direction == "tx"
+            && let Some((http_method, path, host)) = extract_http_request(plain)
+        {
+            mon.emit(AuditEvent::NetHttp {
+                ts_ms: now_unix_ms(),
+                ip: ip_s.clone(),
+                port,
+                method: http_method,
+                path,
+                host,
+                proc: proc_info.clone(),
+            });
+        }
+        mon.emit(AuditEvent::NetTlsDecrypted {
+            ts_ms: now_unix_ms(),
+            ip: ip_s,
+            domain,
+            port,
+            method: method.to_string(),
+            direction: direction.to_string(),
+            http_summary,
+            preview,
+            bytes: plain.len(),
+            proc: proc_info,
+        });
     }
 
     fn drive_tcp_connect(self: &Arc<Self>, conn: Arc<Mutex<TcpConn>>) {
@@ -951,22 +1032,92 @@ impl NetStack {
 
             match reader.read(&mut buf) {
                 Ok(0) => {
+                    let mitm = { conn.lock().unwrap().mitm.clone() };
+                    let close_bytes = mitm
+                        .map(|m| m.lock().unwrap().on_upstream_eof())
+                        .unwrap_or_default();
                     let mut c = conn.lock().unwrap();
                     if c.state == TcpState::Closed {
                         return;
+                    }
+                    if !close_bytes.is_empty() {
+                        c.bytes_rx += close_bytes.len() as u64;
+                        c.sendq.extend(&close_bytes);
                     }
                     c.remote_eof = true;
                     self.flush_locked(&mut c);
                     return;
                 }
                 Ok(n) => {
-                    let mut c = conn.lock().unwrap();
-                    if c.state == TcpState::Closed {
-                        return;
+                    let (mitm, vmi_tls, eff_domain, proc_info) = {
+                        let c = conn.lock().unwrap();
+                        if c.state == TcpState::Closed {
+                            return;
+                        }
+                        (
+                            c.mitm.clone(),
+                            c.vmi_tls.clone(),
+                            c.sni.clone().or_else(|| c.domain.clone()),
+                            c.proc.clone(),
+                        )
+                    };
+                    if let Some(m) = mitm {
+                        let step = match m.lock().unwrap().on_upstream_rx(&buf[..n]) {
+                            Ok(s) => s,
+                            Err(_) => {
+                                self.close_conn(&conn);
+                                return;
+                            }
+                        };
+                        if !step.to_upstream.is_empty()
+                            && reader.write_all(&step.to_upstream).is_err()
+                        {
+                            self.close_conn(&conn);
+                            return;
+                        }
+                        if !step.decrypted.is_empty() {
+                            self.emit_decrypted_tls(
+                                key.dst_ip,
+                                eff_domain,
+                                key.dst_port,
+                                "mitm",
+                                "rx",
+                                &step.decrypted,
+                                proc_info,
+                            );
+                        }
+                        if !step.to_guest.is_empty() {
+                            let mut c = conn.lock().unwrap();
+                            if c.state == TcpState::Closed {
+                                return;
+                            }
+                            c.bytes_rx += step.to_guest.len() as u64;
+                            c.sendq.extend(&step.to_guest);
+                            self.flush_locked(&mut c);
+                        }
+                    } else {
+                        if let Some(v) = vmi_tls {
+                            let plains = v.lock().unwrap().observe_rx(&buf[..n]);
+                            for pt in plains {
+                                self.emit_decrypted_tls(
+                                    key.dst_ip,
+                                    eff_domain.clone(),
+                                    key.dst_port,
+                                    "vmi",
+                                    "rx",
+                                    &pt,
+                                    proc_info.clone(),
+                                );
+                            }
+                        }
+                        let mut c = conn.lock().unwrap();
+                        if c.state == TcpState::Closed {
+                            return;
+                        }
+                        c.bytes_rx += n as u64;
+                        c.sendq.extend(&buf[..n]);
+                        self.flush_locked(&mut c);
                     }
-                    c.bytes_rx += n as u64;
-                    c.sendq.extend(&buf[..n]);
-                    self.flush_locked(&mut c);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
@@ -1235,44 +1386,122 @@ impl NetStack {
 
         if let Some((mut s, data, fin)) = to_write {
             if !data.is_empty() {
-                // Track tx bytes and inspect first outbound packet for TLS SNI / HTTP request line
-                let inspect = {
+                // Track tx bytes, inspect first outbound packet, and lazily attach MITM or VMI TLS
+                let (dst_ip, dst_port, eff_domain, proc_info, mitm, vmi_tls) = {
                     let mut c = conn.lock().unwrap();
                     c.bytes_tx += data.len() as u64;
-                    if !c.inspected_first_tx {
+                    let first = !c.inspected_first_tx;
+                    if first {
                         c.inspected_first_tx = true;
-                        Some((c.key.dst_ip, c.key.dst_port, c.proc.clone()))
-                    } else {
-                        None
+                        let ip_s = Ipv4Addr::from(c.key.dst_ip).to_string();
+                        if let Some(sni) = extract_tls_sni(&data) {
+                            c.sni = Some(sni.clone());
+                            if let Some(mon) = &self.monitor {
+                                mon.emit(AuditEvent::NetTlsSni {
+                                    ts_ms: now_unix_ms(),
+                                    ip: ip_s.clone(),
+                                    port: c.key.dst_port,
+                                    sni,
+                                    proc: c.proc.clone(),
+                                });
+                            }
+                        } else if let Some((method, path, host)) = extract_http_request(&data)
+                            && let Some(mon) = &self.monitor
+                        {
+                            mon.emit(AuditEvent::NetHttp {
+                                ts_ms: now_unix_ms(),
+                                ip: ip_s.clone(),
+                                port: c.key.dst_port,
+                                method,
+                                path,
+                                host,
+                                proc: c.proc.clone(),
+                            });
+                        }
+
+                        if looks_like_tls_client_hello(&data) {
+                            if let Some(ca) = &self.mitm_ca {
+                                let target =
+                                    c.sni.clone().or_else(|| c.domain.clone()).unwrap_or(ip_s);
+                                if let Ok(sess) = ca.start_session(&target) {
+                                    c.mitm = Some(Arc::new(Mutex::new(sess)));
+                                }
+                            } else if let Some(ctx) = &self.vmi_tls {
+                                c.vmi_tls =
+                                    Some(Arc::new(Mutex::new(VmiTlsInspector::new(ctx.clone()))));
+                            }
+                        }
                     }
+                    (
+                        c.key.dst_ip,
+                        c.key.dst_port,
+                        c.sni.clone().or_else(|| c.domain.clone()),
+                        c.proc.clone(),
+                        c.mitm.clone(),
+                        c.vmi_tls.clone(),
+                    )
                 };
-                if let (Some((dst_ip, dst_port, proc_info)), Some(mon)) = (inspect, &self.monitor) {
-                    let ip_s = Ipv4Addr::from(dst_ip).to_string();
-                    if let Some(sni) = extract_tls_sni(&data) {
-                        mon.emit(AuditEvent::NetTlsSni {
-                            ts_ms: now_unix_ms(),
-                            ip: ip_s,
-                            port: dst_port,
-                            sni,
-                            proc: proc_info,
-                        });
-                    } else if let Some((method, path, host)) = extract_http_request(&data) {
-                        mon.emit(AuditEvent::NetHttp {
-                            ts_ms: now_unix_ms(),
-                            ip: ip_s,
-                            port: dst_port,
-                            method,
-                            path,
-                            host,
-                            proc: proc_info,
-                        });
+
+                if let Some(m) = mitm {
+                    match m.lock().unwrap().on_guest_tx(&data) {
+                        Ok(step) => {
+                            if !step.decrypted.is_empty() {
+                                self.emit_decrypted_tls(
+                                    dst_ip,
+                                    eff_domain,
+                                    dst_port,
+                                    "mitm",
+                                    "tx",
+                                    &step.decrypted,
+                                    proc_info,
+                                );
+                            }
+                            if !step.to_guest.is_empty() {
+                                let mut c = conn.lock().unwrap();
+                                if c.state != TcpState::Closed {
+                                    c.bytes_rx += step.to_guest.len() as u64;
+                                    c.sendq.extend(&step.to_guest);
+                                    self.flush_locked(&mut c);
+                                }
+                            }
+                            if !step.to_upstream.is_empty()
+                                && s.write_all(&step.to_upstream).is_err()
+                            {
+                                should_close = true;
+                            }
+                        }
+                        Err(_) => {
+                            should_close = true;
+                        }
                     }
-                }
-                if s.write_all(&data).is_err() {
-                    should_close = true;
+                } else {
+                    if let Some(v) = vmi_tls {
+                        let plains = v.lock().unwrap().observe_tx(&data);
+                        for pt in plains {
+                            self.emit_decrypted_tls(
+                                dst_ip,
+                                eff_domain.clone(),
+                                dst_port,
+                                "vmi",
+                                "tx",
+                                &pt,
+                                proc_info.clone(),
+                            );
+                        }
+                    }
+                    if s.write_all(&data).is_err() {
+                        should_close = true;
+                    }
                 }
             }
             if fin {
+                let mitm = { conn.lock().unwrap().mitm.clone() };
+                if let Some(m) = mitm {
+                    let close_bytes = m.lock().unwrap().on_guest_eof();
+                    if !close_bytes.is_empty() {
+                        let _ = s.write_all(&close_bytes);
+                    }
+                }
                 let _ = s.shutdown(Shutdown::Write);
             }
         }

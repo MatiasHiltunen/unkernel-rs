@@ -63,4 +63,4 @@ Captured proposals and inspiration for evolving `unkernel-rs` as a fast, rootles
 
 - **GUI / Wayland / X11 / Chrome desktops:** Out of scope for headless agent sandboxes; `kwemu` software CPU emulation is a poor fit for desktop browsers (prefer KVM microVMs or Drums-style containers there).
 - **Live mid-syscall RAM/kthread checkpointing (CRIU-style):** Not cleanly supported with native OS-thread `kthread`s; prefer COW disk/workspace branching + fast ~260 ms clean boots unless Wasmtime stack-switching matures enough to make single-threaded snapshot/restore simple.
-- **MITM TLS interception:** Deliberately avoided so guest root CAs never need patching; host-side DNS + TLS `ClientHello` SNI + IP/byte telemetry stays zero-touch and untamperable.
+- **Default-on MITM TLS interception:** Kept strictly opt-in (`--mitm-tls`) for forensic labs; default mode stays zero-touch, and `--vmi-tls` extracts TLS 1.3/1.2 session keys directly from `SharedMemory` without touching guest root CAs.

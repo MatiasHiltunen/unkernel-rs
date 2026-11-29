@@ -289,6 +289,7 @@ fn net_dhcp_icmp_and_ssrf_allowlist_blocking() {
         enabled: true,
         allow_lan: false,
         allow_hosts: vec!["only-allowlisted.invalid".into()],
+        ..NetConfig::default()
     };
     let vm = Vm::boot(cfg).expect("boot VM with --net");
 
@@ -543,6 +544,7 @@ fn monitor_net_approval_http_inspection_and_rst_on_deny() {
         enabled: true,
         allow_lan: true,
         allow_hosts: Vec::new(),
+        ..NetConfig::default()
     };
     cfg.monitor = MonitorConfig {
         audit_callback: Some(Arc::new(move |ev| {
@@ -1301,4 +1303,234 @@ fn cli_serve_vmi_cow_and_snapshot_restore() {
     stdin.flush().unwrap();
     let status = child.wait().expect("wait child");
     assert!(status.success());
+}
+
+fn spawn_local_https_server(
+    response_body: &'static str,
+) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    use rcgen::{CertificateParams, KeyPair, SanType};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("gen server key");
+    let mut params = CertificateParams::default();
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress("10.0.2.2".parse().unwrap()));
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+    let cert = params.self_signed(&key).expect("self-sign server cert");
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut srv_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.der().to_vec())],
+            PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+        )
+        .expect("rustls ServerConfig");
+    srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let srv_cfg = Arc::new(srv_cfg);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local HTTPS server");
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = stop.clone();
+
+    let handle = std::thread::spawn(move || {
+        while !stop_t.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((tcp, _)) => {
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+                    if let Ok(conn) = ServerConnection::new(srv_cfg.clone()) {
+                        let mut tls = StreamOwned::new(conn, tcp);
+                        let mut req = [0u8; 2048];
+                        let _ = tls.read(&mut req);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            response_body.len(),
+                            response_body
+                        );
+                        let _ = tls.write_all(resp.as_bytes());
+                        let _ = tls.flush();
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    (port, stop, handle)
+}
+
+#[test]
+fn vmi_tls_decrypts_guest_https_from_shared_memory_and_writes_keylog() {
+    let (port, stop_srv, srv_handle) = spawn_local_https_server("HTTPS_VMI_RESPONSE_42");
+    let dir = TempDir::new().expect("tempdir");
+    let keylog_path = dir.path().join("sslkeylog.txt");
+
+    let events: Arc<Mutex<Vec<AuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = events.clone();
+
+    let mut cfg = test_vm_config();
+    cfg.net = NetConfig {
+        enabled: true,
+        allow_lan: true,
+        vmi_tls: true,
+        tls_keylog_file: Some(open_audit_file(&keylog_path).expect("open keylog")),
+        ..NetConfig::default()
+    };
+    cfg.monitor = MonitorConfig {
+        audit_callback: Some(Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        })),
+        audit_enabled: true,
+        ..MonitorConfig::default()
+    };
+
+    let vm = Vm::boot(cfg).expect("boot VM with --vmi-tls");
+    // Wait briefly for DHCP lease
+    let _ = vm.exec(&ExecOptions::shell(
+        "for i in 1 2 3 4 5 6 7 8 9 10; do ip addr show eth0 | grep -q 10.0.2.15 && break; sleep 0.1; done",
+    ));
+
+    // Guest makes a real OpenSSL 3.x TLS 1.3 HTTPS request (zero CA injection!)
+    let r = vm
+        .exec(&ExecOptions::shell(format!(
+            "wget --no-check-certificate -q -T 5 -O - 'https://10.0.2.2:{port}/vmi-exfil?secret=canary_999'"
+        )))
+        .expect("guest https wget");
+    assert_eq!(r.exit_code, Some(0), "stderr: {}", r.stderr_lossy());
+    assert_eq!(r.stdout_lossy(), "HTTPS_VMI_RESPONSE_42");
+
+    vm.shutdown();
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    let evs = events.lock().unwrap();
+    let tls_events: Vec<&AuditEvent> = evs
+        .iter()
+        .filter(|e| matches!(e, AuditEvent::NetTlsDecrypted { .. }))
+        .collect();
+
+    assert!(
+        tls_events.iter().any(|e| matches!(
+            e,
+            AuditEvent::NetTlsDecrypted { method, direction, preview, .. }
+            if method == "vmi" && direction == "tx" && preview.contains("/vmi-exfil?secret=canary_999")
+        )),
+        "expected VMI-decrypted HTTPS TX request in audit events: {tls_events:?}"
+    );
+    assert!(
+        tls_events.iter().any(|e| matches!(
+            e,
+            AuditEvent::NetTlsDecrypted { method, direction, preview, .. }
+            if method == "vmi" && direction == "rx" && preview.contains("HTTPS_VMI_RESPONSE_42")
+        )),
+        "expected VMI-decrypted HTTPS RX response in audit events: {tls_events:?}"
+    );
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            AuditEvent::NetHttp { method, path, .. }
+            if method == "GET" && path == "/vmi-exfil?secret=canary_999"
+        )),
+        "expected NetHttp parsed from VMI-decrypted HTTPS TX"
+    );
+
+    let keylog = std::fs::read_to_string(&keylog_path).expect("read keylog");
+    assert!(
+        keylog.contains("CLIENT_TRAFFIC_SECRET_0 ") || keylog.contains("CLIENT_RANDOM "),
+        "expected Wireshark SSLKEYLOGFILE client secret entry, got: {keylog:?}"
+    );
+}
+
+#[test]
+fn mitm_tls_proxy_decrypts_guest_https_with_ephemeral_ca() {
+    let (port, stop_srv, srv_handle) = spawn_local_https_server("HTTPS_MITM_RESPONSE_77");
+
+    let events: Arc<Mutex<Vec<AuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = events.clone();
+
+    let mut cfg = test_vm_config();
+    cfg.net = NetConfig {
+        enabled: true,
+        allow_lan: true,
+        mitm_tls: true,
+        mitm_insecure_upstream: true,
+        ..NetConfig::default()
+    };
+    cfg.monitor = MonitorConfig {
+        audit_callback: Some(Arc::new(move |ev| {
+            events_cb.lock().unwrap().push(ev);
+        })),
+        audit_enabled: true,
+        ..MonitorConfig::default()
+    };
+
+    let vm = Vm::boot(cfg).expect("boot VM with --mitm-tls");
+    assert!(
+        vm.mitm_ca_pem()
+            .is_some_and(|p| p.contains("BEGIN CERTIFICATE")),
+        "expected ephemeral MITM Root CA PEM"
+    );
+
+    let _ = vm.exec(&ExecOptions::shell(
+        "for i in 1 2 3 4 5 6 7 8 9 10; do ip addr show eth0 | grep -q 10.0.2.15 && break; sleep 0.1; done",
+    ));
+
+    // NOTE: NO --no-check-certificate! Alpine's OpenSSL ssl_client validates our ephemeral MITM CA
+    // + dynamically signed IP:10.0.2.2 leaf certificate!
+    let r = vm
+        .exec(&ExecOptions::shell(format!(
+            "wget -q -T 5 -O - 'https://10.0.2.2:{port}/mitm-exfil?secret=mitm_777'"
+        )))
+        .expect("guest https wget via MITM");
+    assert_eq!(r.exit_code, Some(0), "stderr: {}", r.stderr_lossy());
+    assert_eq!(r.stdout_lossy(), "HTTPS_MITM_RESPONSE_77");
+
+    vm.shutdown();
+    stop_srv.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+
+    let evs = events.lock().unwrap();
+    let tls_events: Vec<&AuditEvent> = evs
+        .iter()
+        .filter(|e| matches!(e, AuditEvent::NetTlsDecrypted { .. }))
+        .collect();
+
+    assert!(
+        tls_events.iter().any(|e| matches!(
+            e,
+            AuditEvent::NetTlsDecrypted { method, direction, preview, .. }
+            if method == "mitm" && direction == "tx" && preview.contains("/mitm-exfil?secret=mitm_777")
+        )),
+        "expected MITM-decrypted HTTPS TX request in audit events: {tls_events:?}"
+    );
+    assert!(
+        tls_events.iter().any(|e| matches!(
+            e,
+            AuditEvent::NetTlsDecrypted { method, direction, preview, .. }
+            if method == "mitm" && direction == "rx" && preview.contains("HTTPS_MITM_RESPONSE_77")
+        )),
+        "expected MITM-decrypted HTTPS RX response in audit events: {tls_events:?}"
+    );
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            AuditEvent::NetHttp { method, path, .. }
+            if method == "GET" && path == "/mitm-exfil?secret=mitm_777"
+        )),
+        "expected NetHttp parsed from MITM-decrypted HTTPS TX"
+    );
 }

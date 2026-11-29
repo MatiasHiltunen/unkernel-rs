@@ -536,6 +536,12 @@
       typeCls = "t-net";
       body = "TLS SNI=" + ev.sni + " (" + ev.ip + ":" + ev.port + ")" + procSuffix(ev);
       dec = "tls";
+    } else if (t === "net.tls_decrypted") {
+      typeCls = "t-sens";
+      const summary = ev.http_summary ? (ev.http_summary + " — ") : "";
+      const snip = (ev.preview || "").replace(/\s+/g, " ").slice(0, 140);
+      body = "HTTPS[" + (ev.method || "tls").toUpperCase() + " " + (ev.direction || "") + "] " + (ev.domain || ev.ip) + ":" + ev.port + " " + summary + snip + procSuffix(ev);
+      dec = "decrypted";
     } else if (t === "net.http") {
       typeCls = "t-net";
       body = "HTTP " + ev.method + " " + ev.path + (ev.host ? " (Host: " + ev.host + ")" : "") + procSuffix(ev);

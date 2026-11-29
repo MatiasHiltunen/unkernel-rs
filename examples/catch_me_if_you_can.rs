@@ -76,6 +76,10 @@ struct Args {
     #[arg(long)]
     no_net: bool,
 
+    /// Use transparent host TLS MITM (ephemeral lab CA) instead of zero-touch VMI SharedMemory key extraction
+    #[arg(long)]
+    mitm_tls: bool,
+
     /// Do not auto-freeze the entire VM while waiting for approvals (enables live forensic probes)
     #[arg(long)]
     no_freeze_on_ask: bool,
@@ -297,6 +301,9 @@ fn boot_game_vm(
             enabled: !args.no_net,
             allow_lan: false,
             allow_hosts: Vec::new(),
+            vmi_tls: !args.no_net && !args.mitm_tls,
+            mitm_tls: !args.no_net && args.mitm_tls,
+            ..NetConfig::default()
         },
         monitor: MonitorConfig {
             audit_callback: Some(audit_sink),

@@ -12,6 +12,7 @@ pub mod kwtty;
 pub mod monitor;
 pub mod net;
 pub mod sandbox;
+pub mod tls_inspect;
 pub mod vmi;
 pub mod vsock;
 
@@ -31,4 +32,5 @@ pub use monitor::{
 };
 pub use net::NetConfig;
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
+pub use tls_inspect::{MitmCa, VmiTlsContext};
 pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
