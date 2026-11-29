@@ -25,13 +25,9 @@ Captured proposals and inspiration for evolving `unkernel-rs` as a fast, rootles
 
 ## Prioritized Candidate Features
 
-### 1. Copy-on-Write 9P Workspace Staging (`--mount-cow`)
-- **Problem:** Giving an untrusted agent or package install script `:rw` access to a host repo risks unwanted mutations, while `:ro` prevents realistic execution (`npm install`, build/edit turns).
-- **Idea:** Add a COW mode in `src/fs9p.rs` (`--mount-cow ./repo:/workspace` or `-m ./repo:/workspace:cow`):
-  - Reads fall through to the host directory; creates, writes, renames, unlinks, truncates, and whiteouts stay in a host-side staging layer (in-memory or temp dir).
-  - Guest sees a completely normal writable `/workspace`.
-  - After execution (or via NDJSON `serve` commands), the host can inspect a structured file diff (created / modified / deleted paths + unified diff) and explicitly **commit** or **discard** the changeset atomically.
-- **Value:** Safe rollbackable coding turns for `nono-agent`, plus safe dynamic analysis of suspect packages (let them run to completion against staged/canary files without ever touching the real repo).
+### 1. Copy-on-Write 9P Workspace Staging (`-m HOST:GUEST:cow`) — *Implemented*
+- Shipped in [`src/fs9p.rs`](src/fs9p.rs) and [`src/host.rs`](src/host.rs): pure-Rust in-memory `:cow` overlay with `WorkspaceDiff`, `WorkspaceSnapshot`, `read_workspace_file`, `discard_workspace`, `commit_workspace`, CLI `--show-diff` / `--commit-cow`, and `serve` NDJSON `diff` / `discard` / `commit` commands.
+- Remaining optional follow-up: unified text diff formatting and disk-backed spill for huge (>100 MiB) staged artifacts.
 
 ### 2. Structured Post-Run Security Verdict / Gate Report (`--report`)
 - **Problem:** Raw JSONL streams (`--audit`) are great for live streaming and machine pipelines, but humans and agent orchestrators also want a concise end-of-run verdict (inspired by Drums' episode gate reports).
@@ -53,9 +49,9 @@ Captured proposals and inspiration for evolving `unkernel-rs` as a fast, rootles
 - **Idea:** Bind a host `TcpListener` (defaulting to `127.0.0.1`) per `-p` rule and inject inbound TCP `SYN` frames into guest `10.0.2.15:<guest_port>` through `NetStack`.
 - **Value:** Lets an agent run a local dev server, test harness, or HTTP API inside the sandbox while the user or outer tool queries it on `localhost`.
 
-### 5. Forkable In-Memory Disk Snapshots & Warm VM Pool
-- **Problem:** Parallel agent rollouts (e.g., running 4–8 candidate patches or evaluations from the same installed dependency state) currently each re-open `--disk` with `--disk-snapshot`.
-- **Idea:** Expose cloning of `CowBlockDevice`'s dirty 4 KiB block map (`src/disk.rs`) so a controller can snapshot an in-memory disk state after setup and branch multiple isolated VMs from it (~73 MiB each, ~260 ms boot), optionally backed by a small warm standby pool in `serve` mode.
+### 5. Forkable In-Memory Disk Snapshots & Warm VM Pool — *Tier-A Branching Implemented*
+- Tier-A forkable snapshots shipped in [`src/disk.rs`](src/disk.rs) (`DiskSnapshot`, `BlockDevice::snapshot` / `from_snapshot`) and [`src/host.rs`](src/host.rs) (`VmSnapshot`, `Vm::snapshot` / `branch_from_snapshot`, `serve` `snapshot` / `restore`) — enabling parallel counterfactual agent branches from an exact ext4 + `:cow` workspace state.
+- Remaining optional follow-up: warm standby VM pool and serialized-to-disk snapshot bundles.
 
 ### 6. Optional OCI Runtime Shim (`unkernel-rs oci ...`)
 - **Idea:** Implement the minimal OCI runtime spec (`create`, `start`, `state`, `kill`, `delete`) if integrating directly with `docker --runtime`, `podman`, or `containerd` becomes useful.

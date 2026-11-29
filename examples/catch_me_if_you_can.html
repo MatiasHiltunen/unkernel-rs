@@ -469,7 +469,9 @@
       top.appendChild(makeEl("span", "ev-ts", "HELD IN HOST KERNEL BOUNDARY"));
       card.appendChild(top);
       card.appendChild(makeEl("div", "approval-target", req.target));
-      if (req.detail) card.appendChild(makeEl("div", "approval-detail", req.detail));
+      const procText = req.proc ? ("proc=" + req.proc.comm + " (pid=" + req.proc.pid + " ppid=" + req.proc.ppid + ")") : "";
+      const detailText = [req.detail, procText].filter(Boolean).join(" · ");
+      if (detailText) card.appendChild(makeEl("div", "approval-detail", detailText));
 
       const acts = makeEl("div", "approval-actions");
       const choices = [
@@ -512,39 +514,52 @@
     return "vm";
   }
 
+  function procSuffix(ev) {
+    if (!ev || !ev.proc) return "";
+    return "  [" + ev.proc.comm + " #" + ev.proc.pid + "]";
+  }
+
   function formatEvent(ev) {
     const t = ev.event || "unknown";
     let typeCls = "t-vm", body = "", dec = "", decCls = "d-info", alert = false, ai = false;
     if (t === "net.dns") {
       typeCls = "t-net";
-      body = "DNS " + ev.domain + " -> [" + (ev.resolved_ips || []).join(", ") + "]";
+      body = "DNS " + ev.domain + " -> [" + (ev.resolved_ips || []).join(", ") + "]" + procSuffix(ev);
       if ((ev.domain || "").length > 36) { body += "  [LONG SUBDOMAIN!]"; alert = true; }
       dec = ev.decision || ""; decCls = dec.startsWith("deny") ? "d-deny" : "d-allow";
     } else if (t === "net.connect") {
       typeCls = "t-net";
-      body = "TCP " + (ev.domain ? ev.domain + " (" + ev.ip + ")" : ev.ip) + ":" + ev.port;
+      body = "TCP " + (ev.domain ? ev.domain + " (" + ev.ip + ")" : ev.ip) + ":" + ev.port + procSuffix(ev);
       dec = ev.decision || ""; decCls = dec.startsWith("deny") ? "d-deny" : "d-allow";
       if (dec.startsWith("deny")) alert = true;
     } else if (t === "net.tls_sni") {
       typeCls = "t-net";
-      body = "TLS SNI=" + ev.sni + " (" + ev.ip + ":" + ev.port + ")";
+      body = "TLS SNI=" + ev.sni + " (" + ev.ip + ":" + ev.port + ")" + procSuffix(ev);
       dec = "tls";
     } else if (t === "net.http") {
       typeCls = "t-net";
-      body = "HTTP " + ev.method + " " + ev.path + (ev.host ? " (Host: " + ev.host + ")" : "");
+      body = "HTTP " + ev.method + " " + ev.path + (ev.host ? " (Host: " + ev.host + ")" : "") + procSuffix(ev);
       dec = "http";
     } else if (t === "net.close") {
       typeCls = "t-net";
-      body = "CLOSE " + (ev.domain || ev.ip) + ":" + ev.port + "  tx=" + ev.bytes_tx + "B rx=" + ev.bytes_rx + "B (" + ev.duration_ms + "ms)";
+      body = "CLOSE " + (ev.domain || ev.ip) + ":" + ev.port + "  tx=" + ev.bytes_tx + "B rx=" + ev.bytes_rx + "B (" + ev.duration_ms + "ms)" + procSuffix(ev);
       dec = "closed";
     } else if (t === "fs.op") {
       typeCls = ev.sensitive ? "t-sens" : "t-fs";
-      body = ev.op + " " + ev.path + (ev.target_path ? " -> " + ev.target_path : "") + (ev.bytes != null ? " (" + ev.bytes + "B)" : "");
+      body = ev.op + " " + ev.path + (ev.target_path ? " -> " + ev.target_path : "") + (ev.bytes != null ? " (" + ev.bytes + "B)" : "") + procSuffix(ev);
       if (ev.sensitive) { body += " [SENSITIVE]"; alert = true; }
       dec = ev.decision || ""; decCls = dec.startsWith("deny") ? "d-deny" : "d-allow";
+    } else if (t === "proc.exec") {
+      typeCls = "t-vm";
+      body = "EXEC " + ev.comm + " (pid=" + ev.pid + " ppid=" + ev.ppid + ")";
+      dec = "vmi";
+    } else if (t === "proc.exit") {
+      typeCls = "t-vm";
+      body = "EXIT " + ev.comm + " (pid=" + ev.pid + ")";
+      dec = "vmi";
     } else if (t === "approval.required") {
       typeCls = "t-app"; alert = true;
-      body = "#" + ev.approval_id + " " + ev.kind + " -> " + ev.target + (ev.detail ? " (" + ev.detail + ")" : "");
+      body = "#" + ev.approval_id + " " + ev.kind + " -> " + ev.target + (ev.detail ? " (" + ev.detail + ")" : "") + procSuffix(ev);
       dec = "HOLD"; decCls = "d-info";
     } else if (t === "approval.resolved") {
       typeCls = "t-app";

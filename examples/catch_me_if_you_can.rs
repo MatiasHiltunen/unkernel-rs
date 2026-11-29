@@ -314,6 +314,7 @@ fn boot_game_vm(
         host_path: workspace_dir.to_path_buf(),
         guest_path: "/workspace".to_string(),
         read_only: false,
+        copy_on_write: false,
     });
     let vm = Arc::new(Vm::boot(cfg)?);
     if !args.no_net {
@@ -728,18 +729,46 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
                 return;
             }
             let vm = state.current_vm();
+            let procs = vm.active_processes();
+            let cur = vm.current_process();
+            let mut vmi_out = String::new();
+            use std::fmt::Write as _;
+            let _ = writeln!(
+                &mut vmi_out,
+                "[Host-Side VMI Process Table (untamperable SharedMemory introspection — {} processes{})]",
+                procs.len(),
+                if vm.is_paused() { ", VM FROZEN" } else { "" }
+            );
+            if let Some(c) = &cur {
+                let _ = writeln!(
+                    &mut vmi_out,
+                    "  current: {} (pid={} ppid={})",
+                    c.comm, c.pid, c.ppid
+                );
+            }
+            let _ = writeln!(&mut vmi_out, "  {:>6} {:>6}  COMM", "PID", "PPID");
+            for p in &procs {
+                let _ = writeln!(&mut vmi_out, "  {:>6} {:>6}  {}", p.pid, p.ppid, p.comm);
+            }
             if vm.is_paused() {
+                let _ = writeln!(
+                    &mut vmi_out,
+                    "\n(VM is frozen — guest /tmp listing skipped; VMI table above was read directly from SharedMemory without unfreezing!)"
+                );
                 write_json(
                     &mut stream,
                     "200 OK",
                     &serde_json::json!({
-                        "error": "VM is currently frozen (--freeze-on-ask or manual pause). Resume or launch with --no-freeze-on-ask to run live guest forensic probes while approvals wait."
+                        "stdout": vmi_out,
+                        "stderr": "",
+                        "paused": true,
+                        "procs": procs,
                     }),
                 );
                 return;
             }
             let mut opts = ExecOptions::shell(
-                "echo '[Processes]'; ps aux; echo ''; echo '[/tmp]'; ls -la /tmp; echo ''; echo '[/workspace]'; ls -la /workspace",
+                "echo ''; echo '[/tmp]'; ls -la /tmp; echo ''; echo '[/workspace]'; ls -la /workspace",
             );
             opts.user = Some("root".to_string());
             opts.timeout_ms = Some(5_000);
@@ -748,14 +777,20 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
                     &mut stream,
                     "200 OK",
                     &serde_json::json!({
-                        "stdout": r.stdout_lossy(),
+                        "stdout": format!("{vmi_out}{}", r.stdout_lossy()),
                         "stderr": r.stderr_lossy(),
+                        "paused": false,
+                        "procs": procs,
                     }),
                 ),
                 Err(e) => write_json(
                     &mut stream,
                     "200 OK",
-                    &serde_json::json!({"error": format!("{e:#}")}),
+                    &serde_json::json!({
+                        "stdout": vmi_out,
+                        "error": format!("{e:#}"),
+                        "procs": procs,
+                    }),
                 ),
             }
         }

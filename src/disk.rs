@@ -5,7 +5,7 @@ use flate2::read::GzDecoder;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use wasmtime::error::Context;
 use wasmtime::{Result, bail};
@@ -202,8 +202,38 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
     Ok(size)
 }
 
+/// Cloneable in-memory snapshot of a block device's 4 KiB COW overlay anchored to `base_path`.
+/// Allows branching multiple independent VMs from an exact ext4 rootfs state in < 1 ms.
+#[derive(Clone)]
+pub struct DiskSnapshot {
+    pub base_path: PathBuf,
+    pub size: u64,
+    dirty_blocks: HashMap<u64, Box<[u8; COW_BLOCK_SIZE]>>,
+}
+
+impl std::fmt::Debug for DiskSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiskSnapshot")
+            .field("base_path", &self.base_path)
+            .field("size", &self.size)
+            .field("dirty_blocks", &self.dirty_blocks.len())
+            .finish()
+    }
+}
+
+impl DiskSnapshot {
+    pub fn dirty_block_count(&self) -> usize {
+        self.dirty_blocks.len()
+    }
+
+    pub fn dirty_bytes(&self) -> usize {
+        self.dirty_blocks.len() * COW_BLOCK_SIZE
+    }
+}
+
 /// Host block device backing `/dev/wda`, `/dev/wdb`, etc.
 pub struct BlockDevice {
+    base_path: PathBuf,
     file: File,
     pub size: u64,
     pub read_only: bool,
@@ -216,6 +246,7 @@ impl BlockDevice {
         let file = File::open(path).with_context(|| format!("open disk {}", path.display()))?;
         let size = file.metadata()?.len();
         Ok(Self {
+            base_path: path.to_path_buf(),
             file,
             size,
             read_only: true,
@@ -229,6 +260,7 @@ impl BlockDevice {
             let file = File::open(path).with_context(|| format!("open disk {}", path.display()))?;
             let size = file.metadata()?.len();
             Ok(Self {
+                base_path: path.to_path_buf(),
                 file,
                 size,
                 read_only: read_only && !snapshot_cow,
@@ -246,12 +278,45 @@ impl BlockDevice {
                 .with_context(|| format!("open writable disk {}", path.display()))?;
             let size = file.metadata()?.len();
             Ok(Self {
+                base_path: path.to_path_buf(),
                 file,
                 size,
                 read_only: false,
                 cow: None,
             })
         }
+    }
+
+    /// Open a writable COW [`BlockDevice`] seeded from an existing [`DiskSnapshot`].
+    /// Never mutates `snap.base_path`; further writes stay isolated to this branch.
+    pub fn from_snapshot(snap: &DiskSnapshot) -> Result<Self> {
+        let file = File::open(&snap.base_path)
+            .with_context(|| format!("open snapshot base disk {}", snap.base_path.display()))?;
+        Ok(Self {
+            base_path: snap.base_path.clone(),
+            file,
+            size: snap.size,
+            read_only: false,
+            cow: Some(Mutex::new(snap.dirty_blocks.clone())),
+        })
+    }
+
+    /// Capture a cloneable [`DiskSnapshot`] of this device's current state (< 1 ms for COW disks).
+    pub fn snapshot(&self) -> Result<DiskSnapshot> {
+        let dirty_blocks = match &self.cow {
+            Some(cow_mu) => cow_mu.lock().unwrap().clone(),
+            None => {
+                if !self.read_only {
+                    self.file.sync_data()?;
+                }
+                HashMap::new()
+            }
+        };
+        Ok(DiskSnapshot {
+            base_path: self.base_path.clone(),
+            size: self.size,
+            dirty_blocks,
+        })
     }
 
     pub fn flags(&self) -> u32 {

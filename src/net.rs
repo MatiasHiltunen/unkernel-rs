@@ -12,6 +12,7 @@ use crate::monitor::{
     ApprovalKind, AuditEvent, Monitor, extract_http_request, extract_tls_sni, format_net_target,
     now_unix_ms,
 };
+use crate::vmi::ProcInfo;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream, UdpSocket};
@@ -79,6 +80,7 @@ struct TcpKey {
 struct TcpConn {
     key: TcpKey,
     domain: Option<String>,
+    proc: Option<ProcInfo>,
     opened_at: Instant,
     bytes_tx: u64,
     bytes_rx: u64,
@@ -635,6 +637,7 @@ impl NetStack {
                 qtype,
                 resolved_ips: addrs.iter().map(|ip| ip.to_string()).collect(),
                 decision: decision.to_string(),
+                proc: mon.net_proc(),
             });
         }
 
@@ -744,6 +747,7 @@ impl NetStack {
                         domain,
                         port: dport,
                         decision: decision.to_string(),
+                        proc: mon.net_proc(),
                     });
                 }
                 self.send_tcp_raw(
@@ -765,10 +769,12 @@ impl NetStack {
             let iss = u32::from_le_bytes(iss_bytes);
             let rcv_wscale = if wscale.is_some() { 4 } else { 0 };
             let snd_wscale = wscale.unwrap_or(0);
+            let init_proc = self.monitor.as_ref().and_then(|m| m.net_proc());
 
             let conn = Arc::new(Mutex::new(TcpConn {
                 key,
                 domain,
+                proc: init_proc,
                 opened_at: Instant::now(),
                 bytes_tx: 0,
                 bytes_rx: 0,
@@ -822,9 +828,9 @@ impl NetStack {
     }
 
     fn drive_tcp_connect(self: &Arc<Self>, conn: Arc<Mutex<TcpConn>>) {
-        let (key, domain) = {
+        let (key, domain, proc_info) = {
             let c = conn.lock().unwrap();
-            (c.key, c.domain.clone())
+            (c.key, c.domain.clone(), c.proc.clone())
         };
         let ip_addr = Ipv4Addr::from(key.dst_ip);
 
@@ -847,6 +853,7 @@ impl NetStack {
                     domain: domain.clone(),
                     port: key.dst_port,
                     decision: "deny_user".to_string(),
+                    proc: proc_info,
                 });
                 let rcv_nxt = conn.lock().unwrap().rcv_nxt;
                 self.send_tcp_raw(
@@ -878,6 +885,7 @@ impl NetStack {
                 domain: domain.clone(),
                 port: key.dst_port,
                 decision: connect_decision.to_string(),
+                proc: proc_info,
             });
         }
 
@@ -1233,12 +1241,12 @@ impl NetStack {
                     c.bytes_tx += data.len() as u64;
                     if !c.inspected_first_tx {
                         c.inspected_first_tx = true;
-                        Some((c.key.dst_ip, c.key.dst_port))
+                        Some((c.key.dst_ip, c.key.dst_port, c.proc.clone()))
                     } else {
                         None
                     }
                 };
-                if let (Some((dst_ip, dst_port)), Some(mon)) = (inspect, &self.monitor) {
+                if let (Some((dst_ip, dst_port, proc_info)), Some(mon)) = (inspect, &self.monitor) {
                     let ip_s = Ipv4Addr::from(dst_ip).to_string();
                     if let Some(sni) = extract_tls_sni(&data) {
                         mon.emit(AuditEvent::NetTlsSni {
@@ -1246,6 +1254,7 @@ impl NetStack {
                             ip: ip_s,
                             port: dst_port,
                             sni,
+                            proc: proc_info,
                         });
                     } else if let Some((method, path, host)) = extract_http_request(&data) {
                         mon.emit(AuditEvent::NetHttp {
@@ -1255,6 +1264,7 @@ impl NetStack {
                             method,
                             path,
                             host,
+                            proc: proc_info,
                         });
                     }
                 }
@@ -1347,13 +1357,14 @@ impl NetStack {
             (
                 c.key,
                 c.domain.clone(),
+                c.proc.clone(),
                 c.connected_ok,
                 c.bytes_tx,
                 c.bytes_rx,
                 c.opened_at.elapsed().as_millis() as u64,
             )
         };
-        let (key, domain, connected_ok, bytes_tx, bytes_rx, duration_ms) = summary;
+        let (key, domain, proc_info, connected_ok, bytes_tx, bytes_rx, duration_ms) = summary;
         self.inner.lock().unwrap().tcp.remove(&key);
         if connected_ok && let Some(mon) = &self.monitor {
             mon.emit(AuditEvent::NetClose {
@@ -1364,6 +1375,7 @@ impl NetStack {
                 bytes_tx,
                 bytes_rx,
                 duration_ms,
+                proc: proc_info,
             });
         }
     }
