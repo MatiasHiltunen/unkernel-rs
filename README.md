@@ -13,6 +13,7 @@ Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pit
 - **Scoped 9P2000.L host mounts + Copy-on-Write (`:cow`) workspace staging:** Mount host directories into the guest (`--mount ./work:/workspace[:ro|rw|cow]`) with strict canonical root confinement (blocks `..` and symlink escapes outside the mount) and `EROFS` enforcement. In `:cow` mode, all guest creates, edits, renames, truncates, symlinks, and deletes stay in a pure-Rust in-memory overlay (never touching the host directory), with `diff`, `read_workspace_file`, `discard`, and atomic `commit` ([`src/fs9p.rs`](src/fs9p.rs)).
 - **Persistent ext4 disks & forkable Tier-A OS branching (`--disk`, `Vm::snapshot`):** Auto-unpacks the bundled 4 GiB sparse ext4 overlay template (`unkernel.datadisk` / `KWSPARS1`) so `apk add` / `apt-get install` persist across restarts, or boot immutable golden images with `--disk-snapshot` in-memory 4 KiB COW ([`src/disk.rs`](src/disk.rs)). Capture a cloneable [`VmSnapshot`](src/host.rs) (`DiskSnapshot` + all `:cow` `WorkspaceSnapshot`s) and fork independent parallel branch VMs (`snap.boot_branch(...)`) with different network or approval policies for counterfactual agent evaluation.
 - **Opt-in user-space NAT networking (`--net`):** Air-gapped by default. When `--net` is passed, provides ARP/DHCP/ICMP/DNS/TCP NAT (`10.0.2.15/24`) over host sockets with **SSRF/LAN protection** (blocks loopback & RFC1918/homelab ranges by default unless `--allow-lan`, which also maps `10.0.2.2` to host `127.0.0.1` via QEMU SLIRP convention) and optional **`--allow-host <domain>`** allowlisting enforced on both DNS and TCP ([`src/net.rs`](src/net.rs)).
+- **Multi-VM Virtual L2 Switch & Forensic Network Lab (`unkernel-rs lab`):** Boot 2+ isolated Wasmtime Linux VMs in parallel connected over a pure-Rust learning Layer-2 Ethernet switch (`switch0`, [`src/switch.rs`](src/switch.rs)) with MAC table learning, real-time chaos fault injection (`cut`, `reconnect`, `drop <pct>`, `delay <ms>`), zero-dependency Wireshark-compatible **PCAPng** packet capture (`--pcap`), optional per-node NAT uplink + VMI/TLS inspection, and both scripted (`--run`) and interactive/NDJSON control loops.
 - **Cranelift guest JIT (`kw_host_jit_*`):** Compiles guest-emitted `aarch64` basic-block Wasm modules via Cranelift and syncs `__indirect_function_table` slots across per-task `Store`s via a lock-free atomic `jit_epoch` check ([`src/jit.rs`](src/jit.rs)).
 - **Defense-in-depth sandboxing:** Air-gapped by default (no network or host FS imports exposed), `wasmtime` `StoreLimits` + `epoch_interruption` hard VM timeouts, and optional outer Linux **Landlock (ABI v1–v4) + `PR_SET_NO_NEW_PRIVS`** self-sandboxing blocking all host paths outside explicit mounts and blocking host TCP bind (and connect when air-gapped) on ABI v4+ ([`src/sandbox.rs`](src/sandbox.rs)).
 
@@ -108,6 +109,14 @@ cargo build --release
 # Long-lived NDJSON daemon for external AI agents (Go/Python/Node/shell)
 printf '{"id":1,"cmd":"uname -sr"}\n{"id":2,"cmd":"id -u","user":"root"}\n{"shutdown":true}\n' \
   | ./target/release/unkernel-rs serve --sandbox
+
+# Multi-VM virtual L2 Ethernet switch lab with cable-cut chaos + Wireshark PCAPng capture
+./target/release/unkernel-rs lab --node web --node client --pcap ./lab.pcapng \
+  --run "client:ping -c 2 -W 2 web" \
+  --run "cut:web" \
+  --run "client:ping -c 1 -W 1 web" \
+  --run "reconnect:web" \
+  --run "macs"
 ```
 
 ### Rust Library API

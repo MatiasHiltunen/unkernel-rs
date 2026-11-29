@@ -12,6 +12,7 @@ pub mod kwtty;
 pub mod monitor;
 pub mod net;
 pub mod sandbox;
+pub mod switch;
 pub mod tls_inspect;
 pub mod vmi;
 pub mod vsock;
@@ -30,7 +31,8 @@ pub use monitor::{
     Monitor, MonitorConfig, PauseController, is_sensitive_path, open_audit_file,
     terminal_approval_callback,
 };
-pub use net::NetConfig;
+pub use net::{NetConfig, NetDevice};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
+pub use switch::{MacTableEntry, SwitchAttachment, SwitchPort, SwitchPortStats, VirtualSwitch};
 pub use tls_inspect::{MitmCa, VmiTlsContext};
 pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};

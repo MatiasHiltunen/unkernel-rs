@@ -8,10 +8,11 @@ use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{ExecOptions, ExecResult, exec_subprocess, run_interactive_pty};
 use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
-use crate::net::{NetConfig, NetStack, load_host_resolvers};
+use crate::net::{NetConfig, NetDevice, NetStack, NetStackDevice, load_host_resolvers};
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
+use crate::switch::SwitchAttachment;
 use crate::tls_inspect::{MitmCa, VmiTlsContext};
 use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
@@ -146,6 +147,9 @@ pub struct VmConfig {
     pub workspace_snapshots: Vec<WorkspaceSnapshot>,
     /// Opt-in outbound user-space networking (air-gapped by default).
     pub net: NetConfig,
+    /// Optional virtual Layer-2 switch port for multi-VM labs (enables guest `eth0` even when
+    /// outbound NAT `net.enabled` is false).
+    pub switch: Option<SwitchAttachment>,
     /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
     pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
@@ -173,6 +177,7 @@ impl Default for VmConfig {
             data_disk_snapshot_state: None,
             workspace_snapshots: Vec::new(),
             net: NetConfig::default(),
+            switch: None,
             monitor: MonitorConfig::default(),
             vm_timeout: None,
             sandbox: false,
@@ -333,7 +338,7 @@ struct VmState {
     // Subsystems
     jit: SharedJitState,
     vsock: Mutex<Option<Arc<VsockHost>>>,
-    net: Mutex<Option<Arc<NetStack>>>,
+    net: Mutex<Option<Arc<dyn NetDevice>>>,
     pause: Arc<PauseController>,
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
@@ -1643,7 +1648,50 @@ impl Vm {
         };
         let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
 
-        if net_enabled {
+        if let Some(att) = cfg.switch.clone() {
+            let st_irq = state.clone();
+            let raise_irq: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                st_irq.set_irq_bits(IRQ_NET_BIT);
+            });
+            let port = att.switch.add_port(
+                att.node_name.clone(),
+                att.mac,
+                att.ip,
+                raise_irq.clone(),
+                None,
+            );
+            if net_enabled {
+                let mut net_cfg = cfg.net.clone();
+                net_cfg.enabled = true;
+                let vmi_tls_ctx = if net_cfg.vmi_tls {
+                    Some(VmiTlsContext::new(
+                        state.memory.clone(),
+                        state.memory_bytes,
+                        net_cfg.tls_keylog_file.clone(),
+                    ))
+                } else {
+                    None
+                };
+                let sw_sink = att.switch.clone();
+                let pid = port.port_id();
+                let uplink = NetStack::new_with_identity(
+                    net_cfg,
+                    host_resolvers,
+                    Some(monitor.clone()),
+                    vmi_tls_ctx,
+                    mitm_ca.clone(),
+                    att.mac,
+                    u32::from_be_bytes(att.ip),
+                    true,
+                    Some(Arc::new(move |frame| {
+                        sw_sink.inject_uplink_reply(pid, frame);
+                    })),
+                    raise_irq,
+                );
+                port.attach_uplink(uplink);
+            }
+            *state.net.lock().unwrap() = Some(port);
+        } else if net_enabled {
             let mut net_cfg = cfg.net.clone();
             net_cfg.enabled = true;
             let vmi_tls_ctx = if net_cfg.vmi_tls {
@@ -1666,7 +1714,7 @@ impl Vm {
                     st_net.set_irq_bits(IRQ_NET_BIT);
                 }),
             );
-            *state.net.lock().unwrap() = Some(net);
+            *state.net.lock().unwrap() = Some(Arc::new(NetStackDevice(net)));
         }
 
         let p9 = P9Server::attach(&vsock, Some(monitor.clone()));

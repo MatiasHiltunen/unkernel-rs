@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const ETH_ARP: u16 = 0x0806;
-const ETH_IP: u16 = 0x0800;
+pub const ETH_ARP: u16 = 0x0806;
+pub const ETH_IP: u16 = 0x0800;
 
 const PROTO_ICMP: u8 = 1;
 const PROTO_TCP: u8 = 6;
@@ -38,14 +38,23 @@ const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
 
-const GUEST_MAC_DEFAULT: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-const GW_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+pub const GUEST_MAC_DEFAULT: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+pub const GW_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
 
-const NET_IP: u32 = u32::from_be_bytes([10, 0, 2, 0]);
-const MASK_IP: u32 = u32::from_be_bytes([255, 255, 255, 0]);
-const GW_IP: u32 = u32::from_be_bytes([10, 0, 2, 2]);
-const DNS_IP: u32 = u32::from_be_bytes([10, 0, 2, 3]);
-const GUEST_IP: u32 = u32::from_be_bytes([10, 0, 2, 15]);
+pub const NET_IP: u32 = u32::from_be_bytes([10, 0, 2, 0]);
+pub const MASK_IP: u32 = u32::from_be_bytes([255, 255, 255, 0]);
+pub const GW_IP: u32 = u32::from_be_bytes([10, 0, 2, 2]);
+pub const DNS_IP: u32 = u32::from_be_bytes([10, 0, 2, 3]);
+pub const GUEST_IP: u32 = u32::from_be_bytes([10, 0, 2, 15]);
+
+/// Abstract L2 Ethernet device wired to `wasm_driver_net_*` inside a guest VM.
+pub trait NetDevice: Send + Sync {
+    fn mac(&self) -> [u8; 6];
+    fn rx_len(&self) -> usize;
+    fn recv_frame(&self) -> Option<Vec<u8>>;
+    fn send_frame(&self, frame: &[u8]);
+    fn shutdown(&self);
+}
 
 const RCVBUF: usize = 262_144;
 const SNDBUF_HIGH: usize = 524_288;
@@ -142,6 +151,8 @@ struct NetInner {
     closed: bool,
 }
 
+type FrameSinkFn = Arc<dyn Fn(Vec<u8>) + Send + Sync>;
+
 /// Host user-space NAT network stack bridged to `wasm_driver_net_*`.
 pub struct NetStack {
     cfg: NetConfig,
@@ -149,6 +160,10 @@ pub struct NetStack {
     monitor: Option<Arc<Monitor>>,
     vmi_tls: Option<Arc<VmiTlsContext>>,
     mitm_ca: Option<Arc<MitmCa>>,
+    guest_mac_fixed: [u8; 6],
+    guest_ip: u32,
+    gateway_only_arp: bool,
+    frame_sink: Option<FrameSinkFn>,
     inner: Mutex<NetInner>,
     raise_irq: RaiseIrqFn,
     stop: AtomicBool,
@@ -180,14 +195,47 @@ impl NetStack {
         mitm_ca: Option<Arc<MitmCa>>,
         raise_irq: RaiseIrqFn,
     ) -> Arc<Self> {
+        Self::new_with_identity(
+            cfg,
+            resolvers,
+            monitor,
+            vmi_tls,
+            mitm_ca,
+            GUEST_MAC_DEFAULT,
+            GUEST_IP,
+            false,
+            None,
+            raise_irq,
+        )
+    }
+
+    /// Construct a `NetStack` with custom guest MAC/IP identity (used as a per-port NAT uplink
+    /// behind a [`crate::switch::VirtualSwitch`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_identity(
+        cfg: NetConfig,
+        resolvers: Vec<SocketAddrV4>,
+        monitor: Option<Arc<Monitor>>,
+        vmi_tls: Option<Arc<VmiTlsContext>>,
+        mitm_ca: Option<Arc<MitmCa>>,
+        guest_mac: [u8; 6],
+        guest_ip: u32,
+        gateway_only_arp: bool,
+        frame_sink: Option<FrameSinkFn>,
+        raise_irq: RaiseIrqFn,
+    ) -> Arc<Self> {
         let stack = Arc::new(Self {
             cfg,
             resolvers,
             monitor,
             vmi_tls,
             mitm_ca,
+            guest_mac_fixed: guest_mac,
+            guest_ip,
+            gateway_only_arp,
+            frame_sink,
             inner: Mutex::new(NetInner {
-                guest_mac: GUEST_MAC_DEFAULT,
+                guest_mac,
                 ip_id: 1,
                 rx_queue: VecDeque::new(),
                 tcp: HashMap::new(),
@@ -219,7 +267,7 @@ impl NetStack {
     }
 
     pub fn mac(&self) -> [u8; 6] {
-        GUEST_MAC_DEFAULT
+        self.guest_mac_fixed
     }
 
     pub fn rx_len(&self) -> usize {
@@ -266,6 +314,12 @@ impl NetStack {
     }
 
     fn emit(&self, frame: Vec<u8>) {
+        if let Some(sink) = &self.frame_sink {
+            if !self.stop.load(Ordering::Relaxed) {
+                sink(frame);
+            }
+            return;
+        }
         {
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
@@ -322,7 +376,11 @@ impl NetStack {
         }
         let sip = u32::from_be_bytes([f[28], f[29], f[30], f[31]]);
         let tip = u32::from_be_bytes([f[38], f[39], f[40], f[41]]);
-        if tip == sip || tip == GUEST_IP || (tip & MASK_IP) != NET_IP {
+        if self.gateway_only_arp {
+            if tip != GW_IP && tip != DNS_IP {
+                return;
+            }
+        } else if tip == sip || tip == self.guest_ip || (tip & MASK_IP) != NET_IP {
             return;
         }
         let mut gmac = [0u8; 6];
@@ -451,7 +509,7 @@ impl NetStack {
     ) {
         let hl = 20 + opts.len();
         let total = hl + payload.len();
-        let mut f = self.build_ip_frame(src_ip, GUEST_IP, PROTO_TCP, total, None);
+        let mut f = self.build_ip_frame(src_ip, self.guest_ip, PROTO_TCP, total, None);
         f[34..36].copy_from_slice(&sport.to_be_bytes());
         f[36..38].copy_from_slice(&dport.to_be_bytes());
         f[38..42].copy_from_slice(&seq.to_be_bytes());
@@ -465,7 +523,7 @@ impl NetStack {
         if !payload.is_empty() {
             f[34 + hl..34 + hl + payload.len()].copy_from_slice(payload);
         }
-        let csum = l4_checksum(&f[34..34 + total], src_ip, GUEST_IP, PROTO_TCP);
+        let csum = l4_checksum(&f[34..34 + total], src_ip, self.guest_ip, PROTO_TCP);
         f[50..52].copy_from_slice(&csum.to_be_bytes());
         self.emit(f);
     }
@@ -583,7 +641,7 @@ impl NetStack {
         r[10..12].copy_from_slice(&p[10..12]);
         r[12..16].copy_from_slice(&p[12..16]);
         if msg_type != 8 {
-            r[16..20].copy_from_slice(&GUEST_IP.to_be_bytes());
+            r[16..20].copy_from_slice(&self.guest_ip.to_be_bytes());
         }
         r[20..24].copy_from_slice(&GW_IP.to_be_bytes());
         r[28..44].copy_from_slice(&p[28..44]);
@@ -1796,6 +1854,136 @@ fn seq_lt(a: u32, b: u32) -> bool {
 
 fn seq_le(a: u32, b: u32) -> bool {
     seq_diff(a, b) <= 0
+}
+
+/// Adapter exposing an `Arc<NetStack>` through the [`NetDevice`] trait.
+pub struct NetStackDevice(pub Arc<NetStack>);
+
+impl NetDevice for NetStackDevice {
+    fn mac(&self) -> [u8; 6] {
+        self.0.mac()
+    }
+
+    fn rx_len(&self) -> usize {
+        self.0.rx_len()
+    }
+
+    fn recv_frame(&self) -> Option<Vec<u8>> {
+        self.0.recv_frame()
+    }
+
+    fn send_frame(&self, frame: &[u8]) {
+        self.0.send_frame(frame);
+    }
+
+    fn shutdown(&self) {
+        self.0.shutdown();
+    }
+}
+
+/// Build a DHCP OFFER/ACK Ethernet frame for an air-gapped virtual L2 switch port when no
+/// host NAT uplink is attached, assigning `assigned_ip` on `10.0.2.0/24`.
+pub(crate) fn build_switch_dhcp_reply(frame: &[u8], assigned_ip: u32) -> Option<Vec<u8>> {
+    if frame.len() < 34 || u16::from_be_bytes([frame[12], frame[13]]) != ETH_IP {
+        return None;
+    }
+    if (frame[14] >> 4) != 4 || frame[23] != PROTO_UDP {
+        return None;
+    }
+    let ihl = ((frame[14] & 0x0f) as usize) * 4;
+    let l4 = 14 + ihl;
+    if ihl < 20 || frame.len() < l4 + 8 {
+        return None;
+    }
+    let sport = u16::from_be_bytes([frame[l4], frame[l4 + 1]]);
+    let dport = u16::from_be_bytes([frame[l4 + 2], frame[l4 + 3]]);
+    if sport != 68 || dport != 67 {
+        return None;
+    }
+    let p = &frame[l4 + 8..];
+    if p.len() < 240 || p[0] != 1 {
+        return None;
+    }
+    if u32::from_be_bytes([p[236], p[237], p[238], p[239]]) != 0x6382_5363 {
+        return None;
+    }
+    let mut msg_type = 0u8;
+    let mut i = 240usize;
+    while i < p.len() {
+        if p[i] == 255 {
+            break;
+        }
+        if p[i] == 0 {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= p.len() {
+            break;
+        }
+        let len = p[i + 1] as usize;
+        if p[i] == 53 && len >= 1 && i + 2 < p.len() {
+            msg_type = p[i + 2];
+        }
+        i += 2 + len;
+    }
+    let reply_type = match msg_type {
+        1 => 2,
+        3 | 8 => 5,
+        _ => return None,
+    };
+
+    let mut opts = Vec::with_capacity(64);
+    opts.extend_from_slice(&[53, 1, reply_type, 54, 4]);
+    opts.extend_from_slice(&GW_IP.to_be_bytes());
+    if msg_type != 8 {
+        opts.extend_from_slice(&[51, 4]);
+        opts.extend_from_slice(&86400u32.to_be_bytes());
+    }
+    opts.extend_from_slice(&[1, 4]);
+    opts.extend_from_slice(&MASK_IP.to_be_bytes());
+    opts.extend_from_slice(&[3, 4]);
+    opts.extend_from_slice(&GW_IP.to_be_bytes());
+    opts.extend_from_slice(&[6, 4]);
+    opts.extend_from_slice(&DNS_IP.to_be_bytes());
+    opts.extend_from_slice(&[28, 4]);
+    opts.extend_from_slice(&(NET_IP | !MASK_IP).to_be_bytes());
+    opts.push(255);
+
+    let mut r = vec![0u8; 240 + opts.len()];
+    r[0] = 2;
+    r[1] = 1;
+    r[2] = 6;
+    r[4..8].copy_from_slice(&p[4..8]);
+    r[10..12].copy_from_slice(&p[10..12]);
+    r[12..16].copy_from_slice(&p[12..16]);
+    if msg_type != 8 {
+        r[16..20].copy_from_slice(&assigned_ip.to_be_bytes());
+    }
+    r[20..24].copy_from_slice(&GW_IP.to_be_bytes());
+    r[28..44].copy_from_slice(&p[28..44]);
+    r[236..240].copy_from_slice(&0x6382_5363u32.to_be_bytes());
+    r[240..].copy_from_slice(&opts);
+
+    let udp_len = 8 + r.len();
+    let mut out = vec![0u8; 34 + udp_len];
+    out[0..6].copy_from_slice(&[0xff; 6]);
+    out[6..12].copy_from_slice(&GW_MAC);
+    out[12..14].copy_from_slice(&ETH_IP.to_be_bytes());
+    out[14] = 0x45;
+    out[16..18].copy_from_slice(&((20 + udp_len) as u16).to_be_bytes());
+    out[18..20].copy_from_slice(&1u16.to_be_bytes());
+    out[20..22].copy_from_slice(&0x4000u16.to_be_bytes());
+    out[22] = 64;
+    out[23] = PROTO_UDP;
+    out[26..30].copy_from_slice(&GW_IP.to_be_bytes());
+    out[30..34].copy_from_slice(&u32::MAX.to_be_bytes());
+    let ip_csum = fold_checksum(sum16(&out[14..34], 0));
+    out[24..26].copy_from_slice(&ip_csum.to_be_bytes());
+    out[34..36].copy_from_slice(&67u16.to_be_bytes());
+    out[36..38].copy_from_slice(&68u16.to_be_bytes());
+    out[38..40].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    out[42..42 + r.len()].copy_from_slice(&r);
+    Some(out)
 }
 
 #[cfg(test)]
