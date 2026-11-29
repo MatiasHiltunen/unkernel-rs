@@ -1,6 +1,6 @@
 # unkernel-rs
 
-Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) (**Linux 7.x compiled to WebAssembly**) directly on **`wasmtime`** — with **zero Node.js, zero V8, zero JSPI, zero Docker, and zero `/dev/kvm`**.
+Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) (**Linux 7.x compiled to WebAssembly**) directly on **`wasmtime`** — running natively on **Linux, macOS, and Windows** with **zero Node.js, zero V8, zero JSPI, zero Docker, zero WSL2, and zero `/dev/kvm`**.
 
 > **Status:** Pinned to `unkernel v0.2.0-261127-3b71fa5` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`).
 

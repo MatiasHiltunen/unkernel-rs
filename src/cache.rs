@@ -61,7 +61,7 @@ pub struct ResolvedArtifacts {
     pub cwasm_path: PathBuf,
 }
 
-/// Default cache root (`$UNKERNEL_RS_CACHE_DIR` -> `$XDG_CACHE_HOME/unkernel-rs` -> `~/.cache/unkernel-rs`).
+/// Default cache root (`$UNKERNEL_RS_CACHE_DIR` -> `$XDG_CACHE_HOME/unkernel-rs` -> `~/.cache/unkernel-rs` -> `%LOCALAPPDATA%\unkernel-rs\cache`).
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("UNKERNEL_RS_CACHE_DIR")
         && !dir.is_empty()
@@ -78,7 +78,29 @@ pub fn default_cache_dir() -> PathBuf {
     {
         return PathBuf::from(home).join(".cache").join("unkernel-rs");
     }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+        && !local_app_data.is_empty()
+    {
+        return PathBuf::from(local_app_data)
+            .join("unkernel-rs")
+            .join("cache");
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.is_empty()
+    {
+        return PathBuf::from(profile).join(".cache").join("unkernel-rs");
+    }
     std::env::temp_dir().join("unkernel-rs-cache")
+}
+
+fn replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if dest.exists() {
+            let _ = fs::remove_file(dest);
+        }
+    }
+    fs::rename(src, dest)
 }
 
 fn upstream_unkernel_cache_dir(version: &str) -> Option<PathBuf> {
@@ -172,7 +194,7 @@ fn download_to_file(urls: &[String], dest: &Path, expected_sha256: Option<&str>)
                     ));
                     continue;
                 }
-                fs::rename(&tmp, dest)
+                replace_file(&tmp, dest)
                     .with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()))?;
                 return Ok(());
             }
@@ -322,7 +344,7 @@ pub fn resolve_distro_path(
         .find(|d| d.name == name)
         .ok_or_else(|| format_err!("distro {name:?} not found in {index_url}"))?;
 
-    if entry.file.contains('/') || entry.file.contains("..") {
+    if entry.file.contains('/') || entry.file.contains('\\') || entry.file.contains("..") {
         bail!("unsafe distro filename in index: {:?}", entry.file);
     }
 
@@ -447,7 +469,7 @@ pub fn prepare_artifacts(
                 if let Ok(serialized) = m.serialize() {
                     let tmp = cwasm_path.with_extension("tmp");
                     if fs::write(&tmp, serialized).is_ok() {
-                        let _ = fs::rename(&tmp, &cwasm_path);
+                        let _ = replace_file(&tmp, &cwasm_path);
                     }
                 }
                 (m, false)
@@ -465,7 +487,7 @@ pub fn prepare_artifacts(
         if let Ok(serialized) = m.serialize() {
             let tmp = cwasm_path.with_extension("tmp");
             if fs::write(&tmp, serialized).is_ok() {
-                let _ = fs::rename(&tmp, &cwasm_path);
+                let _ = replace_file(&tmp, &cwasm_path);
             }
         }
         (m, false)

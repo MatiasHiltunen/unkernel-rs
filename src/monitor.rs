@@ -532,38 +532,55 @@ impl Monitor {
 }
 
 /// Interactive terminal prompt callback for CLI `--ask-*` usage (reads from `/dev/tty` pre-opened
-/// before Landlock, falling back to deny if non-interactive).
+/// before Landlock on Unix, or `CONIN$`/`CONOUT$` on Windows, falling back to deny if non-interactive).
 pub fn terminal_approval_callback() -> ApprovalCallback {
-    // Pre-open /dev/tty BEFORE Landlock locks down /dev
-    let tty_rw: Option<Arc<Mutex<File>>> = OpenOptions::new()
+    #[cfg(unix)]
+    let tty_handles: Option<Arc<Mutex<(File, File)>>> = OpenOptions::new()
         .read(true)
         .write(true)
         .open("/dev/tty")
         .ok()
-        .map(|f| Arc::new(Mutex::new(f)));
+        .and_then(|f| f.try_clone().ok().map(|w| Arc::new(Mutex::new((f, w)))));
+
+    #[cfg(windows)]
+    let tty_handles: Option<Arc<Mutex<(File, File)>>> = OpenOptions::new()
+        .read(true)
+        .open("CONIN$")
+        .ok()
+        .and_then(|r| {
+            OpenOptions::new()
+                .write(true)
+                .open("CONOUT$")
+                .ok()
+                .map(|w| Arc::new(Mutex::new((r, w))))
+        });
+
+    #[cfg(not(any(unix, windows)))]
+    let tty_handles: Option<Arc<Mutex<(File, File)>>> = None;
 
     Arc::new(move |req: &ApprovalRequest| {
-        let Some(tty) = &tty_rw else {
+        let Some(tty) = &tty_handles else {
             eprintln!(
-                "[unkernel-rs] approval #{} ({:?} {}): no /dev/tty available -> DENY",
+                "[unkernel-rs] approval #{} ({:?} {}): no interactive console available -> DENY",
                 req.approval_id, req.kind, req.target
             );
             return ApprovalDecision::DenyOnce;
         };
-        let mut f = tty.lock().unwrap();
+        let mut guard = tty.lock().unwrap();
+        let (ref mut rd, ref mut wr) = *guard;
         let detail = req
             .detail
             .as_deref()
             .map(|d| format!(" ({d})"))
             .unwrap_or_default();
         let _ = write!(
-            f,
+            wr,
             "\n[SANDBOX APPROVAL #{}] {:?}: {}{}\n  [a]llow once / [A]llow always / [d]eny once / [D]eny always > ",
             req.approval_id, req.kind, req.target, detail
         );
-        let _ = f.flush();
+        let _ = wr.flush();
 
-        let mut reader = std::io::BufReader::new(&*f);
+        let mut reader = std::io::BufReader::new(rd);
         let mut line = String::new();
         if reader.read_line(&mut line).is_err() {
             return ApprovalDecision::DenyOnce;
@@ -580,7 +597,7 @@ pub fn terminal_approval_callback() -> ApprovalCallback {
 /// Heuristic detector for credential/secret paths commonly targeted by supply-chain malware
 /// (e.g. Shai-Hulud scanning for `.env`, `.npmrc`, AWS/GitHub/SSH keys, kubeconfigs).
 pub fn is_sensitive_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
 
     if file_name == ".env"

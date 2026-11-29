@@ -45,6 +45,38 @@ pub fn peak_rss_mib() -> f64 {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[allow(dead_code)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn K32GetProcessMemoryInfo(
+                process: *mut core::ffi::c_void,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+        pmc.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+        if ok != 0 {
+            return pmc.peak_working_set_size as f64 / (1024.0 * 1024.0);
+        }
+    }
     0.0
 }
 
@@ -115,7 +147,39 @@ pub fn fill_random(dst: &mut [u8]) {
         }
     }
 
-    // Fallback for non-Linux targets
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let chunk = (dst.len() - offset).min(u32::MAX as usize) as u32;
+            let status = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    dst.as_mut_ptr().add(offset),
+                    chunk,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status == 0 {
+                offset += chunk as usize;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // Fallback for non-Linux Unix targets (e.g. macOS)
+    #[cfg(unix)]
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;
         let _ = f.read_exact(dst);
