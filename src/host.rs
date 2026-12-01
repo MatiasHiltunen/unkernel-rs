@@ -232,69 +232,82 @@ pub struct BootTimings {
     pub peak_rss_mib: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct CpuGlobals {
-    stack_pointer: i64,
-    tls_base: i64,
-    current: i64,
-    kw_irq_flags: i32,
-    kw_irq_word: i64,
+#[derive(Clone, Copy, Debug)]
+enum GlobalVal {
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
 }
 
-#[derive(Clone, Copy)]
+impl GlobalVal {
+    fn from_wasm(v: Val) -> Option<Self> {
+        match v {
+            Val::I32(x) => Some(Self::I32(x)),
+            Val::I64(x) => Some(Self::I64(x)),
+            Val::F32(x) => Some(Self::F32(x)),
+            Val::F64(x) => Some(Self::F64(x)),
+            _ => None,
+        }
+    }
+
+    fn to_wasm(self) -> Val {
+        match self {
+            Self::I32(x) => Val::I32(x),
+            Self::I64(x) => Val::I64(x),
+            Self::F32(x) => Val::F32(x),
+            Self::F64(x) => Val::F64(x),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct CpuGlobals {
+    values: Vec<GlobalVal>,
+}
+
+#[derive(Clone)]
 struct GlobalHandles {
-    stack_pointer: Global,
-    tls_base: Global,
-    current: Global,
-    kw_irq_flags: Global,
-    kw_irq_word: Global,
+    globals: Vec<Global>,
 }
 
 impl GlobalHandles {
     fn from_instance(inst: &Instance, store: &mut Store<TaskStore>) -> Result<Self> {
-        let mut get = |name: &str| {
-            inst.get_global(&mut *store, name)
-                .ok_or_else(|| format_err!("missing mutable global export: {name}"))
-        };
-        Ok(Self {
-            stack_pointer: get("__stack_pointer")?,
-            tls_base: get("__tls_base")?,
-            current: get("current")?,
-            kw_irq_flags: get("kw_irq_flags")?,
-            kw_irq_word: get("kw_irq_word")?,
-        })
+        let exported: Vec<Global> = inst
+            .exports(&mut *store)
+            .filter_map(|e| e.into_global())
+            .collect();
+        let mut globals = Vec::new();
+        for g in exported {
+            if matches!(g.ty(&*store).mutability(), wasmtime::Mutability::Var) {
+                globals.push(g);
+            }
+        }
+        if globals.is_empty() {
+            bail!("wasm module exports no mutable globals for context switching");
+        }
+        Ok(Self { globals })
     }
 
     fn save(&self, caller: &mut Caller<'_, TaskStore>) -> CpuGlobals {
-        CpuGlobals {
-            stack_pointer: self.stack_pointer.get(&mut *caller).i64().unwrap_or(0),
-            tls_base: self.tls_base.get(&mut *caller).i64().unwrap_or(0),
-            current: self.current.get(&mut *caller).i64().unwrap_or(0),
-            kw_irq_flags: self.kw_irq_flags.get(&mut *caller).i32().unwrap_or(0),
-            kw_irq_word: self.kw_irq_word.get(&mut *caller).i64().unwrap_or(0),
-        }
+        let values = self
+            .globals
+            .iter()
+            .filter_map(|g| GlobalVal::from_wasm(g.get(&mut *caller)))
+            .collect();
+        CpuGlobals { values }
     }
 
     fn restore_caller(&self, caller: &mut Caller<'_, TaskStore>, g: CpuGlobals) {
-        let _ = self
-            .stack_pointer
-            .set(&mut *caller, Val::I64(g.stack_pointer));
-        let _ = self.tls_base.set(&mut *caller, Val::I64(g.tls_base));
-        let _ = self.current.set(&mut *caller, Val::I64(g.current));
-        let _ = self
-            .kw_irq_flags
-            .set(&mut *caller, Val::I32(g.kw_irq_flags));
-        let _ = self.kw_irq_word.set(&mut *caller, Val::I64(g.kw_irq_word));
+        for (handle, val) in self.globals.iter().zip(g.values.into_iter()) {
+            let _ = handle.set(&mut *caller, val.to_wasm());
+        }
     }
 
     fn restore_store(&self, store: &mut Store<TaskStore>, g: CpuGlobals) {
-        let _ = self
-            .stack_pointer
-            .set(&mut *store, Val::I64(g.stack_pointer));
-        let _ = self.tls_base.set(&mut *store, Val::I64(g.tls_base));
-        let _ = self.current.set(&mut *store, Val::I64(g.current));
-        let _ = self.kw_irq_flags.set(&mut *store, Val::I32(g.kw_irq_flags));
-        let _ = self.kw_irq_word.set(&mut *store, Val::I64(g.kw_irq_word));
+        for (handle, val) in self.globals.iter().zip(g.values.into_iter()) {
+            let _ = handle.set(&mut *store, val.to_wasm());
+        }
     }
 }
 
@@ -506,7 +519,12 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             vm.switches.fetch_add(1, Ordering::Relaxed);
             vm.vmi.on_switch(prev, next, prev_dead, &vm.monitor);
 
-            let handles = caller.data().globals.expect("globals attached");
+            let handles = caller
+                .data()
+                .globals
+                .as_ref()
+                .expect("globals attached")
+                .clone();
             let saved_globals = handles.save(&mut caller);
 
             let my_rx = if prev_dead == 0 {
@@ -535,7 +553,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                         let _guard = KthreadGuard(vm_clone.clone());
                         if let Err(e) = run_forked_task(vm_clone.clone(), prev, next, saved_globals)
                         {
-                            let msg = e.to_string();
+                            let msg = format!("{e:#}");
                             if !msg.contains("task_dead")
                                 && !msg.contains("vm_exited")
                                 && !msg.contains("vm_timeout")
@@ -983,6 +1001,91 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "unkernel",
         "wasm_driver_sound_write",
         |_: i64, _: i64| -> i64 { 0 },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_sound_capture_event",
+        |_: i32, _: i32, _: i32, _: i32| {},
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_sound_read",
+        |_: i64, _: i64| -> i64 { 0 },
+    )?;
+
+    // Optional peripheral drivers added in unkernel v0.3.0 (WebSerial, WebUSB,
+    // Camera, WebBluetooth). Returning -ENODEV on init cleanly disables each
+    // driver inside the headless guest kernel.
+    linker.func_wrap("unkernel", "wasm_driver_serial_init", || -> i32 { -ENODEV })?;
+    linker.func_wrap("unkernel", "wasm_driver_serial_set_signals", |_: i32, _: i32| {})?;
+    linker.func_wrap("unkernel", "wasm_driver_serial_status", |_: i32| -> i32 { 0 })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_serial_read",
+        |_: i32, _: i64, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_serial_write",
+        |_: i32, _: i64, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap("unkernel", "wasm_driver_serial_open", |_: i32| -> i32 {
+        -ENODEV
+    })?;
+    linker.func_wrap("unkernel", "wasm_driver_serial_close", |_: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_serial_config",
+        |_: i32, _: i32, _: i32| {},
+    )?;
+
+    linker.func_wrap("unkernel", "wasm_driver_usb_init", || -> i32 { -ENODEV })?;
+    linker.func_wrap("unkernel", "wasm_driver_usb_port", |_: i32| -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_usb_cancel", |_: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_usb_port_op",
+        |_: i32, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_usb_reap",
+        |_: i64, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap("unkernel", "wasm_driver_usb_changed", || -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_usb_submit", |_: i64| -> i32 {
+        -ENODEV
+    })?;
+
+    linker.func_wrap("unkernel", "wasm_driver_camera_init", || -> i64 {
+        -ENODEV as i64
+    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_camera_frame",
+        |_: i64, _: i64, _: i64, _: i64| -> i64 { 0 },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_camera_stream",
+        |_: i32, _: i32, _: i32, _: i32, _: i32, _: i32, _: i32| {},
+    )?;
+
+    linker.func_wrap("unkernel", "wasm_driver_bt_init", || -> i32 { -ENODEV })?;
+    linker.func_wrap("unkernel", "wasm_driver_bt_status", || -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_bt_info", |_: i32| -> i32 { 0 })?;
+    linker.func_wrap("unkernel", "wasm_driver_bt_rx_len", |_: i32| -> i32 { 0 })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_bt_recv",
+        |_: i32, _: i64, _: i32| -> i32 { 0 },
+    )?;
+    linker.func_wrap("unkernel", "wasm_driver_bt_open", |_: i32| -> i32 { -ENODEV })?;
+    linker.func_wrap("unkernel", "wasm_driver_bt_close", |_: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_bt_send",
+        |_: i32, _: i64, _: i32| -> i32 { -ENODEV },
     )?;
 
     // 7. Minimal WASI (13 imports)
@@ -1432,7 +1535,7 @@ fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance
 
     let handles = GlobalHandles::from_instance(&instance, &mut store)?;
     let table = instance.get_table(&mut store, "__indirect_function_table");
-    store.data_mut().globals = Some(handles);
+    store.data_mut().globals = Some(handles.clone());
     store.data_mut().init_flag_val = init_flag_val;
     store.data_mut().jit.table = table;
 
@@ -1750,7 +1853,7 @@ impl Vm {
                     match instance.get_typed_func::<(), ()>(&mut store, "_start") {
                         Ok(start_fn) => {
                             if let Err(e) = start_fn.call(&mut store, ()) {
-                                let msg = e.to_string();
+                                let msg = format!("{e:#}");
                                 if !msg.contains("vm_exited")
                                     && !msg.contains("task_dead")
                                     && !msg.contains("vm_timeout")

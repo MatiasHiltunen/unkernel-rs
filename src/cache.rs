@@ -12,19 +12,19 @@ use wasmtime::error::Context;
 use wasmtime::{Engine, Module, Result, bail, format_err};
 
 /// Pinned upstream `unkernel` release verified with this host ABI.
-pub const DEFAULT_UNKERNEL_VERSION: &str = "0.2.0-261127-3b71fa5";
+pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
 
 /// Expected SHA-256 of `unkernel.wasm` for `DEFAULT_UNKERNEL_VERSION`.
 pub const DEFAULT_BUNDLE_SHA256: &str =
-    "a392c07118118e1ba608197a76be87281f9e8ca3e4d5c9a691c787787b02147d";
+    "a0a4efd7c0d321fab7fb1d287659550586fc7aad0cd41c645fe0e3f090ba12ab";
 
 /// Expected SHA-256 of the unpacked SMP kernel for `DEFAULT_UNKERNEL_VERSION`.
 pub const DEFAULT_SMP_SHA256: &str =
-    "311be402b1d3ab31ebff2a5bac8dc460a89a11da5643a7247b7413ccc4c5ba34";
+    "c161c121f1fad75a4323f94025ef86c2d343e3248d4a9b0ee198150b3e55ceec";
 
 /// Expected SHA-256 of `alpine.erofs` for `DEFAULT_UNKERNEL_VERSION`.
 pub const DEFAULT_ALPINE_SHA256: &str =
-    "2b4d5ce3a4eaec57d772bce26d15647b1fd9fd48d52eeb2563b3a1bd66735115";
+    "b7f5c84d35dbcb999a8b59e57928fc3411e5f153d7cbf8422dd8efee60da15af";
 
 const RELEASE_REPO: &str = "pithings/unkernel";
 
@@ -445,7 +445,7 @@ pub fn prepare_artifacts(
     };
 
     let cwasm_name = format!(
-        "unkernel-smp-{}-wt48-{}-ep{}.cwasm",
+        "unkernel-smp-{}-wt48-mg1-{}-ep{}.cwasm",
         &smp_sha[..12],
         std::env::consts::ARCH,
         if epoch_enabled { 1 } else { 0 }
@@ -465,6 +465,7 @@ pub fn prepare_artifacts(
                         unpack_smp_bundle(&bundle_bytes)?.smp_wasm
                     }
                 };
+                let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&smp_bytes)?;
                 let m = Module::new(engine, &smp_bytes)?;
                 if let Ok(serialized) = m.serialize() {
                     let tmp = cwasm_path.with_extension("tmp");
@@ -483,6 +484,7 @@ pub fn prepare_artifacts(
                 unpack_smp_bundle(&bundle_bytes)?.smp_wasm
             }
         };
+        let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&smp_bytes)?;
         let m = Module::new(engine, &smp_bytes)?;
         if let Ok(serialized) = m.serialize() {
             let tmp = cwasm_path.with_extension("tmp");

@@ -2,7 +2,7 @@
 
 Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) (**Linux 7.x compiled to WebAssembly**) directly on **`wasmtime`** — running natively on **Linux, macOS, and Windows** with **zero Node.js, zero V8, zero JSPI, zero Docker, zero WSL2, and zero `/dev/kvm`**.
 
-> **Status:** Pinned to `unkernel v0.2.0-261127-3b71fa5` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`).
+> **Status:** Pinned to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`, also tested with `x86_64` bundles via `--bundle`).
 
 ## Highlights
 
@@ -269,7 +269,7 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 
 - **Where `unkernel-rs` shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or developer machines for short untrusted agent scripts/tools where **73 MiB RAM**, **~270 ms cold boot**, disposable fake `root`, and triple-layered isolation matter more than raw CPU throughput.
 - **Where other tools win:** Userspace binaries run via `kwemu` software `aarch64` emulation (even with Cranelift JIT, CPU-bound workloads are much slower than native). For heavy compilation builds (`cargo build`, `npm ci`), prefer `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`nono` / Landlock).
-- **Upstream ABI coupling:** `unkernel` (`v0.2.0`) is actively evolving; this crate pins and SHA-256-verifies `v0.2.0-261127-3b71fa5`.
+- **Upstream ABI coupling:** `unkernel` (`v0.3.0`) is actively evolving; this crate pins and SHA-256-verifies `v0.3.0-261130-3ef745b`.
 - **Headless scope:** Display/framebuffer, GPU (`virgl`/Vulkan), audio, and evdev input are intentionally omitted.
 
 ---

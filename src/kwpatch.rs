@@ -614,6 +614,175 @@ pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
     })
 }
 
+/// Ensure every mutable global in a Wasm module is exported so the multi-instance
+/// task scheduler can save and restore per-CPU Wasm globals across `wasm_switch_to`
+/// even when upstream builds strip `--export-all` (unkernel `v0.3.0+`).
+pub fn ensure_mutable_globals_exported(wasm: &[u8]) -> Result<Vec<u8>> {
+    let sections = parse_sections(wasm)?;
+    let mut imported_globals: u32 = 0;
+    let mut mut_globals: Vec<u32> = Vec::new();
+
+    for s in &sections {
+        if s.id == 2 {
+            // Import section: count imported globals (kind == 0x03) so defined
+            // global indices match the Wasm global index space.
+            let mut p = s.payload;
+            let count = read_uleb_slice(wasm, &mut p)?;
+            for _ in 0..count {
+                let mlen = read_uleb_slice(wasm, &mut p)?;
+                p += mlen;
+                let flen = read_uleb_slice(wasm, &mut p)?;
+                p += flen;
+                if p >= s.end {
+                    bail!("truncated import entry");
+                }
+                let kind = wasm[p];
+                p += 1;
+                match kind {
+                    0x00 => {
+                        let _ = read_uleb_u64(wasm, &mut p)?;
+                    }
+                    0x01 => {
+                        p += 1; // reftype
+                        let flags = wasm[p];
+                        p += 1;
+                        let _ = read_uleb_u64(wasm, &mut p)?;
+                        if (flags & 0x01) != 0 {
+                            let _ = read_uleb_u64(wasm, &mut p)?;
+                        }
+                    }
+                    0x02 => {
+                        let flags = wasm[p];
+                        p += 1;
+                        let _ = read_uleb_u64(wasm, &mut p)?;
+                        if (flags & 0x01) != 0 {
+                            let _ = read_uleb_u64(wasm, &mut p)?;
+                        }
+                    }
+                    0x03 => {
+                        p += 1; // valtype
+                        let mutability = wasm[p];
+                        p += 1;
+                        if mutability == 1 {
+                            mut_globals.push(imported_globals);
+                        }
+                        imported_globals += 1;
+                    }
+                    0x04 => {
+                        p += 1; // attribute
+                        let _ = read_uleb_u64(wasm, &mut p)?;
+                    }
+                    other => bail!("unsupported import kind 0x{other:02x}"),
+                }
+            }
+        } else if s.id == 6 {
+            // Global section
+            let mut p = s.payload;
+            let count = read_uleb_slice(wasm, &mut p)?;
+            for i in 0..count {
+                if p + 2 > s.end {
+                    bail!("truncated global entry");
+                }
+                let _valtype = wasm[p];
+                let mutability = wasm[p + 1];
+                p += 2;
+                // Skip constant init expression until 0x0b (end).
+                loop {
+                    if p >= s.end {
+                        bail!("unterminated global init expression");
+                    }
+                    let op = wasm[p];
+                    p += 1;
+                    match op {
+                        0x0b => break,
+                        0x41 | 0x42 | 0xd0 => {
+                            let _ = read_sleb_i128(wasm, &mut p)?;
+                        }
+                        0x43 => p += 4,
+                        0x44 => p += 8,
+                        0x23 | 0xd2 => {
+                            let _ = read_uleb_u64(wasm, &mut p)?;
+                        }
+                        0x6a..=0x6c | 0x7c..=0x7e => {}
+                        other => bail!("unsupported global init opcode 0x{other:02x}"),
+                    }
+                }
+                if mutability == 1 {
+                    mut_globals.push(imported_globals + i as u32);
+                }
+            }
+        }
+    }
+
+    if mut_globals.is_empty() {
+        return Ok(wasm.to_vec());
+    }
+
+    // Check which mutable globals are already exported in section 7.
+    let mut exported_globals = std::collections::HashSet::new();
+    let export_sec = sections.iter().find(|s| s.id == 7).copied();
+    if let Some(es) = export_sec {
+        let mut p = es.payload;
+        let count = read_uleb_slice(wasm, &mut p)?;
+        for _ in 0..count {
+            let nlen = read_uleb_slice(wasm, &mut p)?;
+            p += nlen;
+            if p >= es.end {
+                bail!("truncated export entry");
+            }
+            let kind = wasm[p];
+            p += 1;
+            let idx = read_uleb_u64(wasm, &mut p)? as u32;
+            if kind == 0x03 {
+                exported_globals.insert(idx);
+            }
+        }
+    }
+
+    let missing: Vec<u32> = mut_globals
+        .into_iter()
+        .filter(|idx| !exported_globals.contains(idx))
+        .collect();
+    if missing.is_empty() {
+        return Ok(wasm.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(wasm.len() + missing.len() * 32);
+    out.extend_from_slice(&wasm[0..8]);
+
+    let mut wrote_exports = false;
+    for s in &sections {
+        if s.id == 7 {
+            let mut p = s.payload;
+            let old_count = read_uleb_u64(wasm, &mut p)?;
+            let old_entries = &wasm[p..s.end];
+
+            let mut new_payload = Vec::with_capacity(old_entries.len() + missing.len() * 24 + 8);
+            write_uleb(&mut new_payload, old_count + missing.len() as u64);
+            new_payload.extend_from_slice(old_entries);
+            for idx in &missing {
+                let name = format!("__unkernel_rs_mg_{idx}");
+                write_uleb(&mut new_payload, name.len() as u64);
+                new_payload.extend_from_slice(name.as_bytes());
+                new_payload.push(0x03);
+                write_uleb(&mut new_payload, *idx as u64);
+            }
+
+            out.push(7);
+            write_uleb(&mut out, new_payload.len() as u64);
+            out.extend_from_slice(&new_payload);
+            wrote_exports = true;
+        } else {
+            out.extend_from_slice(&wasm[s.start..s.end]);
+        }
+    }
+
+    if !wrote_exports {
+        bail!("wasm module has no export section");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
