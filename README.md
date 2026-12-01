@@ -31,7 +31,7 @@ with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
     print(res.stdout_text, vm.workspace_diff("/work"))  # host ./repo untouched until commit!
 ```
 
-See [`bindings/python/README.md`](bindings/python/README.md) for full Python examples (counterfactual `snapshot().branch()`, `--vmi-tls` audit streams, and Freeze-on-Ask approval callbacks).
+See [`bindings/python/README.md`](bindings/python/README.md) for full Python examples (SSH & TCP port forwarding via `port_forwards`, counterfactual `snapshot().branch()`, `--vmi-tls` audit streams, and Freeze-on-Ask callbacks).
 
 ## Highlights
 

@@ -25,7 +25,21 @@ with unkernel_rs.Vm() as vm:
     print(vm.active_processes())  # Level-3 SharedMemory VMI
 ```
 
-### 2. Copy-on-Write Workspace & Counterfactual Branching
+### 2. Port Forwarding & SSH Into Your Wasm Linux VM
+
+Forward any host TCP port into the guest with `port_forwards=["127.0.0.1:2222:22"]` — preview web servers (`http://localhost:8000`) or SSH straight into the Wasm Linux VM with real OpenSSH:
+
+```python
+import unkernel_rs
+
+with unkernel_rs.Vm(net=True, port_forwards=["127.0.0.1:2222:22"]) as vm:
+    vm.shell("apk add --no-cache dropbear && mkdir -p /etc/dropbear && dropbear -R -p 22", user="root")
+    input("SSH ready on 127.0.0.1:2222 — press Enter to stop...")
+```
+
+See [`examples/ssh_into_vm.py`](examples/ssh_into_vm.py) for a complete runnable script with automatic ED25519 key setup (~345 ms SSH round-trip, ~33 ms HTTP round-trip).
+
+### 3. Copy-on-Write Workspace & Counterfactual Branching
 
 ```python
 import unkernel_rs
@@ -42,7 +56,7 @@ with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
         branch_a.commit_workspace("/work")  # commit winner, discard loser
 ```
 
-### 3. Zero-MITM Level-3 VMI TLS Inspection & Audit Stream
+### 4. Zero-MITM Level-3 VMI TLS Inspection & Audit Stream
 
 ```python
 import unkernel_rs
@@ -62,7 +76,7 @@ for ev in events:
         print(ev["direction"], ev.get("http_summary"), ev["proc"])
 ```
 
-### 4. Freeze-on-Ask Policy Callback
+### 5. Freeze-on-Ask Policy Callback
 
 ```python
 import unkernel_rs
@@ -80,20 +94,6 @@ with unkernel_rs.Vm(
 ) as vm:
     res = vm.shell("wget -qO- https://example.com | head -n 1")
 ```
-
-### 5. Port Forwarding & SSH Into Your Wasm Linux VM
-
-Forward any host TCP port into the guest with `port_forwards=["127.0.0.1:2222:22"]` — preview web servers (`http://localhost:8000`) or SSH straight into the Wasm Linux VM with real OpenSSH:
-
-```python
-import unkernel_rs
-
-with unkernel_rs.Vm(net=True, port_forwards=["127.0.0.1:2222:22"]) as vm:
-    vm.shell("apk add --no-cache dropbear && mkdir -p /etc/dropbear && dropbear -R -p 22", user="root")
-    input("SSH ready on 127.0.0.1:2222 — press Enter to stop...")
-```
-
-See [`examples/ssh_into_vm.py`](examples/ssh_into_vm.py) for a complete runnable script with automatic ED25519 key setup (~345 ms SSH round-trip, ~33 ms HTTP round-trip).
 
 ## License
 
