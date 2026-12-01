@@ -1,6 +1,7 @@
 # unkernel-rs
 
 [![Crates.io](https://img.shields.io/crates/v/unkernel-rs.svg)](https://crates.io/crates/unkernel-rs)
+[![PyPI](https://img.shields.io/pypi/v/unkernel-rs.svg)](https://pypi.org/project/unkernel-rs/)
 [![Docs.rs](https://docs.rs/unkernel-rs/badge.svg)](https://docs.rs/unkernel-rs)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
 
@@ -16,9 +17,12 @@ cargo install unkernel-rs
 
 # Rust library
 cargo add unkernel-rs
+
+# Python library (Linux x86_64/aarch64, macOS arm64, Windows x64 — Python 3.9+)
+pip install unkernel-rs
 ```
 
-Python bindings (`PyO3` / `abi3-py39`, exposing `Vm`, `VmSnapshot`, CoW branching, `--vmi-tls`, and Freeze-on-Ask callbacks) live in [`bindings/python/`](bindings/python/README.md).
+See [`bindings/python/README.md`](bindings/python/README.md) for Python quickstart examples (`Vm`, `VmSnapshot`, CoW branching, `--vmi-tls`, and Freeze-on-Ask callbacks).
 
 ## Highlights
 
