@@ -1,0 +1,21 @@
+[package]
+name = "unkernel-rs-py"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Python bindings for unkernel-rs (Linux 7.x on WebAssembly via Wasmtime)"
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+serde_json = "1.0"
+unkernel-rs = { path = "../.." }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

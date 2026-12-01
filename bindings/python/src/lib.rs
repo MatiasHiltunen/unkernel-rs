@@ -1,0 +1,830 @@
+//! Python bindings for `unkernel-rs` via PyO3 (`abi3-py39`).
+
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use unkernel_rs::{
+    ApprovalDecision, ApprovalRequest, AuditEvent, BootTimings as RsBootTimings,
+    DEFAULT_UNKERNEL_VERSION, ExecOptions, ExecResult as RsExecResult, MonitorConfig, MountSpec,
+    NetConfig, ProcInfo as RsProcInfo, Vm as RsVm, VmConfig, VmSnapshot as RsVmSnapshot,
+    WorkspaceDiff as RsWorkspaceDiff, default_cache_dir as rs_default_cache_dir, open_audit_file,
+};
+
+fn to_py_err(e: impl std::fmt::Display) -> PyErr {
+    PyRuntimeError::new_err(format!("{e:#}"))
+}
+
+fn parse_decision(s: &str) -> PyResult<ApprovalDecision> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "allow_once" | "allow" => Ok(ApprovalDecision::AllowOnce),
+        "allow_always" => Ok(ApprovalDecision::AllowAlways),
+        "deny_once" | "deny" => Ok(ApprovalDecision::DenyOnce),
+        "deny_always" => Ok(ApprovalDecision::DenyAlways),
+        other => Err(PyValueError::new_err(format!(
+            "invalid approval decision {other:?}; expected allow_once, allow_always, deny_once, or deny_always"
+        ))),
+    }
+}
+
+fn json_str_to_py(py: Python<'_>, json_str: &str) -> PyResult<Py<PyAny>> {
+    let json_mod = py.import("json")?;
+    let obj = json_mod.call_method1("loads", (json_str,))?;
+    Ok(obj.unbind())
+}
+
+fn make_audit_callback(cb: Py<PyAny>) -> unkernel_rs::AuditCallback {
+    let cb = Arc::new(cb);
+    Arc::new(move |ev: AuditEvent| {
+        if let Ok(json_str) = serde_json::to_string(&ev) {
+            Python::with_gil(|py| {
+                if let Ok(dict) = json_str_to_py(py, &json_str) {
+                    let _ = cb.call1(py, (dict,));
+                }
+            });
+        }
+    })
+}
+
+fn make_approval_callback(cb: Py<PyAny>) -> unkernel_rs::ApprovalCallback {
+    let cb = Arc::new(cb);
+    Arc::new(move |req: &ApprovalRequest| -> ApprovalDecision {
+        let json_str = match serde_json::to_string(req) {
+            Ok(s) => s,
+            Err(_) => return ApprovalDecision::DenyOnce,
+        };
+        Python::with_gil(|py| {
+            let Ok(dict) = json_str_to_py(py, &json_str) else {
+                return ApprovalDecision::DenyOnce;
+            };
+            match cb.call1(py, (dict,)) {
+                Ok(res) => {
+                    if let Ok(b) = res.extract::<bool>(py) {
+                        if b {
+                            ApprovalDecision::AllowOnce
+                        } else {
+                            ApprovalDecision::DenyOnce
+                        }
+                    } else if let Ok(s) = res.extract::<String>(py) {
+                        parse_decision(&s).unwrap_or(ApprovalDecision::DenyOnce)
+                    } else {
+                        ApprovalDecision::DenyOnce
+                    }
+                }
+                Err(_) => ApprovalDecision::DenyOnce,
+            }
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_net_config(
+    net: bool,
+    allow_lan: bool,
+    allow_hosts: Option<Vec<String>>,
+    vmi_tls: bool,
+    tls_keylog: Option<String>,
+    mitm_tls: bool,
+    mitm_insecure_upstream: bool,
+) -> PyResult<NetConfig> {
+    let allow_hosts = allow_hosts.unwrap_or_default();
+    let enabled = net || !allow_hosts.is_empty() || allow_lan || vmi_tls || mitm_tls;
+    let tls_keylog_file = if let Some(path) = tls_keylog {
+        let p = PathBuf::from(&path);
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(to_py_err)?;
+        }
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+            .map_err(to_py_err)?;
+        Some(Arc::new(Mutex::new(f)))
+    } else {
+        None
+    };
+    Ok(NetConfig {
+        enabled,
+        allow_lan,
+        allow_hosts,
+        vmi_tls,
+        tls_keylog_file,
+        mitm_tls,
+        mitm_insecure_upstream,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_monitor_config(
+    audit: bool,
+    audit_file: Option<String>,
+    on_audit: Option<Py<PyAny>>,
+    ask_net: bool,
+    ask_fs_write: bool,
+    ask_sensitive_read: bool,
+    freeze_on_ask: bool,
+    on_approval: Option<Py<PyAny>>,
+) -> PyResult<MonitorConfig> {
+    let audit_file = if let Some(path) = audit_file {
+        Some(open_audit_file(&PathBuf::from(path)).map_err(to_py_err)?)
+    } else {
+        None
+    };
+    let audit_callback = on_audit.map(make_audit_callback);
+    let approval_callback = on_approval.map(make_approval_callback);
+    let audit_enabled = audit
+        || audit_file.is_some()
+        || audit_callback.is_some()
+        || ask_net
+        || ask_fs_write
+        || ask_sensitive_read;
+    Ok(MonitorConfig {
+        audit_callback,
+        audit_file,
+        audit_enabled,
+        ask_net,
+        ask_fs_write,
+        ask_sensitive_read,
+        freeze_on_ask,
+        approval_callback,
+    })
+}
+
+/// Captured output and exit status from running a command inside a guest VM.
+#[pyclass(name = "ExecResult")]
+#[derive(Clone)]
+pub struct PyExecResult {
+    inner: RsExecResult,
+}
+
+#[pymethods]
+impl PyExecResult {
+    #[getter]
+    fn stdout<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.stdout)
+    }
+
+    #[getter]
+    fn stderr<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.stderr)
+    }
+
+    #[getter]
+    fn stdout_text(&self) -> String {
+        self.inner.stdout_lossy()
+    }
+
+    #[getter]
+    fn stderr_text(&self) -> String {
+        self.inner.stderr_lossy()
+    }
+
+    #[getter]
+    fn exit_code(&self) -> Option<i32> {
+        self.inner.exit_code
+    }
+
+    #[getter]
+    fn signal(&self) -> Option<i32> {
+        self.inner.signal
+    }
+
+    #[getter]
+    fn pid(&self) -> u32 {
+        self.inner.pid
+    }
+
+    #[getter]
+    fn ok(&self) -> bool {
+        self.inner.exit_code == Some(0) && self.inner.signal.is_none()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ExecResult(exit_code={:?}, signal={:?}, pid={}, stdout_bytes={}, stderr_bytes={})",
+            self.inner.exit_code,
+            self.inner.signal,
+            self.inner.pid,
+            self.inner.stdout.len(),
+            self.inner.stderr.len()
+        )
+    }
+}
+
+/// Summary of staged changes inside a Copy-on-Write (`:cow`) 9P workspace.
+#[pyclass(name = "WorkspaceDiff")]
+#[derive(Clone)]
+pub struct PyWorkspaceDiff {
+    inner: RsWorkspaceDiff,
+}
+
+#[pymethods]
+impl PyWorkspaceDiff {
+    #[getter]
+    fn guest_path(&self) -> &str {
+        &self.inner.guest_path
+    }
+
+    #[getter]
+    fn created(&self) -> Vec<String> {
+        self.inner.created.clone()
+    }
+
+    #[getter]
+    fn modified(&self) -> Vec<String> {
+        self.inner.modified.clone()
+    }
+
+    #[getter]
+    fn deleted(&self) -> Vec<String> {
+        self.inner.deleted.clone()
+    }
+
+    #[getter]
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "WorkspaceDiff(guest_path={:?}, created={}, modified={}, deleted={})",
+            self.inner.guest_path,
+            self.inner.created.len(),
+            self.inner.modified.len(),
+            self.inner.deleted.len()
+        )
+    }
+}
+
+/// Live guest Linux process metadata read directly from Wasm SharedMemory (Level-3 VMI).
+#[pyclass(name = "ProcInfo")]
+#[derive(Clone)]
+pub struct PyProcInfo {
+    inner: RsProcInfo,
+}
+
+#[pymethods]
+impl PyProcInfo {
+    #[getter]
+    fn pid(&self) -> u32 {
+        self.inner.pid
+    }
+
+    #[getter]
+    fn tgid(&self) -> u32 {
+        self.inner.tgid
+    }
+
+    #[getter]
+    fn ppid(&self) -> u32 {
+        self.inner.ppid
+    }
+
+    #[getter]
+    fn comm(&self) -> &str {
+        &self.inner.comm
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ProcInfo(pid={}, ppid={}, comm={:?})",
+            self.inner.pid, self.inner.ppid, self.inner.comm
+        )
+    }
+}
+
+/// Boot and AOT load timing telemetry for a VM.
+#[pyclass(name = "BootTimings")]
+#[derive(Clone)]
+pub struct PyBootTimings {
+    inner: RsBootTimings,
+}
+
+#[pymethods]
+impl PyBootTimings {
+    #[getter]
+    fn module_load_ms(&self) -> u64 {
+        self.inner.module_load_ms
+    }
+
+    #[getter]
+    fn from_cwasm_cache(&self) -> bool {
+        self.inner.from_cwasm_cache
+    }
+
+    #[getter]
+    fn ready_ms(&self) -> u64 {
+        self.inner.ready_ms
+    }
+
+    #[getter]
+    fn total_boot_ms(&self) -> u64 {
+        self.inner.total_boot_ms
+    }
+
+    #[getter]
+    fn peak_rss_mib(&self) -> f64 {
+        self.inner.peak_rss_mib
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BootTimings(total_boot_ms={}, ready_ms={}, from_cwasm_cache={}, peak_rss_mib={:.1})",
+            self.inner.total_boot_ms,
+            self.inner.ready_ms,
+            self.inner.from_cwasm_cache,
+            self.inner.peak_rss_mib
+        )
+    }
+}
+
+/// Forkable in-memory snapshot of a VM's ext4 disk overlay and `:cow` 9P workspaces.
+#[pyclass(name = "VmSnapshot")]
+pub struct PyVmSnapshot {
+    inner: RsVmSnapshot,
+}
+
+#[pymethods]
+impl PyVmSnapshot {
+    /// Boot an independent branch VM from this snapshot, optionally overriding network
+    /// or monitoring/approval policies.
+    #[pyo3(signature = (
+        *,
+        net=None,
+        allow_lan=false,
+        allow_hosts=None,
+        vmi_tls=false,
+        tls_keylog=None,
+        mitm_tls=false,
+        mitm_insecure_upstream=false,
+        audit=false,
+        audit_file=None,
+        on_audit=None,
+        ask_net=false,
+        ask_fs_write=false,
+        ask_sensitive_read=false,
+        freeze_on_ask=false,
+        on_approval=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn branch(
+        &self,
+        py: Python<'_>,
+        net: Option<bool>,
+        allow_lan: bool,
+        allow_hosts: Option<Vec<String>>,
+        vmi_tls: bool,
+        tls_keylog: Option<String>,
+        mitm_tls: bool,
+        mitm_insecure_upstream: bool,
+        audit: bool,
+        audit_file: Option<String>,
+        on_audit: Option<Py<PyAny>>,
+        ask_net: bool,
+        ask_fs_write: bool,
+        ask_sensitive_read: bool,
+        freeze_on_ask: bool,
+        on_approval: Option<Py<PyAny>>,
+    ) -> PyResult<PyVm> {
+        let net_override = if net.is_some()
+            || allow_lan
+            || allow_hosts.is_some()
+            || vmi_tls
+            || tls_keylog.is_some()
+            || mitm_tls
+            || mitm_insecure_upstream
+        {
+            Some(build_net_config(
+                net.unwrap_or(false),
+                allow_lan,
+                allow_hosts,
+                vmi_tls,
+                tls_keylog,
+                mitm_tls,
+                mitm_insecure_upstream,
+            )?)
+        } else {
+            None
+        };
+
+        let monitor_override = if audit
+            || audit_file.is_some()
+            || on_audit.is_some()
+            || ask_net
+            || ask_fs_write
+            || ask_sensitive_read
+            || freeze_on_ask
+            || on_approval.is_some()
+        {
+            Some(build_monitor_config(
+                audit,
+                audit_file,
+                on_audit,
+                ask_net,
+                ask_fs_write,
+                ask_sensitive_read,
+                freeze_on_ask,
+                on_approval,
+            )?)
+        } else {
+            None
+        };
+
+        let snap = self.inner.clone();
+        let vm = py
+            .allow_threads(move || snap.boot_branch(net_override, monitor_override))
+            .map_err(to_py_err)?;
+        Ok(PyVm {
+            inner: Mutex::new(Some(vm)),
+        })
+    }
+}
+
+/// A live disposable Linux 7.x micro-VM running inside Wasmtime.
+#[pyclass(name = "Vm")]
+pub struct PyVm {
+    inner: Mutex<Option<RsVm>>,
+}
+
+impl PyVm {
+    fn with_vm<T>(&self, f: impl FnOnce(&RsVm) -> PyResult<T>) -> PyResult<T> {
+        let guard = self.inner.lock().unwrap();
+        let vm = guard
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("VM has already been shut down"))?;
+        f(vm)
+    }
+}
+
+#[pymethods]
+impl PyVm {
+    /// Boot a new Linux VM inside Wasmtime.
+    ///
+    /// Air-gapped by default (`net=False`). Pass `mounts=["/host/dir:/work:cow"]` for
+    /// Copy-on-Write workspace isolation, or `vmi_tls=True` for zero-MITM TLS inspection.
+    #[new]
+    #[pyo3(signature = (
+        *,
+        memory_mib=128,
+        distro="alpine",
+        distro_file=None,
+        bundle_file=None,
+        cache_dir=None,
+        unkernel_version=None,
+        offline=false,
+        rebuild_cache=false,
+        jit=true,
+        mounts=None,
+        data_disk=None,
+        data_disk_ro=false,
+        data_disk_snapshot=false,
+        net=false,
+        allow_lan=false,
+        allow_hosts=None,
+        vmi_tls=false,
+        tls_keylog=None,
+        mitm_tls=false,
+        mitm_insecure_upstream=false,
+        audit=false,
+        audit_file=None,
+        on_audit=None,
+        ask_net=false,
+        ask_fs_write=false,
+        ask_sensitive_read=false,
+        freeze_on_ask=false,
+        on_approval=None,
+        vm_timeout_ms=None,
+        sandbox=false,
+        require_sandbox=false,
+        forward_console=false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        memory_mib: u32,
+        distro: Option<&str>,
+        distro_file: Option<String>,
+        bundle_file: Option<String>,
+        cache_dir: Option<String>,
+        unkernel_version: Option<String>,
+        offline: bool,
+        rebuild_cache: bool,
+        jit: bool,
+        mounts: Option<Vec<String>>,
+        data_disk: Option<String>,
+        data_disk_ro: bool,
+        data_disk_snapshot: bool,
+        net: bool,
+        allow_lan: bool,
+        allow_hosts: Option<Vec<String>>,
+        vmi_tls: bool,
+        tls_keylog: Option<String>,
+        mitm_tls: bool,
+        mitm_insecure_upstream: bool,
+        audit: bool,
+        audit_file: Option<String>,
+        on_audit: Option<Py<PyAny>>,
+        ask_net: bool,
+        ask_fs_write: bool,
+        ask_sensitive_read: bool,
+        freeze_on_ask: bool,
+        on_approval: Option<Py<PyAny>>,
+        vm_timeout_ms: Option<u64>,
+        sandbox: bool,
+        require_sandbox: bool,
+        forward_console: bool,
+    ) -> PyResult<Self> {
+        let mut parsed_mounts = Vec::new();
+        if let Some(specs) = mounts {
+            for spec in specs {
+                parsed_mounts.push(MountSpec::parse(&spec).map_err(to_py_err)?);
+            }
+        }
+
+        let net_cfg = build_net_config(
+            net,
+            allow_lan,
+            allow_hosts,
+            vmi_tls,
+            tls_keylog,
+            mitm_tls,
+            mitm_insecure_upstream,
+        )?;
+        let monitor_cfg = build_monitor_config(
+            audit,
+            audit_file,
+            on_audit,
+            ask_net,
+            ask_fs_write,
+            ask_sensitive_read,
+            freeze_on_ask,
+            on_approval,
+        )?;
+
+        let distro = match distro {
+            None | Some("none") | Some("") => None,
+            Some(d) => Some(d.to_string()),
+        };
+
+        let cfg = VmConfig {
+            memory_mib,
+            distro,
+            distro_file: distro_file.map(PathBuf::from),
+            bundle_file: bundle_file.map(PathBuf::from),
+            cache_dir: cache_dir.map(PathBuf::from),
+            unkernel_version: unkernel_version
+                .unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
+            offline,
+            rebuild_cache,
+            jit,
+            mounts: parsed_mounts,
+            data_disk: data_disk.map(PathBuf::from),
+            data_disk_ro,
+            data_disk_snapshot,
+            data_disk_snapshot_state: None,
+            workspace_snapshots: Vec::new(),
+            net: net_cfg,
+            switch: None,
+            monitor: monitor_cfg,
+            vm_timeout: vm_timeout_ms.map(Duration::from_millis),
+            sandbox,
+            require_sandbox,
+            forward_console,
+        };
+
+        let vm = py.allow_threads(move || RsVm::boot(cfg)).map_err(to_py_err)?;
+        Ok(Self {
+            inner: Mutex::new(Some(vm)),
+        })
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.shutdown(py);
+    }
+
+    /// Execute a command `[program, *args]` inside the guest VM.
+    #[pyo3(signature = (cmd, *, cwd=None, user=None, env=None, stdin=None, timeout_ms=30_000))]
+    fn exec(
+        &self,
+        py: Python<'_>,
+        cmd: Vec<String>,
+        cwd: Option<String>,
+        user: Option<String>,
+        env: Option<BTreeMap<String, String>>,
+        stdin: Option<Vec<u8>>,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<PyExecResult> {
+        if cmd.is_empty() {
+            return Err(PyValueError::new_err("cmd must be a non-empty list of strings"));
+        }
+        let mut opts = ExecOptions::new(&cmd[0], &cmd[1..]);
+        opts.cwd = cwd;
+        opts.user = user;
+        if let Some(e) = env {
+            opts.env = e;
+        }
+        opts.stdin = stdin;
+        opts.timeout_ms = timeout_ms;
+
+        let res = py.allow_threads(|| self.with_vm(|vm| vm.exec(&opts).map_err(to_py_err)))?;
+        Ok(PyExecResult { inner: res })
+    }
+
+    /// Convenience helper to execute a shell command via `sh -c <command>`.
+    #[pyo3(signature = (command, *, cwd=None, user=None, env=None, stdin=None, timeout_ms=30_000))]
+    fn shell(
+        &self,
+        py: Python<'_>,
+        command: String,
+        cwd: Option<String>,
+        user: Option<String>,
+        env: Option<BTreeMap<String, String>>,
+        stdin: Option<Vec<u8>>,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<PyExecResult> {
+        self.exec(
+            py,
+            vec!["sh".to_string(), "-c".to_string(), command],
+            cwd,
+            user,
+            env,
+            stdin,
+            timeout_ms,
+        )
+    }
+
+    /// Mount a host directory into the running guest via 9P.
+    #[pyo3(signature = (host_path, guest_path, *, read_only=false))]
+    fn mount(&self, py: Python<'_>, host_path: String, guest_path: String, read_only: bool) -> PyResult<()> {
+        let hp = PathBuf::from(host_path);
+        py.allow_threads(|| {
+            self.with_vm(|vm| vm.mount(&hp, &guest_path, read_only).map_err(to_py_err))
+        })
+    }
+
+    /// Mount a host directory into the running guest with Copy-on-Write isolation.
+    fn mount_cow(&self, py: Python<'_>, host_path: String, guest_path: String) -> PyResult<()> {
+        let hp = PathBuf::from(host_path);
+        py.allow_threads(|| self.with_vm(|vm| vm.mount_cow(&hp, &guest_path).map_err(to_py_err)))
+    }
+
+    /// Capture a forkable in-memory snapshot of the VM's ext4 disk overlay and `:cow` workspaces.
+    fn snapshot(&self, py: Python<'_>) -> PyResult<PyVmSnapshot> {
+        let snap = py.allow_threads(|| self.with_vm(|vm| vm.snapshot().map_err(to_py_err)))?;
+        Ok(PyVmSnapshot { inner: snap })
+    }
+
+    /// Inspect staged changes on a `:cow` mounted workspace.
+    fn workspace_diff(&self, guest_path: &str) -> PyResult<PyWorkspaceDiff> {
+        self.with_vm(|vm| {
+            let d = vm.workspace_diff(guest_path).map_err(to_py_err)?;
+            Ok(PyWorkspaceDiff { inner: d })
+        })
+    }
+
+    /// Inspect staged changes across all `:cow` mounted workspaces.
+    fn diff_all_workspaces(&self) -> PyResult<Vec<PyWorkspaceDiff>> {
+        self.with_vm(|vm| {
+            Ok(vm
+                .diff_all_workspaces()
+                .into_iter()
+                .map(|inner| PyWorkspaceDiff { inner })
+                .collect())
+        })
+    }
+
+    /// Read a staged file from a `:cow` workspace without committing it to the host.
+    fn read_workspace_file<'py>(
+        &self,
+        py: Python<'py>,
+        guest_path: &str,
+        rel_path: &str,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let data = self.with_vm(|vm| {
+            vm.read_workspace_file(guest_path, rel_path)
+                .map_err(to_py_err)
+        })?;
+        Ok(data.map(|b| PyBytes::new(py, &b)))
+    }
+
+    /// Commit all staged `:cow` changes back to the host directory.
+    fn commit_workspace(&self, py: Python<'_>, guest_path: String) -> PyResult<PyWorkspaceDiff> {
+        let d = py.allow_threads(|| {
+            self.with_vm(|vm| vm.commit_workspace(&guest_path).map_err(to_py_err))
+        })?;
+        Ok(PyWorkspaceDiff { inner: d })
+    }
+
+    /// Discard all staged `:cow` changes on a workspace.
+    fn discard_workspace(&self, guest_path: &str) -> PyResult<()> {
+        self.with_vm(|vm| vm.discard_workspace(guest_path).map_err(to_py_err))
+    }
+
+    /// Return all active guest Linux processes tracked via Level-3 SharedMemory VMI.
+    fn active_processes(&self) -> PyResult<Vec<PyProcInfo>> {
+        self.with_vm(|vm| {
+            Ok(vm
+                .active_processes()
+                .into_iter()
+                .map(|inner| PyProcInfo { inner })
+                .collect())
+        })
+    }
+
+    /// Return the currently scheduled guest Linux process via VMI.
+    fn current_process(&self) -> PyResult<Option<PyProcInfo>> {
+        self.with_vm(|vm| Ok(vm.current_process().map(|inner| PyProcInfo { inner })))
+    }
+
+    /// Freeze the entire guest Linux VM and its monotonic clock.
+    fn pause(&self) -> PyResult<bool> {
+        self.with_vm(|vm| Ok(vm.pause()))
+    }
+
+    /// Resume a paused guest VM, returning total paused milliseconds if it was paused.
+    fn resume(&self) -> PyResult<Option<u64>> {
+        self.with_vm(|vm| Ok(vm.resume()))
+    }
+
+    #[getter]
+    fn is_paused(&self) -> PyResult<bool> {
+        self.with_vm(|vm| Ok(vm.is_paused()))
+    }
+
+    /// Return any pending approval requests as dicts (for async/manual Freeze-on-Ask control).
+    fn pending_approvals(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let reqs = self.with_vm(|vm| Ok(vm.pending_approvals()))?;
+        let mut out = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            let s = serde_json::to_string(&r).map_err(to_py_err)?;
+            out.push(json_str_to_py(py, &s)?);
+        }
+        Ok(out)
+    }
+
+    /// Resolve a pending approval request (`"allow_once"`, `"allow_always"`, `"deny_once"`, `"deny_always"`).
+    fn resolve_approval(&self, approval_id: u64, decision: &str) -> PyResult<bool> {
+        let dec = parse_decision(decision)?;
+        self.with_vm(|vm| Ok(vm.resolve_approval(approval_id, dec)))
+    }
+
+    #[getter]
+    fn timings(&self) -> PyResult<PyBootTimings> {
+        self.with_vm(|vm| Ok(PyBootTimings { inner: vm.timings() }))
+    }
+
+    #[getter]
+    fn mitm_ca_pem(&self) -> PyResult<Option<String>> {
+        self.with_vm(|vm| Ok(vm.mitm_ca_pem().map(str::to_string)))
+    }
+
+    #[getter]
+    fn timed_out(&self) -> PyResult<bool> {
+        self.with_vm(|vm| Ok(vm.timed_out()))
+    }
+
+    /// Cleanly shut down the guest VM and release all resources.
+    fn shutdown(&self, py: Python<'_>) {
+        let vm = self.inner.lock().unwrap().take();
+        if let Some(vm) = vm {
+            py.allow_threads(move || {
+                vm.shutdown();
+            });
+        }
+    }
+}
+
+/// Return the default local cache directory for `unkernel.wasm`, `.cwasm`, and distro images.
+#[pyfunction]
+fn default_cache_dir() -> String {
+    rs_default_cache_dir().to_string_lossy().into_owned()
+}
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("DEFAULT_UNKERNEL_VERSION", DEFAULT_UNKERNEL_VERSION)?;
+    m.add_function(wrap_pyfunction!(default_cache_dir, m)?)?;
+    m.add_class::<PyVm>()?;
+    m.add_class::<PyVmSnapshot>()?;
+    m.add_class::<PyExecResult>()?;
+    m.add_class::<PyWorkspaceDiff>()?;
+    m.add_class::<PyProcInfo>()?;
+    m.add_class::<PyBootTimings>()?;
+    Ok(())
+}

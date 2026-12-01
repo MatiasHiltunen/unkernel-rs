@@ -1,0 +1,40 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "unkernel-rs"
+version = "0.5.0"
+description = "Embeddable Linux 7.x micro-VM sandbox on WebAssembly (Wasmtime) — zero Docker, zero KVM, zero root, with CoW branching, Freeze-on-Ask, and Level-3 VMI TLS inspection"
+readme = "README.md"
+license = { text = "MIT OR Apache-2.0" }
+authors = [{ name = "Nils Jannasch" }]
+requires-python = ">=3.9"
+keywords = ["wasm", "wasmtime", "linux", "sandbox", "unkernel", "ai-agents", "vmi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Security",
+    "Topic :: System :: Emulators",
+]
+
+[project.urls]
+Homepage = "https://github.com/NJannasch/unkernel-rs"
+Repository = "https://github.com/NJannasch/unkernel-rs"
+Issues = "https://github.com/NJannasch/unkernel-rs/issues"
+
+[tool.maturin]
+python-source = "python"
+module-name = "unkernel_rs._native"
+manifest-path = "Cargo.toml"
+bindings = "pyo3"
+strip = true

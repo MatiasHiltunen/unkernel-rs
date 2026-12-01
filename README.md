@@ -1,8 +1,24 @@
 # unkernel-rs
 
-Native Rust library and CLI hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) (**Linux 7.x compiled to WebAssembly**) directly on **`wasmtime`** — running natively on **Linux, macOS, and Windows** with **zero Node.js, zero V8, zero JSPI, zero Docker, zero WSL2, and zero `/dev/kvm`**.
+[![Crates.io](https://img.shields.io/crates/v/unkernel-rs.svg)](https://crates.io/crates/unkernel-rs)
+[![Docs.rs](https://docs.rs/unkernel-rs/badge.svg)](https://docs.rs/unkernel-rs)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
+
+Native Rust library, CLI, and Python bindings hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) (**Linux 7.x compiled to WebAssembly**) directly on **`wasmtime`** — running natively on **Linux, macOS, and Windows** with **zero Node.js, zero V8, zero JSPI, zero Docker, zero WSL2, and zero `/dev/kvm`**.
 
 > **Status:** Pinned to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`, also tested with `x86_64` bundles via `--bundle`).
+
+### Install
+
+```bash
+# CLI from crates.io
+cargo install unkernel-rs
+
+# Rust library
+cargo add unkernel-rs
+```
+
+Python bindings (`PyO3` / `abi3-py39`, exposing `Vm`, `VmSnapshot`, CoW branching, `--vmi-tls`, and Freeze-on-Ask callbacks) live in [`bindings/python/`](bindings/python/README.md).
 
 ## Highlights
 
@@ -27,7 +43,7 @@ Upstream `unkernel` relies on V8/Node's experimental WebAssembly JSPI (`WebAssem
 
 1. **`env.memory` is `shared`** (`flags=0x3`) — maps directly to stable `wasmtime::SharedMemory`.
 2. **0 active data segments, 38 passive data segments**, initialized once atomically via `__wasm_init_memory` / `__wasm_init_memory_flag` — instantiating additional `wasmtime::Instance`s on the same `SharedMemory` never overwrites kernel `.data`.
-3. **Only 5 mutable globals** (all exported by name): `__stack_pointer`, `__tls_base`, `current`, `kw_irq_flags`, and `kw_irq_word`.
+3. **Per-CPU mutable globals** (such as `__stack_pointer`, `__tls_base`, `current`, `kw_irq_flags`, and `kw_irq_word`) are automatically re-exported before AOT compilation (`ensure_mutable_globals_exported`) and saved/restored across `wasm_switch_to`.
 
 ```text
 +-----------------------------------------------------------------------+

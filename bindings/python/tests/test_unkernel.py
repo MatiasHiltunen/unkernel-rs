@@ -1,0 +1,89 @@
+import tempfile
+from pathlib import Path
+
+import unkernel_rs
+
+
+def test_exec_shell_env_stdin_and_vmi():
+    with unkernel_rs.Vm() as vm:
+        res = vm.exec(["uname", "-a"])
+        assert res.ok
+        assert res.exit_code == 0
+        assert "Linux unkernel" in res.stdout_text
+
+        res2 = vm.shell(
+            'echo "$GREETING:$(cat)"',
+            env={"GREETING": "hello"},
+            stdin=b"world",
+        )
+        assert res2.ok
+        assert res2.stdout_text.strip() == "hello:world"
+
+        procs = vm.active_processes()
+        assert len(procs) >= 1
+        assert vm.timings.total_boot_ms > 0
+
+
+def test_cow_workspace_snapshot_and_counterfactual_branching():
+    with tempfile.TemporaryDirectory() as tmp:
+        host_dir = Path(tmp)
+        (host_dir / "base.txt").write_text("initial\n")
+
+        with unkernel_rs.Vm(mounts=[f"{host_dir}:/work:cow"]) as vm:
+            r = vm.shell("echo step1 > /work/step.txt")
+            assert r.ok
+            snap = vm.snapshot()
+
+            # Host is still untouched because of :cow
+            assert not (host_dir / "step.txt").exists()
+
+            with snap.branch() as branch_a, snap.branch() as branch_b:
+                assert branch_a.shell("echo fix_a >> /work/step.txt").ok
+                assert branch_b.shell("echo fix_b >> /work/step.txt").ok
+
+                diff_a = branch_a.workspace_diff("/work")
+                assert "step.txt" in diff_a.created
+                assert branch_a.read_workspace_file("/work", "step.txt") == b"step1\nfix_a\n"
+                assert branch_b.read_workspace_file("/work", "step.txt") == b"step1\nfix_b\n"
+
+                # Commit only branch_a
+                branch_a.commit_workspace("/work")
+
+        assert (host_dir / "step.txt").read_text() == "step1\nfix_a\n"
+
+
+def test_vmi_tls_and_python_audit_callback():
+    events = []
+    with unkernel_rs.Vm(
+        net=True,
+        allow_hosts=["example.com"],
+        vmi_tls=True,
+        on_audit=events.append,
+    ) as vm:
+        res = vm.shell("wget -qO- https://example.com | head -n 5")
+        assert res.ok
+        assert "Example Domain" in res.stdout_text
+
+    decrypted = [e for e in events if e.get("event") == "net.tls_decrypted"]
+    assert any(e.get("method") == "vmi" and e.get("direction") == "tx" for e in decrypted)
+    assert any(e.get("method") == "vmi" and e.get("direction") == "rx" for e in decrypted)
+
+
+def test_freeze_on_ask_approval_callback():
+    seen_requests = []
+
+    def decide(req):
+        seen_requests.append(req)
+        return "deny_once"
+
+    with unkernel_rs.Vm(
+        net=True,
+        allow_hosts=["example.com"],
+        ask_net=True,
+        freeze_on_ask=True,
+        on_approval=decide,
+    ) as vm:
+        res = vm.shell("wget -T 5 -qO- https://example.com")
+        assert not res.ok
+
+    assert any(r.get("kind") == "net_connect" for r in seen_requests)

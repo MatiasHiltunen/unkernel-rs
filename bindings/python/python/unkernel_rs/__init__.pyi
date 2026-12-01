@@ -1,0 +1,164 @@
+from typing import Any, Callable, Optional, Sequence, Union
+
+DEFAULT_UNKERNEL_VERSION: str
+
+def default_cache_dir() -> str: ...
+
+class ExecResult:
+    @property
+    def stdout(self) -> bytes: ...
+    @property
+    def stderr(self) -> bytes: ...
+    @property
+    def stdout_text(self) -> str: ...
+    @property
+    def stderr_text(self) -> str: ...
+    @property
+    def exit_code(self) -> Optional[int]: ...
+    @property
+    def signal(self) -> Optional[int]: ...
+    @property
+    def pid(self) -> int: ...
+    @property
+    def ok(self) -> bool: ...
+
+class WorkspaceDiff:
+    @property
+    def guest_path(self) -> str: ...
+    @property
+    def created(self) -> list[str]: ...
+    @property
+    def modified(self) -> list[str]: ...
+    @property
+    def deleted(self) -> list[str]: ...
+    @property
+    def is_empty(self) -> bool: ...
+
+class ProcInfo:
+    @property
+    def pid(self) -> int: ...
+    @property
+    def tgid(self) -> int: ...
+    @property
+    def ppid(self) -> int: ...
+    @property
+    def comm(self) -> str: ...
+
+class BootTimings:
+    @property
+    def module_load_ms(self) -> int: ...
+    @property
+    def from_cwasm_cache(self) -> bool: ...
+    @property
+    def ready_ms(self) -> int: ...
+    @property
+    def total_boot_ms(self) -> int: ...
+    @property
+    def peak_rss_mib(self) -> float: ...
+
+AuditCallback = Callable[[dict[str, Any]], Any]
+ApprovalCallback = Callable[[dict[str, Any]], Union[str, bool]]
+
+class VmSnapshot:
+    def branch(
+        self,
+        *,
+        net: Optional[bool] = None,
+        allow_lan: bool = False,
+        allow_hosts: Optional[Sequence[str]] = None,
+        vmi_tls: bool = False,
+        tls_keylog: Optional[str] = None,
+        mitm_tls: bool = False,
+        mitm_insecure_upstream: bool = False,
+        audit: bool = False,
+        audit_file: Optional[str] = None,
+        on_audit: Optional[AuditCallback] = None,
+        ask_net: bool = False,
+        ask_fs_write: bool = False,
+        ask_sensitive_read: bool = False,
+        freeze_on_ask: bool = False,
+        on_approval: Optional[ApprovalCallback] = None,
+    ) -> "Vm": ...
+
+class Vm:
+    def __init__(
+        self,
+        *,
+        memory_mib: int = 128,
+        distro: Optional[str] = "alpine",
+        distro_file: Optional[str] = None,
+        bundle_file: Optional[str] = None,
+        cache_dir: Optional[str] = None,
+        unkernel_version: Optional[str] = None,
+        offline: bool = False,
+        rebuild_cache: bool = False,
+        jit: bool = True,
+        mounts: Optional[Sequence[str]] = None,
+        data_disk: Optional[str] = None,
+        data_disk_ro: bool = False,
+        data_disk_snapshot: bool = False,
+        net: bool = False,
+        allow_lan: bool = False,
+        allow_hosts: Optional[Sequence[str]] = None,
+        vmi_tls: bool = False,
+        tls_keylog: Optional[str] = None,
+        mitm_tls: bool = False,
+        mitm_insecure_upstream: bool = False,
+        audit: bool = False,
+        audit_file: Optional[str] = None,
+        on_audit: Optional[AuditCallback] = None,
+        ask_net: bool = False,
+        ask_fs_write: bool = False,
+        ask_sensitive_read: bool = False,
+        freeze_on_ask: bool = False,
+        on_approval: Optional[ApprovalCallback] = None,
+        vm_timeout_ms: Optional[int] = None,
+        sandbox: bool = False,
+        require_sandbox: bool = False,
+        forward_console: bool = False,
+    ) -> None: ...
+    def __enter__(self) -> "Vm": ...
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None: ...
+    def exec(
+        self,
+        cmd: Sequence[str],
+        *,
+        cwd: Optional[str] = None,
+        user: Optional[str] = None,
+        env: Optional[dict[str, str]] = None,
+        stdin: Optional[bytes] = None,
+        timeout_ms: Optional[int] = 30_000,
+    ) -> ExecResult: ...
+    def shell(
+        self,
+        command: str,
+        *,
+        cwd: Optional[str] = None,
+        user: Optional[str] = None,
+        env: Optional[dict[str, str]] = None,
+        stdin: Optional[bytes] = None,
+        timeout_ms: Optional[int] = 30_000,
+    ) -> ExecResult: ...
+    def mount(self, host_path: str, guest_path: str, *, read_only: bool = False) -> None: ...
+    def mount_cow(self, host_path: str, guest_path: str) -> None: ...
+    def snapshot(self) -> VmSnapshot: ...
+    def workspace_diff(self, guest_path: str) -> WorkspaceDiff: ...
+    def diff_all_workspaces(self) -> list[WorkspaceDiff]: ...
+    def read_workspace_file(self, guest_path: str, rel_path: str) -> Optional[bytes]: ...
+    def commit_workspace(self, guest_path: str) -> WorkspaceDiff: ...
+    def discard_workspace(self, guest_path: str) -> None: ...
+    def active_processes(self) -> list[ProcInfo]: ...
+    def current_process(self) -> Optional[ProcInfo]: ...
+    def pause(self) -> bool: ...
+    def resume(self) -> Optional[int]: ...
+    @property
+    def is_paused(self) -> bool: ...
+    def pending_approvals(self) -> list[dict[str, Any]]: ...
+    def resolve_approval(self, approval_id: int, decision: str) -> bool: ...
+    @property
+    def timings(self) -> BootTimings: ...
+    @property
+    def mitm_ca_pem(self) -> Optional[str]: ...
+    @property
+    def timed_out(self) -> bool: ...
+    def shutdown(self) -> None: ...
