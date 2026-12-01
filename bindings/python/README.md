@@ -37,8 +37,8 @@ with unkernel_rs.Vm(net=True, port_forwards=["127.0.0.1:2222:22"]) as vm:
     input("SSH ready on 127.0.0.1:2222 — press Enter to stop...")
 ```
 
-- **SSH example:** [`examples/ssh_into_vm.py`](examples/ssh_into_vm.py) (automatic ED25519 key setup, ~345 ms SSH round-trip, ~33 ms HTTP round-trip).
-- **Remote Desktop (VNC) example:** [`examples/desktop_vnc.py`](examples/desktop_vnc.py) (Xvfb + Fluxbox + `xterm` + `x11vnc` on `vnc://127.0.0.1:5900`, persisted on a 4 GiB sparse `ext4` disk so subsequent boots take ~3–5s).
+- **SSH example:** [`examples/ssh_into_vm.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/ssh_into_vm.py) (automatic ED25519 key setup, ~345 ms SSH round-trip, ~33 ms HTTP round-trip).
+- **Remote Desktop (VNC) example:** [`examples/desktop_vnc.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/desktop_vnc.py) (Xvfb + Fluxbox + `xterm` + `x11vnc` on `vnc://127.0.0.1:5900`, persisted on a 4 GiB sparse `ext4` disk so subsequent boots take ~3–5s).
 
 ### 3. Copy-on-Write Workspace & Counterfactual Branching
 

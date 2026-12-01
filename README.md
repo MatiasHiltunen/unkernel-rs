@@ -5,7 +5,9 @@
 [![Docs.rs](https://docs.rs/unkernel-rs/badge.svg)](https://docs.rs/unkernel-rs)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
 
-Native Rust library, CLI, and Python bindings hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) (**Linux 7.x compiled to WebAssembly**) directly on **`wasmtime`** — running natively on **Linux, macOS, and Windows** with **zero Node.js, zero V8, zero JSPI, zero Docker, zero WSL2, and zero `/dev/kvm`**.
+**Embeddable Linux 7.x micro-VMs for Rust, Python, CLI, and AI Agents (MCP)** — hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) directly on **`wasmtime`** across **Linux, macOS, and Windows** with **zero Docker, zero KVM, zero Node.js, zero WSL2, and zero root**.
+
+Boot disposable Linux VMs in ~185 ms (~51 MiB RSS), forward TCP ports (HTTP, SSH, VNC desktop), fork counterfactual Copy-on-Write branches, freeze the entire guest kernel + clock for interactive approvals, and decrypt guest HTTPS from `SharedMemory` with zero MITM CA certificates.
 
 > **Status:** Pinned to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`, also tested with `x86_64` bundles via `--bundle`).
 
