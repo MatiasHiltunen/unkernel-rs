@@ -598,10 +598,13 @@ pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
         base_kernel.extend_from_slice(&bundle[s.start..s.end]);
     }
 
-    let patch = smp_patch.ok_or_else(|| {
-        format_err!("bundle is missing custom section 'unkernel.kernel.smp.kwpatch'")
-    })?;
-    let mut smp_wasm = apply_kernel_patch(&base_kernel, patch, true)?;
+    let mut smp_wasm = if let Some(patch) = smp_patch {
+        apply_kernel_patch(&base_kernel, patch, true)?
+    } else {
+        // Standalone pre-built SMP kernel (e.g., freebsd-mp.wasm, openbsd-mp.wasm,
+        // netbsd-mp.wasm) that does not wrap an unkernel.kernel.smp.kwpatch delta.
+        base_kernel
+    };
     for sec in extra_sections {
         smp_wasm.extend_from_slice(sec);
     }

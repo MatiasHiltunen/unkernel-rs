@@ -69,7 +69,7 @@ const IRQ_NET_BIT: u32 = 1 << 2;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
 
 /// Specification for mounting a host directory into the guest via 9P2000.L over vsock.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct MountSpec {
     pub host_path: PathBuf,
     pub guest_path: String,
@@ -209,6 +209,23 @@ impl std::fmt::Debug for VmSnapshot {
     }
 }
 
+const SNAPSHOT_MAGIC: &[u8; 6] = b"UKSP1\0";
+
+#[derive(Serialize, serde::Deserialize)]
+struct PortableVmSnapshot {
+    memory_mib: u32,
+    distro: Option<String>,
+    distro_file: Option<PathBuf>,
+    bundle_file: Option<PathBuf>,
+    unkernel_version: String,
+    mounts: Vec<MountSpec>,
+    data_disk: Option<PathBuf>,
+    data_disk_ro: bool,
+    data_disk_snapshot: bool,
+    disk: Option<DiskSnapshot>,
+    workspaces: Vec<WorkspaceSnapshot>,
+}
+
 impl VmSnapshot {
     /// Boot an independent branch VM from this snapshot, optionally overriding network or
     /// host monitoring/approval policies (e.g., to compare agent behavior when a sensitive read
@@ -219,6 +236,71 @@ impl VmSnapshot {
         monitor: Option<MonitorConfig>,
     ) -> Result<Vm> {
         Vm::branch_from_snapshot(self, net, monitor)
+    }
+
+    /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk so it can be
+    /// reloaded and branched in a later process or shared across machines.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let portable = PortableVmSnapshot {
+            memory_mib: self.base_config.memory_mib,
+            distro: self.base_config.distro.clone(),
+            distro_file: self.base_config.distro_file.clone(),
+            bundle_file: self.base_config.bundle_file.clone(),
+            unkernel_version: self.base_config.unkernel_version.clone(),
+            mounts: self.base_config.mounts.clone(),
+            data_disk: self.base_config.data_disk.clone(),
+            data_disk_ro: self.base_config.data_disk_ro,
+            data_disk_snapshot: self.base_config.data_disk_snapshot,
+            disk: self.disk.clone(),
+            workspaces: self.workspaces.clone(),
+        };
+        let mut out = Vec::from(*SNAPSHOT_MAGIC);
+        let mut enc = GzEncoder::new(&mut out, Compression::fast());
+        serde_json::to_writer(&mut enc, &portable)?;
+        enc.finish()?;
+
+        let tmp = path.with_extension("uksnap.tmp");
+        std::fs::write(&tmp, &out)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Load a portable `.uksnap` file previously created by [`VmSnapshot::save`].
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        use flate2::read::GzDecoder;
+
+        let raw = std::fs::read(path.as_ref())?;
+        if raw.len() < SNAPSHOT_MAGIC.len() || &raw[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC {
+            bail!("invalid snapshot file (missing UKSP1 magic header)");
+        }
+        let dec = GzDecoder::new(&raw[SNAPSHOT_MAGIC.len()..]);
+        let portable: PortableVmSnapshot = serde_json::from_reader(dec)?;
+        let base_config = VmConfig {
+            memory_mib: portable.memory_mib,
+            distro: portable.distro,
+            distro_file: portable.distro_file,
+            bundle_file: portable.bundle_file,
+            unkernel_version: portable.unkernel_version,
+            mounts: portable.mounts,
+            data_disk: portable.data_disk,
+            data_disk_ro: portable.data_disk_ro,
+            data_disk_snapshot: portable.data_disk_snapshot,
+            ..VmConfig::default()
+        };
+        Ok(Self {
+            base_config,
+            disk: portable.disk,
+            workspaces: portable.workspaces,
+        })
     }
 }
 

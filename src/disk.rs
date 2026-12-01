@@ -2,6 +2,7 @@
 //! overlay disk) and native `KWSPARS1` (optional gzip) sparse disk template unpacker.
 
 use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -202,6 +203,13 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
     Ok(size)
 }
 
+#[derive(Serialize, Deserialize)]
+struct PortableDiskSnapshot {
+    base_path: PathBuf,
+    size: u64,
+    dirty_blocks: Vec<(u64, Vec<u8>)>,
+}
+
 /// Cloneable in-memory snapshot of a block device's 4 KiB COW overlay anchored to `base_path`.
 /// Allows branching multiple independent VMs from an exact ext4 rootfs state in < 1 ms.
 #[derive(Clone)]
@@ -209,6 +217,51 @@ pub struct DiskSnapshot {
     pub base_path: PathBuf,
     pub size: u64,
     dirty_blocks: HashMap<u64, Box<[u8; COW_BLOCK_SIZE]>>,
+}
+
+impl Serialize for DiskSnapshot {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut dirty: Vec<(u64, Vec<u8>)> = self
+            .dirty_blocks
+            .iter()
+            .map(|(&idx, blk)| (idx, blk.as_slice().to_vec()))
+            .collect();
+        dirty.sort_by_key(|(idx, _)| *idx);
+        PortableDiskSnapshot {
+            base_path: self.base_path.clone(),
+            size: self.size,
+            dirty_blocks: dirty,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for DiskSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let p = PortableDiskSnapshot::deserialize(deserializer)?;
+        let mut dirty_blocks = HashMap::with_capacity(p.dirty_blocks.len());
+        for (idx, bytes) in p.dirty_blocks {
+            if bytes.len() != COW_BLOCK_SIZE {
+                return Err(serde::de::Error::custom(format!(
+                    "invalid COW block size {} (expected {COW_BLOCK_SIZE})",
+                    bytes.len()
+                )));
+            }
+            let mut arr = Box::new([0u8; COW_BLOCK_SIZE]);
+            arr.copy_from_slice(&bytes);
+            dirty_blocks.insert(idx, arr);
+        }
+        Ok(Self {
+            base_path: p.base_path,
+            size: p.size,
+            dirty_blocks,
+        })
+    }
 }
 
 impl std::fmt::Debug for DiskSnapshot {

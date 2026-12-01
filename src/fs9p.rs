@@ -105,7 +105,7 @@ impl WorkspaceDiff {
 }
 
 /// Cloneable in-memory snapshot of a `:cow` 9P workspace overlay anchored to `host_root`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
     pub host_root: PathBuf,
     pub guest_path: String,
@@ -118,7 +118,7 @@ impl WorkspaceSnapshot {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 enum CowEntry {
     File {
         data: Vec<u8>,
@@ -136,7 +136,7 @@ enum CowEntry {
     Whiteout,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CowLayer {
     entries: BTreeMap<String, CowEntry>,
     opaque_dirs: HashSet<String>,

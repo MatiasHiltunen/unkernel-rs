@@ -137,3 +137,25 @@ def test_mcp_stdio_cli_roundtrip():
     assert body["ok"] is True
     assert "MCP_PY_OK" in body["stdout"]
     assert "Linux" in body["stdout"]
+
+
+def test_portable_snapshot_save_load_and_branch():
+    with tempfile.TemporaryDirectory() as tmp:
+        host_dir = Path(tmp) / "work"
+        host_dir.mkdir()
+        (host_dir / "seed.txt").write_text("seed\n")
+        snap_file = Path(tmp) / "checkpoint.uksnap"
+
+        with unkernel_rs.Vm(mounts=[f"{host_dir}:/work:cow"]) as vm:
+            assert vm.shell("echo portable_state > /work/saved.txt").ok
+            snap = vm.snapshot()
+            snap.save(str(snap_file))
+
+        assert snap_file.exists() and snap_file.stat().st_size > 0
+        assert not (host_dir / "saved.txt").exists()
+
+        reloaded = unkernel_rs.VmSnapshot.load(str(snap_file))
+        with reloaded.branch() as branch:
+            r = branch.shell("cat /work/saved.txt")
+            assert r.ok
+            assert r.stdout_text.strip() == "portable_state"

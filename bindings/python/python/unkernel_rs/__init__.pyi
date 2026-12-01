@@ -85,6 +85,9 @@ AuditCallback = Callable[[dict[str, Any]], Any]
 ApprovalCallback = Callable[[dict[str, Any]], Union[str, bool]]
 
 class VmSnapshot:
+    def save(self, path: str) -> None: ...
+    @staticmethod
+    def load(path: str) -> "VmSnapshot": ...
     def branch(
         self,
         *,

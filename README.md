@@ -9,7 +9,7 @@
 
 Boot disposable Linux VMs in ~185 ms (~51 MiB RSS), forward TCP ports (HTTP, SSH, VNC desktop), fork counterfactual Copy-on-Write branches, freeze the entire guest kernel + clock for interactive approvals, and decrypt guest HTTPS from `SharedMemory` with zero MITM CA certificates.
 
-> **Status:** Pinned to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`, also tested with `x86_64` bundles via `--bundle`).
+> **Status:** Pinned to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`). Also verified via `--bundle` with **Linux `x86_64`** (`@JeremySu0818`), **Linux + OpenZFS**, **FreeBSD 16.0-CURRENT**, and **OpenBSD 8.0-current** (`tsirysndr/unkernel-assets`).
 
 ### Install
 
@@ -37,7 +37,7 @@ See [`bindings/python/README.md`](bindings/python/README.md) for full Python exa
 
 ### MCP Server (Claude Desktop, Claude Code, Cursor, Antigravity, OpenCode)
 
-Expose a sandboxed Linux 7.x micro-VM directly to any MCP client with **8 built-in tools** (`vm_exec`, `vm_snapshot`, `vm_branch_exec`, `vm_diff`, `vm_read_file`, `vm_commit`, `vm_discard`, `vm_inspect`):
+Expose a sandboxed Linux 7.x micro-VM directly to any MCP client with **10 built-in tools** (`vm_exec`, `vm_snapshot`, `vm_save_snapshot`, `vm_load_snapshot`, `vm_branch_exec`, `vm_diff`, `vm_read_file`, `vm_commit`, `vm_discard`, `vm_inspect`):
 
 ```json
 {

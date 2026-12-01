@@ -40,7 +40,7 @@ with unkernel_rs.Vm(net=True, port_forwards=["127.0.0.1:2222:22"]) as vm:
 - **SSH example:** [`examples/ssh_into_vm.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/ssh_into_vm.py) (automatic ED25519 key setup, ~345 ms SSH round-trip, ~33 ms HTTP round-trip).
 - **Remote Desktop (VNC) example:** [`examples/desktop_vnc.py`](https://github.com/NJannasch/unkernel-rs/blob/main/bindings/python/examples/desktop_vnc.py) (Xvfb + Fluxbox + `xterm` + `x11vnc` on `vnc://127.0.0.1:5900`, persisted on a 4 GiB sparse `ext4` disk so subsequent boots take ~3–5s).
 
-### 3. Copy-on-Write Workspace & Counterfactual Branching
+### 3. Copy-on-Write Workspace, Counterfactual Branching & Portable `.uksnap` Files
 
 ```python
 import unkernel_rs
@@ -48,6 +48,7 @@ import unkernel_rs
 with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
     vm.shell("echo base > /work/state.txt")
     snap = vm.snapshot()
+    snap.save("checkpoint.uksnap")  # portable gzip snapshot for later sessions!
 
     with snap.branch() as branch_a, snap.branch() as branch_b:
         branch_a.shell("echo fix_a >> /work/state.txt")
@@ -55,6 +56,11 @@ with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
 
         print(branch_a.workspace_diff("/work"))
         branch_a.commit_workspace("/work")  # commit winner, discard loser
+
+# Reload in any future Python process:
+reloaded = unkernel_rs.VmSnapshot.load("checkpoint.uksnap")
+with reloaded.branch() as vm:
+    print(vm.shell("cat /work/state.txt").stdout_text)
 ```
 
 ### 4. Zero-MITM Level-3 VMI TLS Inspection & Audit Stream

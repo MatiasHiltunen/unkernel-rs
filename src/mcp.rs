@@ -96,6 +96,30 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "vm_save_snapshot",
+            "description": "Persist a named snapshot to a portable gzip-compressed .uksnap file on disk so it can be reloaded in a future session or shared.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Snapshot name previously created by vm_snapshot" },
+                    "path": { "type": "string", "description": "Host destination file path (e.g. 'checkpoint.uksnap')" }
+                },
+                "required": ["name", "path"]
+            }
+        },
+        {
+            "name": "vm_load_snapshot",
+            "description": "Load a portable .uksnap file from disk into the server's named snapshot table so you can call vm_branch_exec on it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Name to register the loaded snapshot under" },
+                    "path": { "type": "string", "description": "Host .uksnap file path to load" }
+                },
+                "required": ["name", "path"]
+            }
+        },
+        {
             "name": "vm_branch_exec",
             "description": "Counterfactual execution: fork a disposable branch VM from a previously saved snapshot, run a command in isolation without mutating the parent VM or host files, and return stdout, stderr, exit_code, and staged workspace diffs.",
             "inputSchema": {
@@ -216,6 +240,50 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
             state.snapshots.insert(snap_name.clone(), snap);
             Ok(json!({
                 "snapshot": snap_name,
+                "workspaces": workspace_count,
+                "has_disk": has_disk,
+            }))
+        }
+        "vm_save_snapshot" => {
+            let snap_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format_err!("missing required string argument 'name'"))?;
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format_err!("missing required string argument 'path'"))?;
+            let snap = state
+                .snapshots
+                .get(snap_name)
+                .ok_or_else(|| format_err!("unknown snapshot {snap_name:?}"))?;
+            snap.save(path)?;
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            Ok(json!({
+                "saved": true,
+                "snapshot": snap_name,
+                "path": path,
+                "bytes": bytes,
+            }))
+        }
+        "vm_load_snapshot" => {
+            let snap_name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format_err!("missing required string argument 'name'"))?
+                .to_string();
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| format_err!("missing required string argument 'path'"))?;
+            let snap = VmSnapshot::load(path)?;
+            let workspace_count = snap.workspaces.len();
+            let has_disk = snap.disk.is_some();
+            state.snapshots.insert(snap_name.clone(), snap);
+            Ok(json!({
+                "loaded": true,
+                "snapshot": snap_name,
+                "path": path,
                 "workspaces": workspace_count,
                 "has_disk": has_disk,
             }))

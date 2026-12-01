@@ -362,6 +362,21 @@ pub struct PyVmSnapshot {
 
 #[pymethods]
 impl PyVmSnapshot {
+    /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk.
+    fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
+        let snap = self.inner.clone();
+        py.allow_threads(move || snap.save(&path)).map_err(to_py_err)
+    }
+
+    /// Load a portable `.uksnap` file previously created by `VmSnapshot.save()`.
+    #[staticmethod]
+    fn load(py: Python<'_>, path: String) -> PyResult<Self> {
+        let snap = py
+            .allow_threads(move || RsVmSnapshot::load(&path))
+            .map_err(to_py_err)?;
+        Ok(Self { inner: snap })
+    }
+
     /// Boot an independent branch VM from this snapshot, optionally overriding network
     /// or monitoring/approval policies.
     #[pyo3(signature = (
