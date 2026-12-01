@@ -81,6 +81,16 @@ with unkernel_rs.Vm(
     res = vm.shell("wget -qO- https://example.com | head -n 1")
 ```
 
+### 5. SSH Into Your Python-Launched Wasm Linux VM
+
+You can even boot a disposable Linux VM from Python, start `dropbear` inside the guest, and connect to it with real OpenSSH (`ssh -p 2222 root@127.0.0.1`) — zero Docker, zero KVM, zero root:
+
+```bash
+python bindings/python/examples/ssh_into_vm.py
+```
+
+See [`examples/ssh_into_vm.py`](examples/ssh_into_vm.py) for the full 80-line script (ED25519 key auth, multiple concurrent SSH sessions, ~440 ms round-trip).
+
 ## License
 
 Dual-licensed under **MIT OR Apache-2.0**. Upstream `unkernel` Linux kernel images (`GPL-2.0-only`) are fetched at runtime and never bundled in this wheel.
