@@ -1134,8 +1134,8 @@ fn is_high_entropy_secret(s: &[u8]) -> bool {
     }
     let mut prev_w = 0u64;
     let mut ptr_like = 0u8;
-    for (idx, chunk) in s.chunks_exact(8).enumerate() {
-        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+    for (idx, chunk) in s.as_chunks::<8>().0.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
         if w == 0 || w == u64::MAX || (idx > 0 && w == prev_w) {
             return false;
         }

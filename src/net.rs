@@ -1312,7 +1312,7 @@ impl NetStack {
 
     fn open_inbound_tcp(self: &Arc<Self>, guest_port: u16, stream: TcpStream) {
         let mut src_port = self.next_fwd_port.fetch_add(1, Ordering::Relaxed);
-        if src_port < 40000 || src_port >= 60000 {
+        if !(40000..60000).contains(&src_port) {
             self.next_fwd_port.store(40001, Ordering::Relaxed);
             src_port = 40000;
         }

@@ -299,13 +299,13 @@ impl GlobalHandles {
     }
 
     fn restore_caller(&self, caller: &mut Caller<'_, TaskStore>, g: CpuGlobals) {
-        for (handle, val) in self.globals.iter().zip(g.values.into_iter()) {
+        for (handle, val) in self.globals.iter().zip(g.values) {
             let _ = handle.set(&mut *caller, val.to_wasm());
         }
     }
 
     fn restore_store(&self, store: &mut Store<TaskStore>, g: CpuGlobals) {
-        for (handle, val) in self.globals.iter().zip(g.values.into_iter()) {
+        for (handle, val) in self.globals.iter().zip(g.values) {
             let _ = handle.set(&mut *store, val.to_wasm());
         }
     }
@@ -1017,8 +1017,14 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     // Camera, WebBluetooth). Returning -ENODEV on init cleanly disables each
     // driver inside the headless guest kernel.
     linker.func_wrap("unkernel", "wasm_driver_serial_init", || -> i32 { -ENODEV })?;
-    linker.func_wrap("unkernel", "wasm_driver_serial_set_signals", |_: i32, _: i32| {})?;
-    linker.func_wrap("unkernel", "wasm_driver_serial_status", |_: i32| -> i32 { 0 })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_serial_set_signals",
+        |_: i32, _: i32| {},
+    )?;
+    linker.func_wrap("unkernel", "wasm_driver_serial_status", |_: i32| -> i32 {
+        0
+    })?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_serial_read",
@@ -1080,7 +1086,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasm_driver_bt_recv",
         |_: i32, _: i64, _: i32| -> i32 { 0 },
     )?;
-    linker.func_wrap("unkernel", "wasm_driver_bt_open", |_: i32| -> i32 { -ENODEV })?;
+    linker.func_wrap("unkernel", "wasm_driver_bt_open", |_: i32| -> i32 {
+        -ENODEV
+    })?;
     linker.func_wrap("unkernel", "wasm_driver_bt_close", |_: i32| {})?;
     linker.func_wrap(
         "unkernel",
