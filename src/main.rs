@@ -363,6 +363,27 @@ enum Commands {
         vm: CommonVmArgs,
     },
 
+    /// Detonate and audit a package install or script inside a disposable VM with VMI + zero-MITM TLS
+    AuditPkg {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+
+        /// Package ecosystem preset: npm, pip, apk, or custom (use with --cmd)
+        #[arg(long, default_value = "custom")]
+        ecosystem: String,
+
+        /// Package name/spec to install when using --ecosystem npm|pip|apk
+        package: Option<String>,
+
+        /// Custom shell command to detonate inside the sandbox (overrides ecosystem default)
+        #[arg(long)]
+        cmd: Option<String>,
+
+        /// Emit structured JSON scorecard (exits 2 on suspicious findings, 0 on clean)
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Run reproducible startup, exec latency, peak RSS, and JIT-on vs JIT-off CPU benchmarks
     Bench {
         #[command(flatten)]
@@ -496,6 +517,13 @@ fn run() -> Result<i32> {
             unkernel_rs::run_mcp_stdio(cfg)?;
             Ok(0)
         }
+        Commands::AuditPkg {
+            vm,
+            ecosystem,
+            package,
+            cmd,
+            json,
+        } => cmd_audit_pkg(vm, ecosystem, package, cmd, json),
         Commands::Bench { vm, json } => cmd_bench(vm, json),
         Commands::Lab {
             vm,
@@ -1683,4 +1711,184 @@ fn print_lab_macs(switch: &Arc<VirtualSwitch>, json_mode: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn cmd_audit_pkg(
+    args: CommonVmArgs,
+    ecosystem: String,
+    package: Option<String>,
+    cmd: Option<String>,
+    json_mode: bool,
+) -> Result<i32> {
+    let eco = ecosystem.trim().to_ascii_lowercase();
+    let (shell_cmd, default_hosts): (String, Vec<&str>) = if let Some(c) = cmd {
+        (c, Vec::new())
+    } else {
+        let pkg = package.ok_or_else(|| {
+            wasmtime::format_err!("provide either a <PACKAGE> name or --cmd <SHELL_COMMAND>")
+        })?;
+        match eco.as_str() {
+            "npm" => (
+                format!(
+                    "apk add --no-cache nodejs npm >/dev/null && mkdir -p /tmp/audit-pkg && cd /tmp/audit-pkg && npm init -y >/dev/null && npm install --no-audit --no-fund '{pkg}'"
+                ),
+                vec!["dl-cdn.alpinelinux.org", "registry.npmjs.org"],
+            ),
+            "pip" => (
+                format!(
+                    "apk add --no-cache python3 py3-pip >/dev/null && pip install --break-system-packages --no-cache-dir '{pkg}'"
+                ),
+                vec![
+                    "dl-cdn.alpinelinux.org",
+                    "pypi.org",
+                    "files.pythonhosted.org",
+                ],
+            ),
+            "apk" => (
+                format!("apk add --no-cache '{pkg}'"),
+                vec!["dl-cdn.alpinelinux.org"],
+            ),
+            other => {
+                wasmtime::bail!(
+                    "unknown --ecosystem {other:?}; expected npm, pip, apk, or custom (with --cmd)"
+                );
+            }
+        }
+    };
+
+    let mut cfg = args.to_vm_config()?;
+    for host in default_hosts {
+        if !cfg.net.allow_hosts.iter().any(|h| h == host) {
+            cfg.net.allow_hosts.push(host.to_string());
+        }
+    }
+    if !cfg.net.allow_hosts.is_empty() || cfg.net.enabled {
+        cfg.net.enabled = true;
+        cfg.net.vmi_tls = true;
+    }
+
+    let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_sink = events.clone();
+    let prev_cb = cfg.monitor.audit_callback.take();
+    cfg.monitor.audit_enabled = true;
+    cfg.monitor.audit_callback = Some(Arc::new(move |ev: AuditEvent| {
+        if let Ok(v) = serde_json::to_value(&ev) {
+            ev_sink.lock().unwrap().push(v);
+        }
+        if let Some(cb) = &prev_cb {
+            cb(ev);
+        }
+    }));
+
+    let vm = Vm::boot(cfg)?;
+    let mut opts = ExecOptions::shell(&shell_cmd);
+    opts.user = Some("root".to_string());
+    opts.timeout_ms = Some(120_000);
+    let res = vm.exec(&opts)?;
+    let diffs = vm.diff_all_workspaces();
+    vm.shutdown();
+
+    let collected = events.lock().unwrap().clone();
+    let mut blocked_network: Vec<serde_json::Value> = Vec::new();
+    let mut sensitive_reads: Vec<serde_json::Value> = Vec::new();
+    let mut decrypted_https: Vec<serde_json::Value> = Vec::new();
+    let mut unique_comms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut proc_execs: usize = 0;
+
+    for ev in &collected {
+        let kind = ev.get("event").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "proc.exec" => {
+                proc_execs += 1;
+                if let Some(c) = ev.get("comm").and_then(|v| v.as_str()) {
+                    unique_comms.insert(c.to_string());
+                }
+            }
+            "net.dns" | "net.connect" => {
+                let dec = ev.get("decision").and_then(|v| v.as_str()).unwrap_or("");
+                if dec.starts_with("deny") {
+                    blocked_network.push(ev.clone());
+                }
+            }
+            "fs.op" if ev.get("sensitive").and_then(|v| v.as_bool()) == Some(true) => {
+                sensitive_reads.push(ev.clone());
+            }
+            "net.tls_decrypted" if ev.get("direction").and_then(|v| v.as_str()) == Some("tx") => {
+                decrypted_https.push(ev.clone());
+            }
+            _ => {}
+        }
+    }
+
+    let suspicious = !blocked_network.is_empty() || !sensitive_reads.is_empty();
+    let verdict = if suspicious { "SUSPICIOUS" } else { "PASS" };
+
+    let diff_json: Vec<serde_json::Value> = diffs
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "guest_path": d.guest_path,
+                "created": d.created,
+                "modified": d.modified,
+                "deleted": d.deleted,
+            })
+        })
+        .collect();
+
+    let report = serde_json::json!({
+        "verdict": verdict,
+        "ecosystem": eco,
+        "command": shell_cmd,
+        "exit_code": res.exit_code,
+        "summary": {
+            "proc_execs": proc_execs,
+            "unique_comms": unique_comms.into_iter().collect::<Vec<_>>(),
+            "blocked_network_count": blocked_network.len(),
+            "sensitive_read_count": sensitive_reads.len(),
+            "decrypted_https_tx_count": decrypted_https.len(),
+        },
+        "blocked_network": blocked_network,
+        "sensitive_reads": sensitive_reads,
+        "decrypted_https": decrypted_https,
+        "workspace_diffs": diff_json,
+    });
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("=== unkernel-rs audit-pkg scorecard ===");
+        println!("  Verdict:          {verdict}");
+        println!("  Ecosystem:        {eco}");
+        println!("  Exit code:        {:?}", res.exit_code);
+        println!(
+            "  Processes seen:   {} execs",
+            report["summary"]["proc_execs"]
+        );
+        println!(
+            "  Blocked network:  {}",
+            report["summary"]["blocked_network_count"]
+        );
+        println!(
+            "  Sensitive reads:  {}",
+            report["summary"]["sensitive_read_count"]
+        );
+        println!(
+            "  Decrypted HTTPS:  {} TX requests (zero-MITM VMI)",
+            report["summary"]["decrypted_https_tx_count"]
+        );
+        if !report["blocked_network"].as_array().unwrap().is_empty() {
+            println!("\n[!] Blocked outbound attempts:");
+            for b in report["blocked_network"].as_array().unwrap() {
+                println!("    - {b}");
+            }
+        }
+        if !report["sensitive_reads"].as_array().unwrap().is_empty() {
+            println!("\n[!] Sensitive credential/file reads:");
+            for s in report["sensitive_reads"].as_array().unwrap() {
+                println!("    - {s}");
+            }
+        }
+    }
+
+    Ok(if suspicious { 2 } else { 0 })
 }

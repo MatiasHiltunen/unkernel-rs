@@ -63,6 +63,15 @@ Or via Python (`uvx`) with zero Rust toolchain required:
 }
 ```
 
+### Supply-Chain Detonation (`audit-pkg`)
+
+Detonate and audit untrusted `npm`, `pip`, `apk`, or custom install scripts inside a disposable VM with registry-only egress, automatic `--vmi-tls`, sensitive credential tripwires (`.env`, `.npmrc`, `.ssh`, `.aws`), and a CI-ready `--json` scorecard (exits `2` on suspicious findings):
+
+```bash
+unkernel-rs audit-pkg --ecosystem npm lodash --json
+unkernel-rs audit-pkg --mount .:/work:cow --allow-host registry.npmjs.org --cmd "sh /work/postinstall.sh"
+```
+
 ## Highlights
 
 - **Single native binary (~15 MiB):** Boots an unmodified Linux 7.3.4+ kernel and Alpine `aarch64` rootfs with no Node.js runtime or hypervisor privileges.
