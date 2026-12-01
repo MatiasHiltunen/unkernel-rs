@@ -92,6 +92,10 @@ struct CommonVmArgs {
     #[arg(long)]
     allow_lan: bool,
 
+    /// Forward host TCP port into guest ([HOST_IP:]HOST_PORT:GUEST_PORT, defaults to 127.0.0.1; implies --net)
+    #[arg(short = 'p', long = "publish")]
+    publish: Vec<String>,
+
     /// Method 1: Zero-touch VMI SharedMemory TLS key extraction & HTTPS plaintext auditing (implies --net)
     #[arg(long)]
     vmi_tls: bool,
@@ -222,6 +226,14 @@ impl CommonVmArgs {
             (audit_cb, approval_cb)
         };
 
+        let mut port_forwards = Vec::new();
+        for spec in &self.publish {
+            port_forwards.push(
+                unkernel_rs::PortForward::parse(spec)
+                    .map_err(|e| wasmtime::format_err!("{e}"))?,
+            );
+        }
+
         Ok(VmConfig {
             memory_mib: self.mem,
             distro: if self.distro == "none" {
@@ -245,11 +257,13 @@ impl CommonVmArgs {
             net: NetConfig {
                 enabled: self.net
                     || !self.allow_hosts.is_empty()
+                    || !port_forwards.is_empty()
                     || vmi_tls
                     || self.mitm_tls
                     || self.ask_net,
                 allow_lan: self.allow_lan,
                 allow_hosts: self.allow_hosts.clone(),
+                port_forwards,
                 vmi_tls,
                 tls_keylog_file,
                 mitm_tls: self.mitm_tls,

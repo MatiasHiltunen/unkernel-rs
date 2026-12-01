@@ -11,8 +11,9 @@ use std::time::Duration;
 use unkernel_rs::{
     ApprovalDecision, ApprovalRequest, AuditEvent, BootTimings as RsBootTimings,
     DEFAULT_UNKERNEL_VERSION, ExecOptions, ExecResult as RsExecResult, MonitorConfig, MountSpec,
-    NetConfig, ProcInfo as RsProcInfo, Vm as RsVm, VmConfig, VmSnapshot as RsVmSnapshot,
-    WorkspaceDiff as RsWorkspaceDiff, default_cache_dir as rs_default_cache_dir, open_audit_file,
+    NetConfig, PortForward, ProcInfo as RsProcInfo, Vm as RsVm, VmConfig,
+    VmSnapshot as RsVmSnapshot, WorkspaceDiff as RsWorkspaceDiff,
+    default_cache_dir as rs_default_cache_dir, open_audit_file,
 };
 
 fn to_py_err(e: impl std::fmt::Display) -> PyErr {
@@ -86,13 +87,21 @@ fn build_net_config(
     net: bool,
     allow_lan: bool,
     allow_hosts: Option<Vec<String>>,
+    port_forwards: Option<Vec<String>>,
     vmi_tls: bool,
     tls_keylog: Option<String>,
     mitm_tls: bool,
     mitm_insecure_upstream: bool,
 ) -> PyResult<NetConfig> {
     let allow_hosts = allow_hosts.unwrap_or_default();
-    let enabled = net || !allow_hosts.is_empty() || allow_lan || vmi_tls || mitm_tls;
+    let mut parsed_fwds = Vec::new();
+    if let Some(specs) = port_forwards {
+        for spec in specs {
+            parsed_fwds.push(PortForward::parse(&spec).map_err(PyValueError::new_err)?);
+        }
+    }
+    let enabled =
+        net || !allow_hosts.is_empty() || !parsed_fwds.is_empty() || allow_lan || vmi_tls || mitm_tls;
     let tls_keylog_file = if let Some(path) = tls_keylog {
         let p = PathBuf::from(&path);
         if let Some(parent) = p.parent()
@@ -113,6 +122,7 @@ fn build_net_config(
         enabled,
         allow_lan,
         allow_hosts,
+        port_forwards: parsed_fwds,
         vmi_tls,
         tls_keylog_file,
         mitm_tls,
@@ -359,6 +369,7 @@ impl PyVmSnapshot {
         net=None,
         allow_lan=false,
         allow_hosts=None,
+        port_forwards=None,
         vmi_tls=false,
         tls_keylog=None,
         mitm_tls=false,
@@ -379,6 +390,7 @@ impl PyVmSnapshot {
         net: Option<bool>,
         allow_lan: bool,
         allow_hosts: Option<Vec<String>>,
+        port_forwards: Option<Vec<String>>,
         vmi_tls: bool,
         tls_keylog: Option<String>,
         mitm_tls: bool,
@@ -395,6 +407,7 @@ impl PyVmSnapshot {
         let net_override = if net.is_some()
             || allow_lan
             || allow_hosts.is_some()
+            || port_forwards.is_some()
             || vmi_tls
             || tls_keylog.is_some()
             || mitm_tls
@@ -404,6 +417,7 @@ impl PyVmSnapshot {
                 net.unwrap_or(false),
                 allow_lan,
                 allow_hosts,
+                port_forwards,
                 vmi_tls,
                 tls_keylog,
                 mitm_tls,
@@ -487,6 +501,7 @@ impl PyVm {
         net=false,
         allow_lan=false,
         allow_hosts=None,
+        port_forwards=None,
         vmi_tls=false,
         tls_keylog=None,
         mitm_tls=false,
@@ -523,6 +538,7 @@ impl PyVm {
         net: bool,
         allow_lan: bool,
         allow_hosts: Option<Vec<String>>,
+        port_forwards: Option<Vec<String>>,
         vmi_tls: bool,
         tls_keylog: Option<String>,
         mitm_tls: bool,
@@ -551,6 +567,7 @@ impl PyVm {
             net,
             allow_lan,
             allow_hosts,
+            port_forwards,
             vmi_tls,
             tls_keylog,
             mitm_tls,

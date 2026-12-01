@@ -81,15 +81,19 @@ with unkernel_rs.Vm(
     res = vm.shell("wget -qO- https://example.com | head -n 1")
 ```
 
-### 5. SSH Into Your Python-Launched Wasm Linux VM
+### 5. Port Forwarding & SSH Into Your Wasm Linux VM
 
-You can even boot a disposable Linux VM from Python, start `dropbear` inside the guest, and connect to it with real OpenSSH (`ssh -p 2222 root@127.0.0.1`) — zero Docker, zero KVM, zero root:
+Forward any host TCP port into the guest with `port_forwards=["127.0.0.1:2222:22"]` — preview web servers (`http://localhost:8000`) or SSH straight into the Wasm Linux VM with real OpenSSH:
 
-```bash
-python bindings/python/examples/ssh_into_vm.py
+```python
+import unkernel_rs
+
+with unkernel_rs.Vm(net=True, port_forwards=["127.0.0.1:2222:22"]) as vm:
+    vm.shell("apk add --no-cache dropbear && mkdir -p /etc/dropbear && dropbear -R -p 22", user="root")
+    input("SSH ready on 127.0.0.1:2222 — press Enter to stop...")
 ```
 
-See [`examples/ssh_into_vm.py`](examples/ssh_into_vm.py) for the full 80-line script (ED25519 key auth, multiple concurrent SSH sessions, ~440 ms round-trip).
+See [`examples/ssh_into_vm.py`](examples/ssh_into_vm.py) for a complete runnable script with automatic ED25519 key setup (~345 ms SSH round-trip, ~33 ms HTTP round-trip).
 
 ## License
 

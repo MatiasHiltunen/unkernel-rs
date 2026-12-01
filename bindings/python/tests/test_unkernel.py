@@ -87,3 +87,19 @@ def test_freeze_on_ask_approval_callback():
         assert not res.ok
 
     assert any(r.get("kind") == "net_connect" for r in seen_requests)
+
+
+def test_inbound_tcp_port_forward_http():
+    import time
+    import urllib.request
+
+    with unkernel_rs.Vm(port_forwards=["127.0.0.1:18091:8000"]) as vm:
+        r = vm.shell(
+            '(printf "HTTP/1.1 200 OK\\r\\nContent-Length: 14\\r\\n\\r\\nHELLO_WASM_VM\\n" '
+            "| nc -l -p 8000 >/dev/null 2>&1) &",
+            user="root",
+        )
+        assert r.ok
+        time.sleep(0.1)
+        body = urllib.request.urlopen("http://127.0.0.1:18091/", timeout=10).read().decode().strip()
+        assert body == "HELLO_WASM_VM"

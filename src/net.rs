@@ -20,8 +20,8 @@ use crate::vmi::ProcInfo;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,64 @@ const RTO_INITIAL: Duration = Duration::from_millis(800);
 const RTO_MAX: Duration = Duration::from_secs(8);
 const MAX_RETRIES: u32 = 8;
 
+/// Inbound host-to-guest TCP port forward (`[host_ip:]host_port:guest_port`).
+///
+/// Defaults `host_ip` to `127.0.0.1` so forwarded guest services are only reachable locally
+/// unless explicitly bound to another interface (e.g. `0.0.0.0:8080:80`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortForward {
+    pub host_ip: Ipv4Addr,
+    pub host_port: u16,
+    pub guest_port: u16,
+}
+
+impl PortForward {
+    /// Parse `"host_port:guest_port"` (binds `127.0.0.1`) or `"host_ip:host_port:guest_port"`.
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = spec.trim().split(':').collect();
+        match parts.as_slice() {
+            [hp, gp] => {
+                let host_port: u16 = hp
+                    .parse()
+                    .map_err(|_| format!("invalid host port in port forward {spec:?}"))?;
+                let guest_port: u16 = gp
+                    .parse()
+                    .map_err(|_| format!("invalid guest port in port forward {spec:?}"))?;
+                if guest_port == 0 {
+                    return Err(format!("guest port must be non-zero in {spec:?}"));
+                }
+                Ok(Self {
+                    host_ip: Ipv4Addr::LOCALHOST,
+                    host_port,
+                    guest_port,
+                })
+            }
+            [ip, hp, gp] => {
+                let host_ip: Ipv4Addr = ip
+                    .parse()
+                    .map_err(|_| format!("invalid host IPv4 in port forward {spec:?}"))?;
+                let host_port: u16 = hp
+                    .parse()
+                    .map_err(|_| format!("invalid host port in port forward {spec:?}"))?;
+                let guest_port: u16 = gp
+                    .parse()
+                    .map_err(|_| format!("invalid guest port in port forward {spec:?}"))?;
+                if guest_port == 0 {
+                    return Err(format!("guest port must be non-zero in {spec:?}"));
+                }
+                Ok(Self {
+                    host_ip,
+                    host_port,
+                    guest_port,
+                })
+            }
+            _ => Err(format!(
+                "invalid port forward {spec:?}: expected HOST_PORT:GUEST_PORT or HOST_IP:HOST_PORT:GUEST_PORT"
+            )),
+        }
+    }
+}
+
 /// Egress network configuration for the guest VM (air-gapped by default).
 #[derive(Debug, Clone, Default)]
 pub struct NetConfig {
@@ -72,6 +130,8 @@ pub struct NetConfig {
     /// Matches exact domain or subdomains; when non-empty, raw-IP connections are blocked unless
     /// resolved via an allowed DNS query.
     pub allow_hosts: Vec<String>,
+    /// Optional inbound host-to-guest TCP port forwards (QEMU SLiRP `hostfwd` style).
+    pub port_forwards: Vec<PortForward>,
     /// Method 1: Zero-touch host-side VMI `SharedMemory` TLS key extraction & HTTPS plaintext auditing.
     pub vmi_tls: bool,
     /// Optional pre-opened host file where Method 1 appends Wireshark `SSLKEYLOGFILE` entries.
@@ -89,6 +149,7 @@ type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TcpState {
     Connecting,
+    SynSent,
     SynRcvd,
     Established,
     Closed,
@@ -166,6 +227,7 @@ pub struct NetStack {
     frame_sink: Option<FrameSinkFn>,
     inner: Mutex<NetInner>,
     raise_irq: RaiseIrqFn,
+    next_fwd_port: AtomicU16,
     stop: AtomicBool,
 }
 
@@ -244,6 +306,7 @@ impl NetStack {
                 closed: false,
             }),
             raise_irq,
+            next_fwd_port: AtomicU16::new(40000),
             stop: AtomicBool::new(false),
         });
 
@@ -262,6 +325,50 @@ impl NetStack {
                 }
             })
             .ok();
+
+        // Spawn host TCP listeners for any configured inbound port forwards
+        for pf in stack.cfg.port_forwards.clone() {
+            let bind_addr = SocketAddrV4::new(pf.host_ip, pf.host_port);
+            match TcpListener::bind(bind_addr) {
+                Ok(listener) => {
+                    let _ = listener.set_nonblocking(true);
+                    let st_fwd = Arc::downgrade(&stack);
+                    let guest_port = pf.guest_port;
+                    std::thread::Builder::new()
+                        .name(format!("unkernel-fwd-{}-{}", pf.host_port, guest_port))
+                        .spawn(move || {
+                            loop {
+                                let Some(s) = st_fwd.upgrade() else { break };
+                                if s.stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                match listener.accept() {
+                                    Ok((stream, _peer)) => {
+                                        let _ = stream.set_nonblocking(false);
+                                        let _ = stream.set_nodelay(true);
+                                        s.open_inbound_tcp(guest_port, stream);
+                                    }
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        drop(s);
+                                        std::thread::sleep(Duration::from_millis(15));
+                                    }
+                                    Err(_) => {
+                                        drop(s);
+                                        std::thread::sleep(Duration::from_millis(50));
+                                    }
+                                }
+                            }
+                        })
+                        .ok();
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[unkernel-rs] port forward {bind_addr} -> guest:{}: bind failed: {e}",
+                        pf.guest_port
+                    );
+                }
+            }
+        }
 
         stack
     }
@@ -1203,6 +1310,140 @@ impl NetStack {
         }
     }
 
+    fn open_inbound_tcp(self: &Arc<Self>, guest_port: u16, stream: TcpStream) {
+        let mut src_port = self.next_fwd_port.fetch_add(1, Ordering::Relaxed);
+        if src_port < 40000 || src_port >= 60000 {
+            self.next_fwd_port.store(40001, Ordering::Relaxed);
+            src_port = 40000;
+        }
+        let key = TcpKey {
+            gport: guest_port,
+            dst_ip: GW_IP,
+            dst_port: src_port,
+        };
+        let mut iss_bytes = [0u8; 4];
+        crate::sandbox::fill_random(&mut iss_bytes);
+        let iss = u32::from_le_bytes(iss_bytes);
+
+        let conn = Arc::new(Mutex::new(TcpConn {
+            key,
+            domain: Some(format!("hostfwd:{guest_port}")),
+            sni: None,
+            proc: None,
+            opened_at: Instant::now(),
+            bytes_tx: 0,
+            bytes_rx: 0,
+            inspected_first_tx: true,
+            connected_ok: false,
+            vmi_tls: None,
+            mitm: None,
+            irs: 0,
+            rcv_nxt: 0,
+            iss,
+            snd_una: iss,
+            snd_nxt: iss,
+            mss: 1460,
+            snd_wscale: 0,
+            rcv_wscale: 0,
+            snd_wl: iss.wrapping_add(1).wrapping_add(65535),
+            sendq: VecDeque::new(),
+            state: TcpState::SynSent,
+            remote_eof: false,
+            fin_sent: false,
+            guest_fin: false,
+            rto: RTO_INITIAL,
+            retries: 0,
+            deadline: None,
+            stream: Some(stream),
+        }));
+
+        self.inner.lock().unwrap().tcp.insert(key, conn.clone());
+        let mut c = conn.lock().unwrap();
+        self.send_syn_locked(&mut c);
+    }
+
+    fn send_syn_locked(&self, c: &mut TcpConn) {
+        let opts = [2u8, 4, 0x05, 0xb4]; // MSS = 1460
+        let wnd = c.rcv_wnd();
+        self.send_tcp_raw(
+            c.key.dst_ip,
+            c.key.dst_port,
+            c.key.gport,
+            c.iss,
+            0,
+            TCP_SYN,
+            wnd,
+            &opts,
+            &[],
+        );
+        c.snd_nxt = c.iss.wrapping_add(1);
+        c.deadline = Some(Instant::now() + c.rto);
+    }
+
+    fn drive_tcp_inbound_rx(self: Arc<Self>, conn: Arc<Mutex<TcpConn>>, mut reader: TcpStream) {
+        let key = conn.lock().unwrap().key;
+        let mut buf = [0u8; 16_384];
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                self.close_conn(&conn);
+                return;
+            }
+            {
+                let c = conn.lock().unwrap();
+                if c.state == TcpState::Closed {
+                    return;
+                }
+                if c.sendq.len() > SNDBUF_HIGH {
+                    drop(c);
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    let mut c = conn.lock().unwrap();
+                    if c.state == TcpState::Closed {
+                        return;
+                    }
+                    c.remote_eof = true;
+                    self.flush_locked(&mut c);
+                    return;
+                }
+                Ok(n) => {
+                    let mut c = conn.lock().unwrap();
+                    if c.state == TcpState::Closed {
+                        return;
+                    }
+                    c.bytes_rx += n as u64;
+                    c.sendq.extend(&buf[..n]);
+                    self.flush_locked(&mut c);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let c = conn.lock().unwrap();
+                    if c.state == TcpState::Closed {
+                        return;
+                    }
+                    let (snd_nxt, rcv_nxt) = (c.snd_nxt, c.rcv_nxt);
+                    drop(c);
+                    self.send_tcp_raw(
+                        key.dst_ip,
+                        key.dst_port,
+                        key.gport,
+                        snd_nxt,
+                        rcv_nxt,
+                        TCP_RST | TCP_ACK,
+                        0,
+                        &[],
+                        &[],
+                    );
+                    self.close_conn(&conn);
+                    return;
+                }
+            }
+        }
+    }
+
     fn send_syn_ack_locked(&self, c: &mut TcpConn) {
         let mut opts = vec![2, 4, 0x05, 0xb4]; // MSS = 1460
         if c.snd_wscale > 0 || c.rcv_wscale > 0 {
@@ -1285,7 +1526,7 @@ impl NetStack {
     }
 
     fn tcp_segment(
-        &self,
+        self: &Arc<Self>,
         conn: &Arc<Mutex<TcpConn>>,
         seq: u32,
         ack: u32,
@@ -1294,6 +1535,7 @@ impl NetStack {
         payload: &[u8],
     ) {
         let mut to_write: Option<(TcpStream, Vec<u8>, bool)> = None;
+        let mut start_inbound_rx: Option<TcpStream> = None;
         let mut should_close = false;
 
         {
@@ -1303,6 +1545,31 @@ impl NetStack {
             }
             if (flags & TCP_RST) != 0 {
                 should_close = true;
+            } else if c.state == TcpState::SynSent {
+                if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) && ack == c.snd_nxt {
+                    c.irs = seq;
+                    c.rcv_nxt = seq.wrapping_add(1);
+                    c.snd_una = ack;
+                    c.snd_wl = ack.wrapping_add(win as u32);
+                    c.state = TcpState::Established;
+                    c.connected_ok = true;
+                    c.retries = 0;
+                    c.rto = RTO_INITIAL;
+                    c.deadline = None;
+                    let wnd = c.rcv_wnd();
+                    self.send_tcp_raw(
+                        c.key.dst_ip,
+                        c.key.dst_port,
+                        c.key.gport,
+                        c.snd_nxt,
+                        c.rcv_nxt,
+                        TCP_ACK,
+                        wnd,
+                        &[],
+                        &[],
+                    );
+                    start_inbound_rx = c.stream.as_ref().and_then(|s| s.try_clone().ok());
+                }
             } else if (flags & TCP_SYN) != 0 {
                 if c.state == TcpState::SynRcvd {
                     c.snd_nxt = c.iss;
@@ -1440,6 +1707,15 @@ impl NetStack {
                     }
                 }
             }
+        }
+
+        if let Some(reader) = start_inbound_rx {
+            let stack = self.clone();
+            let c_rx = conn.clone();
+            std::thread::Builder::new()
+                .name("net-fwd-rx".into())
+                .spawn(move || stack.drive_tcp_inbound_rx(c_rx, reader))
+                .ok();
         }
 
         if let Some((mut s, data, fin)) = to_write {
@@ -1600,7 +1876,10 @@ impl NetStack {
                     should_close = true;
                 } else {
                     c.rto = (c.rto * 2).min(RTO_MAX);
-                    if c.state == TcpState::SynRcvd {
+                    if c.state == TcpState::SynSent {
+                        c.snd_nxt = c.iss;
+                        self.send_syn_locked(&mut c);
+                    } else if c.state == TcpState::SynRcvd {
                         c.snd_nxt = c.iss;
                         self.send_syn_ack_locked(&mut c);
                     } else if seq_diff(c.snd_nxt, c.snd_una) > 0 {
