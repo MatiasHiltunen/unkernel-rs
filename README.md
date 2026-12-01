@@ -22,7 +22,16 @@ cargo add unkernel-rs
 pip install unkernel-rs
 ```
 
-See [`bindings/python/README.md`](bindings/python/README.md) for Python quickstart examples (`Vm`, `VmSnapshot`, CoW branching, `--vmi-tls`, and Freeze-on-Ask callbacks).
+```python
+import unkernel_rs
+
+# Air-gapped Linux 7.x VM in 3 lines — zero Docker, zero KVM, zero root
+with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
+    res = vm.shell("uname -a && echo hi > /work/out.txt")
+    print(res.stdout_text, vm.workspace_diff("/work"))  # host ./repo untouched until commit!
+```
+
+See [`bindings/python/README.md`](bindings/python/README.md) for full Python examples (counterfactual `snapshot().branch()`, `--vmi-tls` audit streams, and Freeze-on-Ask approval callbacks).
 
 ## Highlights
 
