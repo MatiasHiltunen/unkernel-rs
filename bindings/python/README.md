@@ -96,6 +96,21 @@ with unkernel_rs.Vm(
     res = vm.shell("wget -qO- https://example.com | head -n 1")
 ```
 
+### 6. Built-In MCP Server (`unkernel-mcp`)
+
+Installing `unkernel-rs` also installs the `unkernel-mcp` stdio JSON-RPC 2.0 server for Claude Desktop, Claude Code, Cursor, Antigravity, and OpenCode — exposing `vm_exec`, `vm_snapshot`, `vm_branch_exec`, `vm_diff`, `vm_read_file`, `vm_commit`, `vm_discard`, and `vm_inspect`:
+
+```json
+{
+  "mcpServers": {
+    "unkernel": {
+      "command": "uvx",
+      "args": ["--from", "unkernel-rs", "unkernel-mcp", "--mount", ".:/work:cow"]
+    }
+  }
+}
+```
+
 ## License
 
 Dual-licensed under **MIT OR Apache-2.0**. Upstream `unkernel` Linux kernel images (`GPL-2.0-only`) are fetched at runtime and never bundled in this wheel.

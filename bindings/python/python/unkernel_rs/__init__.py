@@ -13,6 +13,7 @@ from unkernel_rs._native import (
     VmSnapshot,
     WorkspaceDiff,
     default_cache_dir,
+    run_mcp_stdio,
 )
 
 __all__ = [
@@ -24,4 +25,5 @@ __all__ = [
     "VmSnapshot",
     "WorkspaceDiff",
     "default_cache_dir",
+    "run_mcp_stdio",
 ]

@@ -103,3 +103,37 @@ def test_inbound_tcp_port_forward_http():
         time.sleep(0.1)
         body = urllib.request.urlopen("http://127.0.0.1:18091/", timeout=10).read().decode().strip()
         assert body == "HELLO_WASM_VM"
+
+
+def test_mcp_stdio_cli_roundtrip():
+    import json
+    import subprocess
+    import sys
+
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "vm_exec", "arguments": {"command": "echo MCP_PY_OK && uname -s"}},
+        },
+    ]
+    proc = subprocess.run(
+        [sys.executable, "-m", "unkernel_rs.mcp"],
+        input="\n".join(json.dumps(r) for r in reqs) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    lines = [json.loads(line) for line in proc.stdout.strip().splitlines() if line.strip()]
+    assert len(lines) == 3
+    assert lines[0]["result"]["serverInfo"]["name"] == "unkernel-rs"
+    assert any(t["name"] == "vm_branch_exec" for t in lines[1]["result"]["tools"])
+    body = json.loads(lines[2]["result"]["content"][0]["text"])
+    assert body["ok"] is True
+    assert "MCP_PY_OK" in body["stdout"]
+    assert "Linux" in body["stdout"]

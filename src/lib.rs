@@ -9,6 +9,7 @@ pub mod host;
 pub mod jit;
 pub mod kwpatch;
 pub mod kwtty;
+pub mod mcp;
 pub mod monitor;
 pub mod net;
 pub mod sandbox;
@@ -26,6 +27,7 @@ pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
 pub use host::{BootTimings, MountSpec, Vm, VmConfig, VmSnapshot};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
+pub use mcp::{run_mcp_stdio, run_mcp_with_io};
 pub use monitor::{
     ApprovalCallback, ApprovalDecision, ApprovalKind, ApprovalRequest, AuditCallback, AuditEvent,
     Monitor, MonitorConfig, PauseController, is_sensitive_path, open_audit_file,

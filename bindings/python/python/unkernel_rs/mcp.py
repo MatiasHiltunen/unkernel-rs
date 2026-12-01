@@ -1,0 +1,65 @@
+"""CLI entry point (`unkernel-mcp` / `python -m unkernel_rs.mcp`) for the stdio MCP server."""
+
+import argparse
+from typing import Optional, Sequence
+
+from unkernel_rs._native import run_mcp_stdio
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="unkernel-mcp",
+        description="Model Context Protocol (MCP) stdio server backed by a sandboxed Linux 7.x Wasm micro-VM",
+    )
+    parser.add_argument("--mem", type=int, default=128, help="Guest RAM in MiB (default: 128)")
+    parser.add_argument("--distro", default="alpine", help='Distro image ("alpine", "debian", or "none")')
+    parser.add_argument("--bundle", default=None, help="Custom unkernel.wasm bundle path")
+    parser.add_argument(
+        "--mount",
+        action="append",
+        default=[],
+        help="Host directory mount HOST:GUEST[:ro|rw|cow] (repeatable)",
+    )
+    parser.add_argument("--disk", default=None, help="Persistent ext4 overlay disk path")
+    parser.add_argument("--disk-snapshot", action="store_true", help="Keep ext4 writes in-memory (CoW)")
+    parser.add_argument("--net", action="store_true", help="Enable outbound user-space NAT networking")
+    parser.add_argument("--allow-lan", action="store_true", help="Allow outbound LAN/loopback IPv4")
+    parser.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        help="Restrict outbound DNS & TCP to allowed domain(s) (repeatable; implies --net)",
+    )
+    parser.add_argument(
+        "-p",
+        "--publish",
+        action="append",
+        default=[],
+        help="Forward host TCP port into guest ([HOST_IP:]HOST_PORT:GUEST_PORT; implies --net)",
+    )
+    parser.add_argument(
+        "--vmi-tls",
+        action="store_true",
+        help="Enable Level-3 SharedMemory zero-MITM TLS decryption & auditing",
+    )
+    parser.add_argument("--sandbox", action="store_true", help="Apply Linux Landlock self-sandbox")
+    args = parser.parse_args(argv)
+
+    run_mcp_stdio(
+        memory_mib=args.mem,
+        distro=args.distro,
+        bundle_file=args.bundle,
+        mounts=args.mount or None,
+        data_disk=args.disk,
+        data_disk_snapshot=args.disk_snapshot,
+        net=args.net,
+        allow_lan=args.allow_lan,
+        allow_hosts=args.allow_host or None,
+        port_forwards=args.publish or None,
+        vmi_tls=args.vmi_tls,
+        sandbox=args.sandbox,
+    )
+
+
+if __name__ == "__main__":
+    main()

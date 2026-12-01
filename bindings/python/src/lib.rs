@@ -833,10 +833,113 @@ fn default_cache_dir() -> String {
     rs_default_cache_dir().to_string_lossy().into_owned()
 }
 
+/// Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+#[pyfunction]
+#[pyo3(signature = (
+    *,
+    memory_mib=128,
+    distro="alpine",
+    distro_file=None,
+    bundle_file=None,
+    cache_dir=None,
+    unkernel_version=None,
+    offline=false,
+    jit=true,
+    mounts=None,
+    data_disk=None,
+    data_disk_ro=false,
+    data_disk_snapshot=false,
+    net=false,
+    allow_lan=false,
+    allow_hosts=None,
+    port_forwards=None,
+    vmi_tls=false,
+    tls_keylog=None,
+    mitm_tls=false,
+    mitm_insecure_upstream=false,
+    sandbox=false,
+    require_sandbox=false,
+))]
+#[allow(clippy::too_many_arguments)]
+fn run_mcp_stdio(
+    py: Python<'_>,
+    memory_mib: u32,
+    distro: Option<&str>,
+    distro_file: Option<String>,
+    bundle_file: Option<String>,
+    cache_dir: Option<String>,
+    unkernel_version: Option<String>,
+    offline: bool,
+    jit: bool,
+    mounts: Option<Vec<String>>,
+    data_disk: Option<String>,
+    data_disk_ro: bool,
+    data_disk_snapshot: bool,
+    net: bool,
+    allow_lan: bool,
+    allow_hosts: Option<Vec<String>>,
+    port_forwards: Option<Vec<String>>,
+    vmi_tls: bool,
+    tls_keylog: Option<String>,
+    mitm_tls: bool,
+    mitm_insecure_upstream: bool,
+    sandbox: bool,
+    require_sandbox: bool,
+) -> PyResult<()> {
+    let mut parsed_mounts = Vec::new();
+    if let Some(specs) = mounts {
+        for spec in specs {
+            parsed_mounts.push(MountSpec::parse(&spec).map_err(to_py_err)?);
+        }
+    }
+    let net_cfg = build_net_config(
+        net,
+        allow_lan,
+        allow_hosts,
+        port_forwards,
+        vmi_tls,
+        tls_keylog,
+        mitm_tls,
+        mitm_insecure_upstream,
+    )?;
+    let distro = match distro {
+        None | Some("none") | Some("") => None,
+        Some(d) => Some(d.to_string()),
+    };
+    let cfg = VmConfig {
+        memory_mib,
+        distro,
+        distro_file: distro_file.map(PathBuf::from),
+        bundle_file: bundle_file.map(PathBuf::from),
+        cache_dir: cache_dir.map(PathBuf::from),
+        unkernel_version: unkernel_version
+            .unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
+        offline,
+        rebuild_cache: false,
+        jit,
+        mounts: parsed_mounts,
+        data_disk: data_disk.map(PathBuf::from),
+        data_disk_ro,
+        data_disk_snapshot,
+        data_disk_snapshot_state: None,
+        workspace_snapshots: Vec::new(),
+        net: net_cfg,
+        switch: None,
+        monitor: MonitorConfig::default(),
+        vm_timeout: None,
+        sandbox,
+        require_sandbox,
+        forward_console: false,
+    };
+    py.allow_threads(move || unkernel_rs::run_mcp_stdio(cfg))
+        .map_err(to_py_err)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_UNKERNEL_VERSION", DEFAULT_UNKERNEL_VERSION)?;
     m.add_function(wrap_pyfunction!(default_cache_dir, m)?)?;
+    m.add_function(wrap_pyfunction!(run_mcp_stdio, m)?)?;
     m.add_class::<PyVm>()?;
     m.add_class::<PyVmSnapshot>()?;
     m.add_class::<PyExecResult>()?;

@@ -3,6 +3,31 @@ from typing import Any, Callable, Optional, Sequence, Union
 DEFAULT_UNKERNEL_VERSION: str
 
 def default_cache_dir() -> str: ...
+def run_mcp_stdio(
+    *,
+    memory_mib: int = 128,
+    distro: Optional[str] = "alpine",
+    distro_file: Optional[str] = None,
+    bundle_file: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    unkernel_version: Optional[str] = None,
+    offline: bool = False,
+    jit: bool = True,
+    mounts: Optional[Sequence[str]] = None,
+    data_disk: Optional[str] = None,
+    data_disk_ro: bool = False,
+    data_disk_snapshot: bool = False,
+    net: bool = False,
+    allow_lan: bool = False,
+    allow_hosts: Optional[Sequence[str]] = None,
+    port_forwards: Optional[Sequence[str]] = None,
+    vmi_tls: bool = False,
+    tls_keylog: Optional[str] = None,
+    mitm_tls: bool = False,
+    mitm_insecure_upstream: bool = False,
+    sandbox: bool = False,
+    require_sandbox: bool = False,
+) -> None: ...
 
 class ExecResult:
     @property

@@ -33,6 +33,34 @@ with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
 
 See [`bindings/python/README.md`](bindings/python/README.md) for full Python examples (SSH & TCP port forwarding via `port_forwards`, counterfactual `snapshot().branch()`, `--vmi-tls` audit streams, and Freeze-on-Ask callbacks).
 
+### MCP Server (Claude Desktop, Claude Code, Cursor, Antigravity, OpenCode)
+
+Expose a sandboxed Linux 7.x micro-VM directly to any MCP client with **8 built-in tools** (`vm_exec`, `vm_snapshot`, `vm_branch_exec`, `vm_diff`, `vm_read_file`, `vm_commit`, `vm_discard`, `vm_inspect`):
+
+```json
+{
+  "mcpServers": {
+    "unkernel": {
+      "command": "unkernel-rs",
+      "args": ["mcp", "--mount", ".:/work:cow", "--sandbox"]
+    }
+  }
+}
+```
+
+Or via Python (`uvx`) with zero Rust toolchain required:
+
+```json
+{
+  "mcpServers": {
+    "unkernel": {
+      "command": "uvx",
+      "args": ["--from", "unkernel-rs", "unkernel-mcp", "--mount", ".:/work:cow"]
+    }
+  }
+}
+```
+
 ## Highlights
 
 - **Single native binary (~15 MiB):** Boots an unmodified Linux 7.3.4+ kernel and Alpine `aarch64` rootfs with no Node.js runtime or hypervisor privileges.

@@ -1534,3 +1534,202 @@ fn mitm_tls_proxy_decrypts_guest_https_with_ephemeral_ca() {
         "expected NetHttp parsed from MITM-decrypted HTTPS TX"
     );
 }
+
+#[test]
+fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
+    let bin = env!("CARGO_BIN_EXE_unkernel-rs");
+    let dir = TempDir::new().expect("tempdir");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("seed.txt"), "seed\n").unwrap();
+
+    let mut child = Command::new(bin)
+        .args([
+            "mcp",
+            "--mount",
+            &format!("{}:/work:cow", workspace.display()),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn unkernel-rs mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |req: serde_json::Value, expect_reply: bool| -> Option<serde_json::Value> {
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        if !expect_reply {
+            return None;
+        }
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        Some(serde_json::from_str(&line).expect("valid JSON-RPC response"))
+    };
+
+    // 1. initialize + notification + tools/list (must respond immediately without booting yet)
+    let init = rpc(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "unkernel-rs");
+
+    rpc(
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        false,
+    );
+
+    let tools = rpc(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }),
+        true,
+    )
+    .unwrap();
+    let tool_names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"vm_exec"));
+    assert!(tool_names.contains(&"vm_snapshot"));
+    assert!(tool_names.contains(&"vm_branch_exec"));
+    assert!(tool_names.contains(&"vm_commit"));
+
+    // 2. vm_exec -> writes into :cow workspace
+    let exec_resp = rpc(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "vm_exec",
+                "arguments": { "command": "echo base_step > /work/out.txt && uname -s" }
+            }
+        }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(exec_resp["result"]["isError"], false);
+    let exec_body: serde_json::Value =
+        serde_json::from_str(exec_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exec_body["ok"], true);
+    assert!(exec_body["stdout"].as_str().unwrap().contains("Linux"));
+    assert!(!workspace.join("out.txt").exists());
+
+    // 3. vm_snapshot + counterfactual vm_branch_exec
+    let snap_resp = rpc(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "vm_snapshot", "arguments": { "name": "s1" } }
+        }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(snap_resp["result"]["isError"], false);
+
+    let branch_resp = rpc(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "vm_branch_exec",
+                "arguments": {
+                    "snapshot": "s1",
+                    "command": "echo branch_only > /work/branch.txt && cat /work/out.txt"
+                }
+            }
+        }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(branch_resp["result"]["isError"], false);
+    let branch_body: serde_json::Value = serde_json::from_str(
+        branch_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        branch_body["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("base_step")
+    );
+
+    // 4. vm_diff + vm_commit (parent must NOT have branch.txt, MUST have out.txt)
+    let diff_resp = rpc(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "vm_diff", "arguments": { "guest_path": "/work" } }
+        }),
+        true,
+    )
+    .unwrap();
+    let diff_body: serde_json::Value =
+        serde_json::from_str(diff_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let created = diff_body["diffs"][0]["created"].as_array().unwrap();
+    assert!(created.iter().any(|v| v == "out.txt"));
+    assert!(!created.iter().any(|v| v == "branch.txt"));
+
+    let commit_resp = rpc(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "vm_commit", "arguments": { "guest_path": "/work" } }
+        }),
+        true,
+    )
+    .unwrap();
+    assert_eq!(commit_resp["result"]["isError"], false);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("out.txt")).unwrap(),
+        "base_step\n"
+    );
+
+    // 5. vm_inspect
+    let inspect_resp = rpc(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": { "name": "vm_inspect", "arguments": {} }
+        }),
+        true,
+    )
+    .unwrap();
+    let inspect_body: serde_json::Value = serde_json::from_str(
+        inspect_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inspect_body["booted"], true);
+    assert!(
+        !inspect_body["active_processes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("wait mcp exit");
+    assert!(status.success());
+}

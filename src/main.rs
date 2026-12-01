@@ -229,8 +229,7 @@ impl CommonVmArgs {
         let mut port_forwards = Vec::new();
         for spec in &self.publish {
             port_forwards.push(
-                unkernel_rs::PortForward::parse(spec)
-                    .map_err(|e| wasmtime::format_err!("{e}"))?,
+                unkernel_rs::PortForward::parse(spec).map_err(|e| wasmtime::format_err!("{e}"))?,
             );
         }
 
@@ -354,6 +353,12 @@ enum Commands {
 
     /// Start a long-lived NDJSON stdin/stdout sandbox daemon for external AI agents
     Serve {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+    },
+
+    /// Start a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
+    Mcp {
         #[command(flatten)]
         vm: CommonVmArgs,
     },
@@ -486,6 +491,11 @@ fn run() -> Result<i32> {
         ),
         Commands::Shell { vm, user, cwd } => cmd_shell(vm, user, cwd),
         Commands::Serve { vm } => cmd_serve(vm),
+        Commands::Mcp { vm } => {
+            let cfg = vm.to_vm_config()?;
+            unkernel_rs::run_mcp_stdio(cfg)?;
+            Ok(0)
+        }
         Commands::Bench { vm, json } => cmd_bench(vm, json),
         Commands::Lab {
             vm,
