@@ -13,15 +13,18 @@ use crate::net::{
     ETH_ARP, ETH_IP, GW_IP, GW_MAC, MASK_IP, NET_IP, NetDevice, NetStack, build_switch_dhcp_reply,
 };
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
+type ScheduledFrame = (Instant, u64, usize, Vec<u8>);
+const MAX_DELAYED_FRAMES: usize = 1024;
 
 /// Attachment parameters passed via [`crate::VmConfig::switch`] to wire a VM onto a [`VirtualSwitch`].
 #[derive(Clone)]
@@ -90,12 +93,57 @@ struct SwitchInner {
     pcap: Option<PcapNgWriter>,
 }
 
+#[derive(Default)]
+struct DelayedFrames {
+    pending: Mutex<DelayState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct DelayState {
+    frames: BinaryHeap<Reverse<ScheduledFrame>>,
+    sequence: u64,
+    started: bool,
+    stopped: bool,
+}
+
+impl DelayedFrames {
+    fn next_frame(&self) -> Option<ScheduledFrame> {
+        let mut pending = self.pending.lock().unwrap();
+        while !pending.stopped {
+            let Some(Reverse((due, ..))) = pending.frames.peek() else {
+                pending = self.wake.wait(pending).unwrap();
+                continue;
+            };
+            let wait = due.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return pending.frames.pop().map(|Reverse(frame)| frame);
+            }
+            let (state, _) = self
+                .wake
+                .wait_timeout(pending, wait.min(Duration::from_secs(60)))
+                .unwrap();
+            pending = state;
+        }
+        None
+    }
+}
+
 /// In-process learning Layer-2 Ethernet switch linking multiple `unkernel-rs` VMs.
 pub struct VirtualSwitch {
     name: String,
     inner: Mutex<SwitchInner>,
     total_frames: AtomicU64,
     prng_state: AtomicU64,
+    delayed: Arc<DelayedFrames>,
+}
+
+impl Drop for VirtualSwitch {
+    fn drop(&mut self) {
+        let mut pending = self.delayed.pending.lock().unwrap();
+        pending.stopped = true;
+        self.delayed.wake.notify_one();
+    }
 }
 
 impl VirtualSwitch {
@@ -110,6 +158,7 @@ impl VirtualSwitch {
             }),
             total_frames: AtomicU64::new(0),
             prng_state: AtomicU64::new(0x9e37_79b9_7f4a_7c15),
+            delayed: Arc::new(DelayedFrames::default()),
         })
     }
 
@@ -321,27 +370,64 @@ impl VirtualSwitch {
     }
 
     fn schedule_delayed_delivery(self: &Arc<Self>, port_id: usize, delay_ms: u64, frame: Vec<u8>) {
-        let sw = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("unkernel-switch-delay".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                let irq = {
-                    let mut inner = sw.inner.lock().unwrap();
-                    let Some(port) = inner.ports.get_mut(port_id) else {
-                        return;
-                    };
-                    if port.closed || !port.link_up {
-                        port.dropped_frames += 1;
-                        return;
+        if !self.enqueue_delayed(port_id, Duration::from_millis(delay_ms), frame)
+            && let Some(port) = self.inner.lock().unwrap().ports.get_mut(port_id)
+        {
+            port.dropped_frames += 1;
+        }
+    }
+
+    fn enqueue_delayed(self: &Arc<Self>, port_id: usize, delay: Duration, frame: Vec<u8>) -> bool {
+        let Some(due) = Instant::now().checked_add(delay) else {
+            return false;
+        };
+        let mut pending = self.delayed.pending.lock().unwrap();
+        if pending.frames.len() >= MAX_DELAYED_FRAMES {
+            return false;
+        }
+        if !pending.started {
+            let switch = Arc::downgrade(self);
+            let delayed = Arc::clone(&self.delayed);
+            if std::thread::Builder::new()
+                .name("unkernel-switch-delay".into())
+                .spawn(move || {
+                    while let Some((_, _, port_id, frame)) = delayed.next_frame() {
+                        let Some(switch) = switch.upgrade() else {
+                            break;
+                        };
+                        switch.deliver_delayed(port_id, frame);
                     }
-                    port.rx_frames += 1;
-                    port.rx_queue.push_back(frame);
-                    port.raise_irq.clone()
-                };
-                (irq)();
-            })
-            .ok();
+                })
+                .is_err()
+            {
+                return false;
+            }
+            pending.started = true;
+        }
+        let sequence = pending.sequence;
+        pending.sequence = sequence.wrapping_add(1);
+        pending
+            .frames
+            .push(Reverse((due, sequence, port_id, frame)));
+        self.delayed.wake.notify_one();
+        true
+    }
+
+    fn deliver_delayed(&self, port_id: usize, frame: Vec<u8>) {
+        let irq = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(port) = inner.ports.get_mut(port_id) else {
+                return;
+            };
+            if port.closed || !port.link_up {
+                port.dropped_frames += 1;
+                return;
+            }
+            port.rx_frames += 1;
+            port.rx_queue.push_back(frame);
+            port.raise_irq.clone()
+        };
+        (irq)();
     }
 
     fn forward_from_port(self: &Arc<Self>, src_port_id: usize, frame: &[u8]) {
@@ -662,6 +748,41 @@ impl PcapNgWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_frames_are_delivered_in_deadline_order() {
+        let switch = VirtualSwitch::new("switch0");
+        let (ready, delivered) = std::sync::mpsc::channel();
+        let (mac, ip) = VirtualSwitch::allocate_identity(0);
+        let port = switch.add_port(
+            "guest",
+            mac,
+            ip,
+            Arc::new(move || {
+                let _ = ready.send(());
+            }),
+            None,
+        );
+        switch.schedule_delayed_delivery(port.port_id(), 60_000, vec![1]);
+        switch.schedule_delayed_delivery(port.port_id(), 10, vec![2]);
+        delivered.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(port.recv_frame(), Some(vec![2]));
+    }
+
+    #[test]
+    fn full_delay_queue_counts_dropped_frames() {
+        let switch = VirtualSwitch::new("switch0");
+        let (mac, ip) = VirtualSwitch::allocate_identity(0);
+        let port = switch.add_port("guest", mac, ip, Arc::new(|| {}), None);
+        for _ in 0..=MAX_DELAYED_FRAMES {
+            switch.schedule_delayed_delivery(port.port_id(), 60_000, vec![1]);
+        }
+        assert_eq!(
+            switch.delayed.pending.lock().unwrap().frames.len(),
+            MAX_DELAYED_FRAMES,
+        );
+        assert_eq!(switch.port_stats()[0].dropped_frames, 1);
+    }
     use std::sync::atomic::AtomicUsize;
 
     fn eth_frame(dst: [u8; 6], src: [u8; 6], payload: &[u8]) -> Vec<u8> {
