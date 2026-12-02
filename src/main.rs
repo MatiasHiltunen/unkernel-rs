@@ -116,6 +116,10 @@ struct CommonVmArgs {
     #[arg(long)]
     vm_timeout_ms: Option<u64>,
 
+    /// Fast-forward idle guest clock sleeps (sleep()/nanosleep()) to defeat malware time-bombs
+    #[arg(long)]
+    time_warp: bool,
+
     /// Enable outer Linux Landlock + PR_SET_NO_NEW_PRIVS self-sandboxing
     #[arg(long)]
     sandbox: bool,
@@ -262,6 +266,7 @@ impl CommonVmArgs {
                     || self.ask_net,
                 allow_lan: self.allow_lan,
                 allow_hosts: self.allow_hosts.clone(),
+                deny_all_egress: false,
                 port_forwards,
                 vmi_tls,
                 tls_keylog_file,
@@ -280,6 +285,7 @@ impl CommonVmArgs {
                 approval_callback,
             },
             vm_timeout: self.vm_timeout_ms.map(Duration::from_millis),
+            time_warp: self.time_warp,
             sandbox: self.sandbox,
             require_sandbox: self.require_sandbox,
             forward_console: self.console,

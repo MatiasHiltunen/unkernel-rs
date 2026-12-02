@@ -93,15 +93,24 @@ fn build_net_config(
     mitm_tls: bool,
     mitm_insecure_upstream: bool,
 ) -> PyResult<NetConfig> {
-    let allow_hosts = allow_hosts.unwrap_or_default();
+    let (deny_all_egress, allow_hosts) = match allow_hosts {
+        Some(v) if v.is_empty() => (true, v),
+        Some(v) => (false, v),
+        None => (false, Vec::new()),
+    };
     let mut parsed_fwds = Vec::new();
     if let Some(specs) = port_forwards {
         for spec in specs {
             parsed_fwds.push(PortForward::parse(&spec).map_err(PyValueError::new_err)?);
         }
     }
-    let enabled =
-        net || !allow_hosts.is_empty() || !parsed_fwds.is_empty() || allow_lan || vmi_tls || mitm_tls;
+    let enabled = net
+        || deny_all_egress
+        || !allow_hosts.is_empty()
+        || !parsed_fwds.is_empty()
+        || allow_lan
+        || vmi_tls
+        || mitm_tls;
     let tls_keylog_file = if let Some(path) = tls_keylog {
         let p = PathBuf::from(&path);
         if let Some(parent) = p.parent()
@@ -122,6 +131,7 @@ fn build_net_config(
         enabled,
         allow_lan,
         allow_hosts,
+        deny_all_egress,
         port_forwards: parsed_fwds,
         vmi_tls,
         tls_keylog_file,
@@ -324,6 +334,7 @@ impl PyBootTimings {
     }
 
     #[getter]
+    #[allow(clippy::wrong_self_convention)]
     fn from_cwasm_cache(&self) -> bool {
         self.inner.from_cwasm_cache
     }
@@ -365,7 +376,8 @@ impl PyVmSnapshot {
     /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk.
     fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
         let snap = self.inner.clone();
-        py.allow_threads(move || snap.save(&path)).map_err(to_py_err)
+        py.allow_threads(move || snap.save(&path))
+            .map_err(to_py_err)
     }
 
     /// Load a portable `.uksnap` file previously created by `VmSnapshot.save()`.
@@ -397,6 +409,7 @@ impl PyVmSnapshot {
         ask_sensitive_read=false,
         freeze_on_ask=false,
         on_approval=None,
+        time_warp=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn branch(
@@ -418,6 +431,7 @@ impl PyVmSnapshot {
         ask_sensitive_read: bool,
         freeze_on_ask: bool,
         on_approval: Option<Py<PyAny>>,
+        time_warp: Option<bool>,
     ) -> PyResult<PyVm> {
         let net_override = if net.is_some()
             || allow_lan
@@ -465,7 +479,10 @@ impl PyVmSnapshot {
             None
         };
 
-        let snap = self.inner.clone();
+        let snap = match time_warp {
+            Some(tw) => self.inner.with_time_warp(tw),
+            None => self.inner.clone(),
+        };
         let vm = py
             .allow_threads(move || snap.boot_branch(net_override, monitor_override))
             .map_err(to_py_err)?;
@@ -530,6 +547,7 @@ impl PyVm {
         freeze_on_ask=false,
         on_approval=None,
         vm_timeout_ms=None,
+        time_warp=false,
         sandbox=false,
         require_sandbox=false,
         forward_console=false,
@@ -567,6 +585,7 @@ impl PyVm {
         freeze_on_ask: bool,
         on_approval: Option<Py<PyAny>>,
         vm_timeout_ms: Option<u64>,
+        time_warp: bool,
         sandbox: bool,
         require_sandbox: bool,
         forward_console: bool,
@@ -625,12 +644,15 @@ impl PyVm {
             switch: None,
             monitor: monitor_cfg,
             vm_timeout: vm_timeout_ms.map(Duration::from_millis),
+            time_warp,
             sandbox,
             require_sandbox,
             forward_console,
         };
 
-        let vm = py.allow_threads(move || RsVm::boot(cfg)).map_err(to_py_err)?;
+        let vm = py
+            .allow_threads(move || RsVm::boot(cfg))
+            .map_err(to_py_err)?;
         Ok(Self {
             inner: Mutex::new(Some(vm)),
         })
@@ -652,6 +674,7 @@ impl PyVm {
 
     /// Execute a command `[program, *args]` inside the guest VM.
     #[pyo3(signature = (cmd, *, cwd=None, user=None, env=None, stdin=None, timeout_ms=30_000))]
+    #[allow(clippy::too_many_arguments)]
     fn exec(
         &self,
         py: Python<'_>,
@@ -663,7 +686,9 @@ impl PyVm {
         timeout_ms: Option<u64>,
     ) -> PyResult<PyExecResult> {
         if cmd.is_empty() {
-            return Err(PyValueError::new_err("cmd must be a non-empty list of strings"));
+            return Err(PyValueError::new_err(
+                "cmd must be a non-empty list of strings",
+            ));
         }
         let mut opts = ExecOptions::new(&cmd[0], &cmd[1..]);
         opts.cwd = cwd;
@@ -680,6 +705,7 @@ impl PyVm {
 
     /// Convenience helper to execute a shell command via `sh -c <command>`.
     #[pyo3(signature = (command, *, cwd=None, user=None, env=None, stdin=None, timeout_ms=30_000))]
+    #[allow(clippy::too_many_arguments)]
     fn shell(
         &self,
         py: Python<'_>,
@@ -703,7 +729,13 @@ impl PyVm {
 
     /// Mount a host directory into the running guest via 9P.
     #[pyo3(signature = (host_path, guest_path, *, read_only=false))]
-    fn mount(&self, py: Python<'_>, host_path: String, guest_path: String, read_only: bool) -> PyResult<()> {
+    fn mount(
+        &self,
+        py: Python<'_>,
+        host_path: String,
+        guest_path: String,
+        read_only: bool,
+    ) -> PyResult<()> {
         let hp = PathBuf::from(host_path);
         py.allow_threads(|| {
             self.with_vm(|vm| vm.mount(&hp, &guest_path, read_only).map_err(to_py_err))
@@ -818,7 +850,11 @@ impl PyVm {
 
     #[getter]
     fn timings(&self) -> PyResult<PyBootTimings> {
-        self.with_vm(|vm| Ok(PyBootTimings { inner: vm.timings() }))
+        self.with_vm(|vm| {
+            Ok(PyBootTimings {
+                inner: vm.timings(),
+            })
+        })
     }
 
     #[getter]
@@ -927,8 +963,7 @@ fn run_mcp_stdio(
         distro_file: distro_file.map(PathBuf::from),
         bundle_file: bundle_file.map(PathBuf::from),
         cache_dir: cache_dir.map(PathBuf::from),
-        unkernel_version: unkernel_version
-            .unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
+        unkernel_version: unkernel_version.unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
         offline,
         rebuild_cache: false,
         jit,
@@ -942,6 +977,7 @@ fn run_mcp_stdio(
         switch: None,
         monitor: MonitorConfig::default(),
         vm_timeout: None,
+        time_warp: false,
         sandbox,
         require_sandbox,
         forward_console: false,

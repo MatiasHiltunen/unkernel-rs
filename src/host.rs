@@ -153,6 +153,9 @@ pub struct VmConfig {
     /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
     pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
+    /// Fast-forward idle guest clock waits (`sleep()`, `nanosleep()`, `setTimeout()`) by advancing
+    /// a virtual clock offset in `clock_time_get` / `poll_oneoff` (defeats malware time-bombs).
+    pub time_warp: bool,
     pub sandbox: bool,
     pub require_sandbox: bool,
     pub forward_console: bool,
@@ -180,6 +183,7 @@ impl Default for VmConfig {
             switch: None,
             monitor: MonitorConfig::default(),
             vm_timeout: None,
+            time_warp: false,
             sandbox: false,
             require_sandbox: false,
             forward_console: false,
@@ -236,6 +240,13 @@ impl VmSnapshot {
         monitor: Option<MonitorConfig>,
     ) -> Result<Vm> {
         Vm::branch_from_snapshot(self, net, monitor)
+    }
+
+    /// Return a cloned snapshot with `time_warp` overridden for subsequent `boot_branch()` calls.
+    pub fn with_time_warp(&self, enabled: bool) -> Self {
+        let mut copy = self.clone();
+        copy.base_config.time_warp = enabled;
+        copy
     }
 
     /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk so it can be
@@ -414,6 +425,8 @@ struct VmState {
     initrd: Arc<Vec<u8>>,
     disks: Vec<BlockDevice>,
     forward_console: bool,
+    time_warp: bool,
+    virtual_offset_ns: AtomicU64,
     vm_deadline: Option<Instant>,
 
     // Exported linear-memory address of `wasm_host_irqs` (0 until boot instance attaches)
@@ -507,16 +520,21 @@ impl VmState {
 
     fn monotonic_ns(&self) -> u64 {
         let paused = self.pause.paused_ns();
-        let raw = (self.boot_instant.elapsed().as_nanos() as u64).saturating_sub(paused);
+        let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
+        let raw = (self.boot_instant.elapsed().as_nanos() as u64)
+            .saturating_sub(paused)
+            .saturating_add(warp);
         let prev = self.last_monotonic_ns.fetch_max(raw, Ordering::Relaxed);
         prev.max(raw)
     }
 
     fn realtime_ns(&self) -> u64 {
-        SystemTime::now()
+        let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
+        (SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos() as u64
+            .as_nanos() as u64)
+            .saturating_add(warp)
     }
 
     fn set_irq_bits(&self, bits: u32) {
@@ -1507,11 +1525,26 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 }
                 let wait = if min_wait_ns == u64::MAX {
                     Duration::from_millis(50)
+                } else if vm.time_warp && min_wait_ns >= 20_000_000 {
+                    // Brief 2ms yield lets host vsock/net IRQs wake immediately with ~0% idle CPU
+                    Duration::from_millis(2)
                 } else {
                     Duration::from_nanos(min_wait_ns.min(50_000_000))
                 };
-                let (g, _) = vm.wake_cv.wait_timeout(guard, wait).unwrap();
+                let (g, wait_res) = vm.wake_cv.wait_timeout(guard, wait).unwrap();
                 guard = g;
+                if vm.time_warp
+                    && wait_res.timed_out()
+                    && min_wait_ns != u64::MAX
+                    && min_wait_ns >= 20_000_000
+                    && vm.pending_irqs() == 0
+                    && guard.is_empty()
+                    && !vm.exited.load(Ordering::SeqCst)
+                {
+                    // Advance virtual clock up to 10s per idle tick (~5,000x sleep speedup)
+                    let advance = min_wait_ns.min(10_000_000_000);
+                    vm.virtual_offset_ns.fetch_add(advance, Ordering::Relaxed);
+                }
                 events = collect_ready(guard.len());
             }
             drop(guard);
@@ -1730,6 +1763,7 @@ impl Vm {
 
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
         let net_enabled = cfg.net.enabled
+            || cfg.net.deny_all_egress
             || !cfg.net.allow_hosts.is_empty()
             || cfg.net.vmi_tls
             || cfg.net.mitm_tls
@@ -1808,6 +1842,8 @@ impl Vm {
             initrd: Arc::new(artifacts.initrd),
             disks,
             forward_console: cfg.forward_console,
+            time_warp: cfg.time_warp,
+            virtual_offset_ns: AtomicU64::new(0),
             vm_deadline,
             irq_addr: AtomicUsize::new(0),
             resumers: Mutex::new(HashMap::new()),
@@ -1828,9 +1864,13 @@ impl Vm {
             exit_code: AtomicI32::new(0),
         });
 
-        let state_irq = state.clone();
+        // Use Weak<VmState> inside vsock/net IRQ callbacks to avoid Arc reference cycles
+        // that would otherwise pin the entire SharedMemory allocation after Vm::drop().
+        let state_irq = Arc::downgrade(&state);
         let vsock = VsockHost::new(Arc::new(move || {
-            state_irq.set_irq_bits(IRQ_VSOCK_BIT);
+            if let Some(st) = state_irq.upgrade() {
+                st.set_irq_bits(IRQ_VSOCK_BIT);
+            }
         }));
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
@@ -1842,9 +1882,11 @@ impl Vm {
         let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
 
         if let Some(att) = cfg.switch.clone() {
-            let st_irq = state.clone();
+            let st_irq = Arc::downgrade(&state);
             let raise_irq: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                st_irq.set_irq_bits(IRQ_NET_BIT);
+                if let Some(st) = st_irq.upgrade() {
+                    st.set_irq_bits(IRQ_NET_BIT);
+                }
             });
             let port = att.switch.add_port(
                 att.node_name.clone(),
@@ -1896,7 +1938,7 @@ impl Vm {
             } else {
                 None
             };
-            let st_net = state.clone();
+            let st_net = Arc::downgrade(&state);
             let net = NetStack::new_with_tls(
                 net_cfg,
                 host_resolvers,
@@ -1904,7 +1946,9 @@ impl Vm {
                 vmi_tls_ctx,
                 mitm_ca.clone(),
                 Arc::new(move || {
-                    st_net.set_irq_bits(IRQ_NET_BIT);
+                    if let Some(st) = st_net.upgrade() {
+                        st.set_irq_bits(IRQ_NET_BIT);
+                    }
                 }),
             );
             *state.net.lock().unwrap() = Some(Arc::new(NetStackDevice(net)));
@@ -2308,11 +2352,20 @@ impl Vm {
         if let Some(h) = self.boot_thread.lock().unwrap().take() {
             let _ = h.join();
         }
-        let drain_until = Instant::now() + Duration::from_millis(500);
+        let drain_until = Instant::now() + Duration::from_millis(1500);
         while self.state.active_kthreads.load(Ordering::SeqCst) > 0 && Instant::now() < drain_until
         {
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Release subsystem handles eagerly so SharedMemory and overlays drop immediately
+        if let Some(vsock) = self.state.vsock.lock().unwrap().take() {
+            vsock.shutdown();
+        }
+        if let Some(net) = self.state.net.lock().unwrap().take() {
+            net.shutdown();
+        }
+        self.state.open_files.lock().unwrap().clear();
+        self.state.resumers.lock().unwrap().clear();
         for d in &self.state.disks {
             let _ = d.flush();
         }

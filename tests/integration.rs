@@ -1779,3 +1779,130 @@ fn cli_audit_pkg_catches_exfil_and_sensitive_read() {
         "expected blocked DNS/TCP exfil finding: {report}"
     );
 }
+
+#[test]
+fn deny_all_egress_blocks_public_dns_and_tcp() {
+    use std::sync::{Arc, Mutex};
+
+    let events: Arc<Mutex<Vec<AuditEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ev_sink = events.clone();
+
+    let mut cfg = test_vm_config();
+    cfg.net = NetConfig {
+        enabled: true,
+        deny_all_egress: true,
+        ..Default::default()
+    };
+    cfg.monitor = MonitorConfig {
+        audit_enabled: true,
+        audit_callback: Some(Arc::new(move |ev| {
+            ev_sink.lock().unwrap().push(ev);
+        })),
+        ..Default::default()
+    };
+
+    let vm = Vm::boot(cfg).expect("boot VM with deny_all_egress");
+    let _ = vm.exec(&ExecOptions::shell(
+        "wget -T 2 -qO- http://example.com 2>/dev/null || true; nc -w 2 1.1.1.1 443 2>/dev/null || true",
+    ));
+    vm.shutdown();
+
+    let evs = events.lock().unwrap();
+    let mut saw_dns_deny = false;
+    let mut saw_tcp_deny = false;
+    for ev in evs.iter() {
+        match ev {
+            AuditEvent::NetDns {
+                domain, decision, ..
+            } if domain == "example.com" => {
+                assert_eq!(decision, "deny_allowlist");
+                saw_dns_deny = true;
+            }
+            AuditEvent::NetConnect { ip, decision, .. } if ip == "1.1.1.1" => {
+                assert_eq!(decision, "deny_allowlist");
+                saw_tcp_deny = true;
+            }
+            AuditEvent::NetDns { decision, .. } | AuditEvent::NetConnect { decision, .. } => {
+                assert_ne!(decision, "allow", "unexpected allowed egress: {ev:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_dns_deny, "expected blocked DNS for example.com");
+    assert!(saw_tcp_deny, "expected blocked TCP for 1.1.1.1:443");
+}
+
+#[test]
+fn time_warp_fast_forwards_guest_sleep() {
+    let mut cfg = test_vm_config();
+    cfg.time_warp = true;
+    let vm = Vm::boot(cfg).expect("boot VM with time_warp");
+
+    let wall_start = std::time::Instant::now();
+    let res = vm
+        .exec(&ExecOptions::shell(
+            "t0=$(cut -d' ' -f1 /proc/uptime); sleep 60; t1=$(cut -d' ' -f1 /proc/uptime); echo \"$t0 $t1\"",
+        ))
+        .expect("exec time_warp sleep 60");
+    let wall_elapsed = wall_start.elapsed();
+    vm.shutdown();
+
+    assert_eq!(res.exit_code, Some(0));
+    let out = String::from_utf8_lossy(&res.stdout);
+    let parts: Vec<f64> = out
+        .split_whitespace()
+        .filter_map(|s| s.parse::<f64>().ok())
+        .collect();
+    assert_eq!(parts.len(), 2, "unexpected uptime output: {out:?}");
+    let guest_delta = parts[1] - parts[0];
+    assert!(
+        guest_delta >= 55.0,
+        "expected guest uptime to jump by >=55s, got {guest_delta:.2}s (out={out:?})"
+    );
+    assert!(
+        wall_elapsed < std::time::Duration::from_secs(10),
+        "expected sleep 60 to finish in <10s wall-clock under time_warp, took {wall_elapsed:?}"
+    );
+}
+
+#[test]
+fn vm_drop_reclaims_shared_memory() {
+    fn current_rss_kib() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    // Warm up once, then measure RSS delta across 6 sequential 128 MiB VM lifecycles.
+    // Before fixing the vsock/net Arc<VmState> cycle, 6 VMs leaked ~768 MiB permanently.
+    {
+        let mut cfg = test_vm_config();
+        cfg.net.enabled = true;
+        let vm = Vm::boot(cfg).expect("warm-up VM");
+        let _ = vm.exec(&ExecOptions::shell("echo warmup"));
+        vm.shutdown();
+    }
+    let rss_before = current_rss_kib().unwrap_or(0);
+
+    for _ in 0..6 {
+        let mut cfg = test_vm_config();
+        cfg.net.enabled = true;
+        let vm = Vm::boot(cfg).expect("cycle VM");
+        let res = vm.exec(&ExecOptions::shell("echo ok")).expect("exec");
+        assert_eq!(res.exit_code, Some(0));
+        vm.shutdown();
+    }
+    let rss_after = current_rss_kib().unwrap_or(0);
+
+    if rss_before > 0 && rss_after > 0 {
+        let growth_mib = rss_after.saturating_sub(rss_before) as f64 / 1024.0;
+        assert!(
+            growth_mib < 256.0,
+            "RSS grew by {growth_mib:.1} MiB across 6 VMs (before={rss_before} KiB, after={rss_after} KiB) — possible SharedMemory leak!"
+        );
+    }
+}

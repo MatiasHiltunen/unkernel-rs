@@ -159,3 +159,43 @@ def test_portable_snapshot_save_load_and_branch():
             r = branch.shell("cat /work/saved.txt")
             assert r.ok
             assert r.stdout_text.strip() == "portable_state"
+
+
+def test_empty_allow_hosts_denies_all_egress():
+    events = []
+    with unkernel_rs.Vm(
+        net=True,
+        allow_hosts=[],
+        audit=True,
+        on_audit=events.append,
+    ) as vm:
+        vm.shell("wget -T 2 -qO- http://example.com 2>/dev/null || true; nc -w 2 1.1.1.1 443 2>/dev/null || true")
+
+    net_events = [e for e in events if str(e.get("event", "")).startswith("net.")]
+    assert net_events, "expected audited blocked net events"
+    assert all(e.get("decision") != "allow" for e in net_events), f"unexpected allow: {net_events}"
+    assert any(e.get("event") == "net.dns" and e.get("domain") == "example.com" and e.get("decision") == "deny_allowlist" for e in net_events)
+    assert any(e.get("event") == "net.connect" and e.get("ip") == "1.1.1.1" and e.get("decision") == "deny_allowlist" for e in net_events)
+
+
+def test_time_warp_on_vm_and_snapshot_branch():
+    import time
+
+    with unkernel_rs.Vm(time_warp=True) as vm:
+        t0 = time.monotonic()
+        r = vm.shell("a=$(cut -d' ' -f1 /proc/uptime); sleep 60; b=$(cut -d' ' -f1 /proc/uptime); echo \"$a $b\"")
+        wall = time.monotonic() - t0
+        assert r.ok
+        a, b = map(float, r.stdout_text.strip().split())
+        assert b - a >= 55.0
+        assert wall < 10.0
+        snap = vm.snapshot()
+
+    with snap.branch(time_warp=True) as branch:
+        t0 = time.monotonic()
+        r = branch.shell("a=$(cut -d' ' -f1 /proc/uptime); sleep 45; b=$(cut -d' ' -f1 /proc/uptime); echo \"$a $b\"")
+        wall = time.monotonic() - t0
+        assert r.ok
+        a, b = map(float, r.stdout_text.strip().split())
+        assert b - a >= 40.0
+        assert wall < 10.0

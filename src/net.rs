@@ -130,6 +130,9 @@ pub struct NetConfig {
     /// Matches exact domain or subdomains; when non-empty, raw-IP connections are blocked unless
     /// resolved via an allowed DNS query.
     pub allow_hosts: Vec<String>,
+    /// Strictly deny all outbound DNS and TCP connections while keeping the virtual NIC + audit
+    /// pipeline active so every attempted destination is recorded (`decision = "deny_allowlist"`).
+    pub deny_all_egress: bool,
     /// Optional inbound host-to-guest TCP port forwards (QEMU SLiRP `hostfwd` style).
     pub port_forwards: Vec<PortForward>,
     /// Method 1: Zero-touch host-side VMI `SharedMemory` TLS key extraction & HTTPS plaintext auditing.
@@ -438,6 +441,9 @@ impl NetStack {
     }
 
     fn is_ip_allowed(&self, ip: u32) -> bool {
+        if self.cfg.deny_all_egress {
+            return false;
+        }
         if ip == GW_IP {
             // QEMU SLIRP convention: 10.0.2.2 aliases host 127.0.0.1 ONLY when --allow-lan is set
             return self.cfg.allow_lan && self.cfg.allow_hosts.is_empty();
@@ -456,6 +462,9 @@ impl NetStack {
     }
 
     fn is_domain_allowed(&self, name: &str) -> bool {
+        if self.cfg.deny_all_egress {
+            return false;
+        }
         if self.cfg.allow_hosts.is_empty() {
             return true;
         }

@@ -107,6 +107,7 @@ class VmSnapshot:
         ask_sensitive_read: bool = False,
         freeze_on_ask: bool = False,
         on_approval: Optional[ApprovalCallback] = None,
+        time_warp: Optional[bool] = None,
     ) -> "Vm": ...
 
 class Vm:
@@ -143,6 +144,7 @@ class Vm:
         freeze_on_ask: bool = False,
         on_approval: Optional[ApprovalCallback] = None,
         vm_timeout_ms: Optional[int] = None,
+        time_warp: bool = False,
         sandbox: bool = False,
         require_sandbox: bool = False,
         forward_console: bool = False,
