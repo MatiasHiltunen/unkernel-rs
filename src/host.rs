@@ -6,7 +6,9 @@ use crate::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifact
 use crate::disk::{BlockDevice, DiskSnapshot, create_disk_from_kwsparse};
 use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
-use crate::kwtty::{ExecOptions, ExecResult, exec_subprocess, run_interactive_pty};
+use crate::kwtty::{
+    ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_stdio_pipes,
+};
 use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
 use crate::net::{NetConfig, NetDevice, NetStack, NetStackDevice, load_host_resolvers};
 use crate::sandbox::{
@@ -2270,6 +2272,12 @@ impl Vm {
         args: &[String],
     ) -> Result<i32> {
         run_interactive_pty(&self.vsock, cols, rows, user, cwd, program, args)
+    }
+
+    /// Run a guest command with raw non-PTY bidirectional stdio pipes bridged directly to host
+    /// stdin/stdout/stderr (ideal for sandboxing stdio JSON-RPC MCP servers via `wrap-mcp`).
+    pub fn run_stdio_pipes(&self, opts: &ExecOptions) -> Result<i32> {
+        run_stdio_pipes(&self.vsock, opts)
     }
 
     pub fn jit_stats(&self) -> JitStats {

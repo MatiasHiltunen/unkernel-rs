@@ -1906,3 +1906,85 @@ fn vm_drop_reclaims_shared_memory() {
         );
     }
 }
+
+#[test]
+fn cli_wrap_mcp_sandboxes_guest_stdio_server() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use tempfile::TempDir;
+
+    let bin = env!("CARGO_BIN_EXE_unkernel-rs");
+    let dir = TempDir::new().expect("tempdir");
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("secret.txt"), "SANDBOXED_MCP_DATA").unwrap();
+
+    // Minimal POSIX sh JSON-RPC 2.0 MCP server running inside the air-gapped guest VM
+    let guest_mcp_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","serverInfo":{"name":"guest-mcp","version":"0.1"}}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      data=$(cat /work/secret.txt)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$data"
+      ;;
+  esac
+done
+"#;
+
+    let mut child = Command::new(bin)
+        .args([
+            "wrap-mcp",
+            "--mount",
+            &format!("{}:/work:ro", work.display()),
+            "--",
+            "sh",
+            "-c",
+            guest_mcp_script,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn unkernel-rs wrap-mcp");
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read"}}}}"#
+        )
+        .unwrap();
+    }
+    drop(child.stdin.take());
+
+    let output = child.wait_with_output().expect("wait wrap-mcp");
+    assert!(
+        output.status.success(),
+        "wrap-mcp failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("clean JSON-RPC line on stdout"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected 2 JSON-RPC responses, got: {stdout}"
+    );
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "guest-mcp");
+    assert_eq!(
+        lines[1]["result"]["content"][0]["text"],
+        "SANDBOXED_MCP_DATA"
+    );
+}

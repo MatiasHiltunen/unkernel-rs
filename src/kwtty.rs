@@ -468,3 +468,89 @@ pub fn run_interactive_pty(
     stream.close();
     Ok(exit_code)
 }
+
+/// Raw non-PTY bidirectional stdio bridge over `kwtty` (`pipes = true`).
+///
+/// Forwards host `stdin` -> guest `stdin` (with clean `FRAME_STDIN_EOF` on EOF),
+/// guest `stdout` -> host `stdout` (flushed immediately per frame, zero `\r\n` mangling),
+/// and guest `stderr` -> host `stderr`. Ideal for sandboxing JSON-RPC stdio MCP servers
+/// (`unkernel-rs wrap-mcp`).
+pub fn run_stdio_pipes(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<i32> {
+    use std::io::{Read, Write};
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let stream = connect_kwtty_retry(vsock, deadline)?;
+    let open_payload = encode_open_payload(
+        0,
+        0,
+        true,
+        None,
+        Some(&opts.program),
+        &opts.args,
+        opts.cwd.as_deref(),
+        opts.user.as_deref(),
+        &opts.env,
+    )?;
+    let open_frame = encode_frame(FRAME_OPEN, 0, &open_payload)?;
+    stream
+        .write_all_deadline(&open_frame, Some(deadline))
+        .map_err(|e| format_err!("kwtty stdio write OPEN failed: {e}"))?;
+    let _pid = read_opened(&stream, Some(deadline))?;
+
+    let tx_stream = stream.clone();
+    std::thread::Builder::new()
+        .name("kwtty-stdio-stdin".into())
+        .spawn(move || {
+            let mut stdin = io::stdin().lock();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stdin.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(frame) = encode_frame(FRAME_DATA, 0, &buf[..n])
+                    && tx_stream.write_all_deadline(&frame, None).is_err()
+                {
+                    return;
+                }
+            }
+            if let Ok(eof) = encode_frame(FRAME_STDIN_EOF, 0, &[]) {
+                let _ = tx_stream.write_all_deadline(&eof, None);
+            }
+        })
+        .ok();
+
+    let mut exit_code = 0i32;
+    loop {
+        match read_frame(&stream, None) {
+            Ok((FRAME_DATA, _, payload)) => {
+                let mut out = io::stdout().lock();
+                if out.write_all(&payload).is_err() || out.flush().is_err() {
+                    break;
+                }
+            }
+            Ok((FRAME_STDERR, _, payload)) => {
+                let mut err = io::stderr().lock();
+                let _ = err.write_all(&payload);
+                let _ = err.flush();
+            }
+            Ok((FRAME_EXIT, _, payload)) => {
+                if payload.len() >= 2 {
+                    exit_code = if payload[0] == 0 {
+                        payload[1] as i32
+                    } else {
+                        128 + payload[1] as i32
+                    };
+                }
+                break;
+            }
+            Ok((FRAME_ERROR, _, payload)) => {
+                stream.reset();
+                bail!("kwtty stdio error: {}", String::from_utf8_lossy(&payload));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    stream.close();
+    Ok(exit_code)
+}

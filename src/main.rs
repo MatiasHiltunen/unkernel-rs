@@ -369,6 +369,32 @@ enum Commands {
         vm: CommonVmArgs,
     },
 
+    /// Sandbox any third-party stdio MCP server (npx/uvx/python/node) inside an isolated VM
+    WrapMcp {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+
+        /// Optional setup shell command run as root before launching the MCP server (stderr only)
+        #[arg(long)]
+        setup: Option<String>,
+
+        /// Guest user to run the MCP server as
+        #[arg(short = 'u', long)]
+        user: Option<String>,
+
+        /// Guest working directory
+        #[arg(short = 'w', long)]
+        cwd: Option<String>,
+
+        /// Environment variable KEY=VALUE (repeatable)
+        #[arg(short = 'e', long = "env")]
+        env: Vec<String>,
+
+        /// MCP server command and arguments (after --)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+
     /// Detonate and audit a package install or script inside a disposable VM with VMI + zero-MITM TLS
     AuditPkg {
         #[command(flatten)]
@@ -523,6 +549,14 @@ fn run() -> Result<i32> {
             unkernel_rs::run_mcp_stdio(cfg)?;
             Ok(0)
         }
+        Commands::WrapMcp {
+            vm,
+            setup,
+            user,
+            cwd,
+            env,
+            cmd,
+        } => cmd_wrap_mcp(vm, setup, user, cwd, env, cmd),
         Commands::AuditPkg {
             vm,
             ecosystem,
@@ -753,6 +787,53 @@ fn terminal_size() -> (u16, u16) {
 #[cfg(not(unix))]
 fn terminal_size() -> (u16, u16) {
     (80, 24)
+}
+
+fn cmd_wrap_mcp(
+    vm_args: CommonVmArgs,
+    setup: Option<String>,
+    user: Option<String>,
+    cwd: Option<String>,
+    env: Vec<String>,
+    cmd: Vec<String>,
+) -> Result<i32> {
+    let cfg = vm_args.to_vm_config()?;
+    let vm = Vm::boot(cfg)?;
+
+    if let Some(setup_cmd) = setup {
+        let mut s_opts = ExecOptions::shell(setup_cmd);
+        s_opts.user = Some("root".to_string());
+        s_opts.timeout_ms = Some(180_000);
+        let res = vm.exec(&s_opts)?;
+        // Never pollute stdout (reserved strictly for JSON-RPC 2.0 MCP frames)
+        if !res.stdout.is_empty() {
+            let _ = io::stderr().write_all(&res.stdout);
+        }
+        if !res.stderr.is_empty() {
+            let _ = io::stderr().write_all(&res.stderr);
+        }
+        if res.exit_code != Some(0) {
+            vm.shutdown();
+            wasmtime::bail!(
+                "wrap-mcp --setup command failed with exit={:?}",
+                res.exit_code
+            );
+        }
+    }
+
+    let mut opts = ExecOptions::new(&cmd[0], &cmd[1..]);
+    opts.user = user;
+    opts.cwd = cwd;
+    opts.timeout_ms = None;
+    for pair in env {
+        if let Some((k, v)) = pair.split_once('=') {
+            opts.env.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    let code = vm.run_stdio_pipes(&opts)?;
+    vm.shutdown();
+    Ok(code)
 }
 
 fn cmd_shell(vm_args: CommonVmArgs, user: Option<String>, cwd: Option<String>) -> Result<i32> {
