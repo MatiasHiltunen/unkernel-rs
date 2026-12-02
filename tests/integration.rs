@@ -1751,6 +1751,18 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
 }
 
 #[test]
+fn cli_audit_pkg_reports_failed_guest_commands() {
+    let output = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .args(["audit-pkg", "--offline", "--json", "--cmd", "exit 7"])
+        .output()
+        .expect("run failed audit command");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("audit report");
+    assert_eq!(report["verdict"], "ERROR");
+    assert_eq!(report["exit_code"], 7);
+}
+
+#[test]
 fn cli_audit_pkg_catches_exfil_and_sensitive_read() {
     let bin = env!("CARGO_BIN_EXE_unkernel-rs");
     let dir = TempDir::new().expect("tempdir");

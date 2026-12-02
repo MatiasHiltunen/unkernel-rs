@@ -65,7 +65,7 @@ Or via Python (`uvx`) with zero Rust toolchain required:
 
 ### Supply-Chain Detonation (`audit-pkg`)
 
-Detonate and audit untrusted `npm`, `pip`, `apk`, or custom install scripts inside a disposable VM with registry-only egress, automatic `--vmi-tls`, sensitive credential tripwires (`.env`, `.npmrc`, `.ssh`, `.aws`), and a CI-ready `--json` scorecard (exits `2` on suspicious findings):
+Detonate and audit untrusted `npm`, `pip`, `apk`, or custom install scripts inside a disposable VM with registry-only egress, automatic `--vmi-tls`, sensitive credential tripwires (`.env`, `.npmrc`, `.ssh`, `.aws`), and a CI-ready `--json` scorecard. The command exits `2` for suspicious findings, `1` for a failed audit command, and `0` for a successful audit command with no findings.
 
 ```bash
 unkernel-rs audit-pkg --ecosystem npm lodash --json
