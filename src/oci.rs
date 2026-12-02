@@ -258,14 +258,12 @@ fn unpack_layer_tar<R: Read>(reader: R, rootfs: &Path) -> Result<()> {
                 }
             }
         } else if etype.is_symlink() {
+            #[cfg(unix)]
             if let Ok(Some(link_target)) = entry.link_name() {
                 if dst.symlink_metadata().is_ok() {
                     let _ = fs::remove_file(&dst);
                 }
-                #[cfg(unix)]
-                {
-                    let _ = std::os::unix::fs::symlink(&link_target, &dst);
-                }
+                let _ = std::os::unix::fs::symlink(&link_target, &dst);
             }
         } else if etype.is_hard_link()
             && let Ok(Some(link_target)) = entry.link_name()
