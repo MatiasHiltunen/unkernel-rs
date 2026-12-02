@@ -1045,15 +1045,24 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let p = req_ptr as usize;
             let dev = vm.mem_read_u32(p) as usize;
             let op = vm.mem_read_u32(p + 4);
-            let off = vm.mem_read_u64(p + 8) * 512;
             let bytes = vm.mem_read_u64(p + 16);
             let nseg = vm.mem_read_u32(p + 24) as usize;
             let Some(disk) = vm.disks.get(dev) else {
                 return -ENODEV;
             };
-            if op != OP_FLUSH && off.saturating_add(bytes) > disk.size {
-                return -EIO;
-            }
+            // A flush has no data range and the guest can leave its sector unset.
+            let off = if op == OP_FLUSH {
+                0
+            } else {
+                let Some(offset) = vm
+                    .mem_read_u64(p + 8)
+                    .checked_mul(512)
+                    .filter(|&offset| offset <= disk.size && bytes <= disk.size - offset)
+                else {
+                    return -EIO;
+                };
+                offset
+            };
             match op {
                 OP_READ => {
                     let mut cur_off = off;
