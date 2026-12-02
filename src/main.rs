@@ -427,7 +427,7 @@ enum Commands {
         #[arg(long)]
         cmd: Option<String>,
 
-        /// Emit structured JSON scorecard (exits 2 on suspicious findings, 0 on clean)
+        /// Emit a JSON scorecard (exit 2 for suspicious findings, 1 for a failed command, 0 on success)
         #[arg(long)]
         json: bool,
     },
@@ -1999,7 +1999,12 @@ fn cmd_audit_pkg(
     }
 
     let suspicious = !blocked_network.is_empty() || !sensitive_reads.is_empty();
-    let verdict = if suspicious { "SUSPICIOUS" } else { "PASS" };
+    let succeeded = res.exit_code == Some(0) && res.signal.is_none();
+    let (verdict, status) = match (suspicious, succeeded) {
+        (true, _) => ("SUSPICIOUS", 2),
+        (false, true) => ("PASS", 0),
+        (false, false) => ("ERROR", 1),
+    };
 
     let diff_json: Vec<serde_json::Value> = diffs
         .iter()
@@ -2018,6 +2023,7 @@ fn cmd_audit_pkg(
         "ecosystem": eco,
         "command": shell_cmd,
         "exit_code": res.exit_code,
+        "signal": res.signal,
         "summary": {
             "proc_execs": proc_execs,
             "unique_comms": unique_comms.into_iter().collect::<Vec<_>>(),
@@ -2038,6 +2044,9 @@ fn cmd_audit_pkg(
         println!("  Verdict:          {verdict}");
         println!("  Ecosystem:        {eco}");
         println!("  Exit code:        {:?}", res.exit_code);
+        if let Some(signal) = res.signal {
+            println!("  Signal:           {signal}");
+        }
         println!(
             "  Processes seen:   {} execs",
             report["summary"]["proc_execs"]
@@ -2068,5 +2077,5 @@ fn cmd_audit_pkg(
         }
     }
 
-    Ok(if suspicious { 2 } else { 0 })
+    Ok(status)
 }
