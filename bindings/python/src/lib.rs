@@ -42,7 +42,7 @@ fn make_audit_callback(cb: Py<PyAny>) -> unkernel_rs::AuditCallback {
     let cb = Arc::new(cb);
     Arc::new(move |ev: AuditEvent| {
         if let Ok(json_str) = serde_json::to_string(&ev) {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 if let Ok(dict) = json_str_to_py(py, &json_str) {
                     let _ = cb.call1(py, (dict,));
                 }
@@ -58,7 +58,7 @@ fn make_approval_callback(cb: Py<PyAny>) -> unkernel_rs::ApprovalCallback {
             Ok(s) => s,
             Err(_) => return ApprovalDecision::DenyOnce,
         };
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let Ok(dict) = json_str_to_py(py, &json_str) else {
                 return ApprovalDecision::DenyOnce;
             };
@@ -167,7 +167,7 @@ fn build_monitor_config(
 }
 
 /// Captured output and exit status from running a command inside a guest VM.
-#[pyclass(name = "ExecResult")]
+#[pyclass(name = "ExecResult", from_py_object)]
 #[derive(Clone)]
 pub struct PyExecResult {
     inner: RsExecResult,
@@ -228,7 +228,7 @@ impl PyExecResult {
 }
 
 /// Summary of staged changes inside a Copy-on-Write (`:cow`) 9P workspace.
-#[pyclass(name = "WorkspaceDiff")]
+#[pyclass(name = "WorkspaceDiff", from_py_object)]
 #[derive(Clone)]
 pub struct PyWorkspaceDiff {
     inner: RsWorkspaceDiff,
@@ -273,7 +273,7 @@ impl PyWorkspaceDiff {
 }
 
 /// Live guest Linux process metadata read directly from Wasm SharedMemory (Level-3 VMI).
-#[pyclass(name = "ProcInfo")]
+#[pyclass(name = "ProcInfo", from_py_object)]
 #[derive(Clone)]
 pub struct PyProcInfo {
     inner: RsProcInfo,
@@ -310,7 +310,7 @@ impl PyProcInfo {
 }
 
 /// Boot and AOT load timing telemetry for a VM.
-#[pyclass(name = "BootTimings")]
+#[pyclass(name = "BootTimings", from_py_object)]
 #[derive(Clone)]
 pub struct PyBootTimings {
     inner: RsBootTimings,
@@ -365,14 +365,14 @@ impl PyVmSnapshot {
     /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk.
     fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
         let snap = self.inner.clone();
-        py.allow_threads(move || snap.save(&path)).map_err(to_py_err)
+        py.detach(move || snap.save(&path)).map_err(to_py_err)
     }
 
     /// Load a portable `.uksnap` file previously created by `VmSnapshot.save()`.
     #[staticmethod]
     fn load(py: Python<'_>, path: String) -> PyResult<Self> {
         let snap = py
-            .allow_threads(move || RsVmSnapshot::load(&path))
+            .detach(move || RsVmSnapshot::load(&path))
             .map_err(to_py_err)?;
         Ok(Self { inner: snap })
     }
@@ -467,7 +467,7 @@ impl PyVmSnapshot {
 
         let snap = self.inner.clone();
         let vm = py
-            .allow_threads(move || snap.boot_branch(net_override, monitor_override))
+            .detach(move || snap.boot_branch(net_override, monitor_override))
             .map_err(to_py_err)?;
         Ok(PyVm {
             inner: Mutex::new(Some(Arc::new(vm))),
@@ -633,7 +633,7 @@ impl PyVm {
             forward_console,
         };
 
-        let vm = py.allow_threads(move || RsVm::boot(cfg)).map_err(to_py_err)?;
+        let vm = py.detach(move || RsVm::boot(cfg)).map_err(to_py_err)?;
         Ok(Self {
             inner: Mutex::new(Some(Arc::new(vm))),
         })
@@ -677,7 +677,7 @@ impl PyVm {
         opts.stdin = stdin;
         opts.timeout_ms = timeout_ms;
 
-        let res = py.allow_threads(|| self.with_vm(|vm| vm.exec(&opts).map_err(to_py_err)))?;
+        let res = py.detach(|| self.with_vm(|vm| vm.exec(&opts).map_err(to_py_err)))?;
         Ok(PyExecResult { inner: res })
     }
 
@@ -708,7 +708,7 @@ impl PyVm {
     #[pyo3(signature = (host_path, guest_path, *, read_only=false))]
     fn mount(&self, py: Python<'_>, host_path: String, guest_path: String, read_only: bool) -> PyResult<()> {
         let hp = PathBuf::from(host_path);
-        py.allow_threads(|| {
+        py.detach(|| {
             self.with_vm(|vm| vm.mount(&hp, &guest_path, read_only).map_err(to_py_err))
         })
     }
@@ -716,12 +716,12 @@ impl PyVm {
     /// Mount a host directory into the running guest with Copy-on-Write isolation.
     fn mount_cow(&self, py: Python<'_>, host_path: String, guest_path: String) -> PyResult<()> {
         let hp = PathBuf::from(host_path);
-        py.allow_threads(|| self.with_vm(|vm| vm.mount_cow(&hp, &guest_path).map_err(to_py_err)))
+        py.detach(|| self.with_vm(|vm| vm.mount_cow(&hp, &guest_path).map_err(to_py_err)))
     }
 
     /// Capture a forkable in-memory snapshot of the VM's ext4 disk overlay and `:cow` workspaces.
     fn snapshot(&self, py: Python<'_>) -> PyResult<PyVmSnapshot> {
-        let snap = py.allow_threads(|| self.with_vm(|vm| vm.snapshot().map_err(to_py_err)))?;
+        let snap = py.detach(|| self.with_vm(|vm| vm.snapshot().map_err(to_py_err)))?;
         Ok(PyVmSnapshot { inner: snap })
     }
 
@@ -760,7 +760,7 @@ impl PyVm {
 
     /// Commit all staged `:cow` changes back to the host directory.
     fn commit_workspace(&self, py: Python<'_>, guest_path: String) -> PyResult<PyWorkspaceDiff> {
-        let d = py.allow_threads(|| {
+        let d = py.detach(|| {
             self.with_vm(|vm| vm.commit_workspace(&guest_path).map_err(to_py_err))
         })?;
         Ok(PyWorkspaceDiff { inner: d })
@@ -838,7 +838,7 @@ impl PyVm {
     fn shutdown(&self, py: Python<'_>) {
         let vm = self.inner.lock().unwrap().take();
         if let Some(vm) = vm {
-            py.allow_threads(move || {
+            py.detach(move || {
                 vm.shutdown();
             });
         }
@@ -949,11 +949,11 @@ fn run_mcp_stdio(
         require_sandbox,
         forward_console: false,
     };
-    py.allow_threads(move || unkernel_rs::run_mcp_stdio(cfg))
+    py.detach(move || unkernel_rs::run_mcp_stdio(cfg))
         .map_err(to_py_err)
 }
 
-#[pymodule]
+#[pymodule(gil_used = true)]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("DEFAULT_UNKERNEL_VERSION", DEFAULT_UNKERNEL_VERSION)?;
     m.add_function(wrap_pyfunction!(default_cache_dir, m)?)?;
