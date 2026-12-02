@@ -10,7 +10,7 @@ use crate::vsock::{VsockHost, VsockStream};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -313,14 +313,7 @@ impl CowLayer {
             return Err(ENOENT);
         }
         let host_path = resolve_confined(host_root, rel, false)?;
-        let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
-        if meta.file_type().is_symlink() {
-            return Err(EACCES);
-        }
-        if meta.is_dir() {
-            return Err(EISDIR);
-        }
-        let data = fs::read(&host_path).map_err(io_to_errno)?;
+        let (data, meta) = read_cow_file(&host_path)?;
         let mode = meta_perm(&meta);
         self.entries.insert(
             key,
@@ -548,10 +541,10 @@ impl CowLayer {
             return Ok(None);
         }
         match resolve_confined(host_root, rel, false) {
-            Ok(hp) => match fs::read(&hp) {
-                Ok(b) => Ok(Some(b)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(io_to_errno(e)),
+            Ok(hp) => match read_cow_file(&hp) {
+                Ok((data, _)) => Ok(Some(data)),
+                Err(ENOENT) => Ok(None),
+                Err(e) => Err(e),
             },
             Err(ENOENT) => Ok(None),
             Err(e) => Err(e),
@@ -583,8 +576,8 @@ impl CowLayer {
                         let same = meta.is_file()
                             && resolve_confined(host_root, &rel, false)
                                 .ok()
-                                .and_then(|hp| fs::read(&hp).ok())
-                                .is_some_and(|hb| hb == *data);
+                                .and_then(|hp| read_cow_file(&hp).ok())
+                                .is_some_and(|(host_data, _)| host_data == *data);
                         if !same {
                             modified.push(k.clone());
                         }
@@ -648,7 +641,7 @@ impl CowLayer {
         for k in opaques {
             let rel = rel_from_key(&k);
             if let Ok(hp) = resolve_confined(host_root, &rel, false)
-                && hp.is_dir()
+                && fs::symlink_metadata(&hp).is_ok_and(|meta| meta.is_dir())
             {
                 fs::remove_dir_all(&hp)?;
             }
@@ -668,8 +661,21 @@ impl CowLayer {
             let rel = rel_from_key(&k);
             let hp = resolve_confined(host_root, &rel, true)
                 .map_err(|e| format_err!("commit mkdir {k}: errno {e}"))?;
-            fs::create_dir_all(&hp)?;
-            let _ = set_unix_mode(&hp, mode);
+            match fs::create_dir(&hp) {
+                Ok(()) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(&hp)?.is_dir() => {}
+                Err(e) => return Err(e.into()),
+            }
+            #[cfg(unix)]
+            {
+                let (dir, _) = open_cow_path(&hp, OpenOptions::new().read(true), None)
+                    .map_err(|e| format_err!("commit open directory {k}: errno {e}"))?;
+                let _ = set_handle_mode(&dir, mode);
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
         }
 
         // 4. Write created/modified files and symlinks
@@ -685,13 +691,23 @@ impl CowLayer {
                     if let Some(parent) = hp.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::write(&hp, data)?;
-                    let _ = set_unix_mode(&hp, *mode);
+                    let (mut file, meta) = open_cow_path(
+                        &hp,
+                        OpenOptions::new().write(true).create(true).truncate(false),
+                        Some(*mode),
+                    )
+                    .map_err(|e| format_err!("commit open file {k}: errno {e}"))?;
+                    if !meta.is_file() {
+                        bail!("commit file {k}: expected a regular file");
+                    }
+                    file.set_len(0)?;
+                    file.write_all(data)?;
+                    let _ = set_handle_mode(&file, *mode);
                 }
                 CowEntry::Symlink { target, .. } => {
                     let hp = resolve_confined(host_root, &rel, true)
                         .map_err(|e| format_err!("commit symlink {k}: errno {e}"))?;
-                    if hp.exists() {
+                    if fs::symlink_metadata(&hp).is_ok() {
                         let _ = fs::remove_file(&hp);
                     }
                     let _ = create_symlink(target, &hp);
@@ -2278,6 +2294,55 @@ fn open_nofollow(oo: &OpenOptions, host_path: &Path) -> std::result::Result<File
     oo.open(host_path).map_err(io_to_errno)
 }
 
+fn open_cow_path(
+    path: &Path,
+    options: &mut OpenOptions,
+    mode: Option<u32>,
+) -> std::result::Result<(File, fs::Metadata), u32> {
+    configure_open_options(options, mode);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = open_nofollow(options, path)?;
+    let meta = file.metadata().map_err(io_to_errno)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(EACCES);
+        }
+    }
+    Ok((file, meta))
+}
+
+fn read_cow_file(path: &Path) -> std::result::Result<(Vec<u8>, fs::Metadata), u32> {
+    let (mut file, meta) = open_cow_path(path, OpenOptions::new().read(true), None)?;
+    if meta.is_dir() {
+        return Err(EISDIR);
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(io_to_errno)?;
+    Ok((data, meta))
+}
+
+fn set_handle_mode(file: &File, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, mode);
+        Ok(())
+    }
+}
+
 fn set_unix_mode(host_path: &Path, mode: u32) -> std::result::Result<(), u32> {
     #[cfg(unix)]
     {
@@ -2539,5 +2604,34 @@ impl Writer {
         self.buf[4] = mtype;
         self.buf[5..7].copy_from_slice(&tag.to_le_bytes());
         self.buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cow_host_reads_keep_regular_file_and_missing_path_behavior() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::write(host.path().join("entry"), b"workspace data")?;
+        let layer = CowLayer::default();
+        assert_eq!(
+            layer.read_file(host.path(), Path::new("entry")),
+            Ok(Some(b"workspace data".to_vec()))
+        );
+        assert_eq!(layer.read_file(host.path(), Path::new("absent")), Ok(None));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cow_reads_require_a_direct_file() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::write(host.path().join("entry"), b"workspace data")?;
+        std::os::unix::fs::symlink("entry", host.path().join("alias"))?;
+        let layer = CowLayer::default();
+        assert!(layer.read_file(host.path(), Path::new("alias")).is_err());
+        Ok(())
     }
 }
