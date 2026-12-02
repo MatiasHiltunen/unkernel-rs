@@ -613,112 +613,189 @@ impl CowLayer {
 
     fn commit(&mut self, host_root: &Path, guest_path: &str) -> Result<WorkspaceDiff> {
         let diff = self.diff(host_root, guest_path);
+        if self.entries.is_empty() && self.opaque_dirs.is_empty() {
+            return Ok(diff);
+        }
 
-        // 1. Apply deletions (deepest paths first)
-        let mut whiteouts: Vec<String> = self
+        let mut commit = WorkspaceCommit {
+            scratch: tempfile::Builder::new()
+                .prefix(".unkernel-cow-")
+                .tempdir_in(host_root)?,
+            undo: Vec::new(),
+        };
+        if let Err(error) = self.apply_commit(host_root, &mut commit) {
+            return Err(commit.rollback(error));
+        }
+        self.entries.clear();
+        self.opaque_dirs.clear();
+        Ok(diff)
+    }
+
+    fn apply_commit(&self, host_root: &Path, commit: &mut WorkspaceCommit) -> Result<()> {
+        let mut staged = Vec::new();
+        for (key, entry) in &self.entries {
+            if key.is_empty() {
+                continue;
+            }
+            let path = commit.scratch.path().join(format!("new-{}", staged.len()));
+            match entry {
+                CowEntry::File { data, mode, .. } => {
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)?;
+                    file.write_all(data)?;
+                    set_handle_mode(&file, *mode)?;
+                }
+                CowEntry::Symlink { target, .. } => {
+                    create_symlink(target, &path)
+                        .map_err(|errno| format_err!("stage symlink {key}: errno {errno}"))?;
+                }
+                CowEntry::Dir { .. } | CowEntry::Whiteout => continue,
+            }
+            staged.push((key, path));
+        }
+
+        let mut whiteouts: Vec<&String> = self
             .entries
             .iter()
             .filter(|(_, e)| matches!(e, CowEntry::Whiteout))
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| k)
             .collect();
         whiteouts.sort_by_key(|k| std::cmp::Reverse(k.len()));
         for k in whiteouts {
-            let rel = rel_from_key(&k);
-            if let Ok(hp) = resolve_confined(host_root, &rel, false)
-                && let Ok(meta) = fs::symlink_metadata(&hp)
-            {
-                if meta.is_dir() {
-                    fs::remove_dir_all(&hp)?;
-                } else {
-                    fs::remove_file(&hp)?;
-                }
-            }
+            commit.remove(host_root, k, false)?;
         }
 
-        // 2. Clear replaced opaque directories on host before materializing new children
-        let mut opaques: Vec<String> = self.opaque_dirs.iter().cloned().collect();
+        let mut opaques: Vec<&String> = self.opaque_dirs.iter().collect();
         opaques.sort_by_key(|k| k.len());
         for k in opaques {
-            let rel = rel_from_key(&k);
-            if let Ok(hp) = resolve_confined(host_root, &rel, false)
-                && fs::symlink_metadata(&hp).is_ok_and(|meta| meta.is_dir())
-            {
-                fs::remove_dir_all(&hp)?;
-            }
+            commit.remove(host_root, k, true)?;
         }
 
-        // 3. Create directories (shortest paths first)
-        let mut dirs: Vec<(String, u32)> = self
+        let mut dirs: Vec<(&String, u32)> = self
             .entries
             .iter()
             .filter_map(|(k, e)| match e {
-                CowEntry::Dir { mode, .. } => Some((k.clone(), *mode)),
+                CowEntry::Dir { mode, .. } => Some((k, *mode)),
                 _ => None,
             })
             .collect();
         dirs.sort_by_key(|(k, _)| k.len());
-        for (k, mode) in dirs {
-            let rel = rel_from_key(&k);
-            let hp = resolve_confined(host_root, &rel, true)
+        for (k, _) in &dirs {
+            let hp = resolve_confined(host_root, &rel_from_key(k), true)
                 .map_err(|e| format_err!("commit mkdir {k}: errno {e}"))?;
             match fs::create_dir(&hp) {
-                Ok(()) => {}
+                Ok(()) => commit.undo.push(WorkspaceUndo::RemoveDir(hp)),
                 Err(e)
                     if e.kind() == io::ErrorKind::AlreadyExists
                         && fs::symlink_metadata(&hp)?.is_dir() => {}
                 Err(e) => return Err(e.into()),
             }
-            #[cfg(unix)]
-            {
-                let (dir, _) = open_cow_path(&hp, OpenOptions::new().read(true), None)
-                    .map_err(|e| format_err!("commit open directory {k}: errno {e}"))?;
-                let _ = set_handle_mode(&dir, mode);
-            }
-            #[cfg(not(unix))]
-            let _ = mode;
         }
 
-        // 4. Write created/modified files and symlinks
-        for (k, entry) in &self.entries {
-            if k.is_empty() {
-                continue;
-            }
-            let rel = rel_from_key(k);
-            match entry {
-                CowEntry::File { data, mode, .. } => {
-                    let hp = resolve_confined(host_root, &rel, true)
-                        .map_err(|e| format_err!("commit file {k}: errno {e}"))?;
-                    if let Some(parent) = hp.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let (mut file, meta) = open_cow_path(
-                        &hp,
-                        OpenOptions::new().write(true).create(true).truncate(false),
-                        Some(*mode),
-                    )
-                    .map_err(|e| format_err!("commit open file {k}: errno {e}"))?;
-                    if !meta.is_file() {
-                        bail!("commit file {k}: expected a regular file");
-                    }
-                    file.set_len(0)?;
-                    file.write_all(data)?;
-                    let _ = set_handle_mode(&file, *mode);
+        for (key, source) in staged {
+            let path = resolve_confined(host_root, &rel_from_key(key), true)
+                .map_err(|errno| format_err!("commit {key}: errno {errno}"))?;
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => {
+                    bail!("commit {key}: destination is a directory");
                 }
-                CowEntry::Symlink { target, .. } => {
-                    let hp = resolve_confined(host_root, &rel, true)
-                        .map_err(|e| format_err!("commit symlink {k}: errno {e}"))?;
-                    if fs::symlink_metadata(&hp).is_ok() {
-                        let _ = fs::remove_file(&hp);
-                    }
-                    let _ = create_symlink(target, &hp);
-                }
-                CowEntry::Dir { .. } | CowEntry::Whiteout => {}
+                Ok(_) => commit.back_up(&path)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
+            fs::rename(source, &path)?;
+            commit.undo.push(WorkspaceUndo::RemoveFile(path));
         }
 
-        self.entries.clear();
-        self.opaque_dirs.clear();
-        Ok(diff)
+        // Defer final directory modes until children are in place.
+        #[cfg(unix)]
+        for (key, mode) in dirs.into_iter().rev() {
+            let path = resolve_confined(host_root, &rel_from_key(key), false)
+                .map_err(|errno| format_err!("commit directory {key}: errno {errno}"))?;
+            let (dir, meta) = open_cow_path(&path, OpenOptions::new().read(true), None)
+                .map_err(|errno| format_err!("commit open directory {key}: errno {errno}"))?;
+            set_handle_mode(&dir, mode)?;
+            commit
+                .undo
+                .push(WorkspaceUndo::RestoreMode(dir, meta.permissions()));
+        }
+        Ok(())
+    }
+}
+
+enum WorkspaceUndo {
+    Restore {
+        backup: PathBuf,
+        path: PathBuf,
+    },
+    RemoveFile(PathBuf),
+    RemoveDir(PathBuf),
+    #[cfg(unix)]
+    RestoreMode(File, fs::Permissions),
+}
+
+struct WorkspaceCommit {
+    scratch: tempfile::TempDir,
+    undo: Vec<WorkspaceUndo>,
+}
+
+impl WorkspaceCommit {
+    fn remove(&mut self, root: &Path, key: &str, directory_only: bool) -> Result<()> {
+        if key.is_empty() {
+            bail!("cannot remove the workspace root");
+        }
+        let path = match resolve_confined(root, &rel_from_key(key), false) {
+            Ok(path) => path,
+            Err(ENOENT) => return Ok(()),
+            Err(errno) => bail!("commit remove {key}: errno {errno}"),
+        };
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !directory_only || meta.is_dir() => self.back_up(&path)?,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
+    fn back_up(&mut self, path: &Path) -> io::Result<()> {
+        let backup = self
+            .scratch
+            .path()
+            .join(format!("backup-{}", self.undo.len()));
+        fs::rename(path, &backup)?;
+        self.undo.push(WorkspaceUndo::Restore {
+            backup,
+            path: path.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    fn rollback(self, cause: wasmtime::Error) -> wasmtime::Error {
+        let mut failures = Vec::new();
+        for action in self.undo.into_iter().rev() {
+            let result = match action {
+                WorkspaceUndo::Restore { backup, path } => fs::rename(backup, path),
+                WorkspaceUndo::RemoveFile(path) => fs::remove_file(path),
+                WorkspaceUndo::RemoveDir(path) => fs::remove_dir(path),
+                #[cfg(unix)]
+                WorkspaceUndo::RestoreMode(file, mode) => file.set_permissions(mode),
+            };
+            if let Err(error) = result {
+                failures.push(error.to_string());
+            }
+        }
+        if failures.is_empty() {
+            return cause;
+        }
+        let recovery = self.scratch.keep();
+        format_err!(
+            "{cause:#}: workspace rollback failed ({}). Backup files are at {}",
+            failures.join(", "),
+            recovery.display()
+        )
     }
 }
 
@@ -2610,6 +2687,47 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_commit_restores_host_files_and_keeps_staged_edits() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::write(host.path().join("keep.txt"), b"original")?;
+        fs::write(host.path().join("occupied"), b"regular file")?;
+        let mut layer = CowLayer::default();
+        layer.entries.insert("keep.txt".into(), CowEntry::Whiteout);
+        layer.entries.insert(
+            "occupied/new.txt".into(),
+            CowEntry::File {
+                data: b"staged".to_vec(),
+                mode: 0o644,
+                mtime: 0,
+            },
+        );
+        assert!(layer.commit(host.path(), "/work").is_err());
+        assert_eq!(fs::read(host.path().join("keep.txt"))?, b"original");
+        assert_eq!(layer.entries.len(), 2);
+        assert_eq!(fs::read_dir(host.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_symlink_commit_preserves_the_overlay() -> Result<()> {
+        let host = tempfile::tempdir()?;
+        fs::write(host.path().join("entry"), b"workspace data")?;
+        let mut layer = CowLayer::default();
+        layer.entries.insert(
+            "alias".into(),
+            CowEntry::Symlink {
+                target: "entry".into(),
+                mtime: 0,
+            },
+        );
+        assert!(layer.commit(host.path(), "/work").is_err());
+        assert!(layer.entries.contains_key("alias"));
+        assert_eq!(fs::read(host.path().join("entry"))?, b"workspace data");
+        Ok(())
+    }
 
     #[test]
     fn cow_host_reads_keep_regular_file_and_missing_path_behavior() -> Result<()> {

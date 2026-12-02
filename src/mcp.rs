@@ -158,7 +158,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "vm_commit",
-            "description": "Atomically commit all staged Copy-on-Write (:cow) changes for a workspace back to the host directory.",
+            "description": "Commit staged Copy-on-Write (:cow) changes to the host directory, with rollback if a change fails.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
