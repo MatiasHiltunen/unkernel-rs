@@ -121,7 +121,8 @@ impl PortForward {
 }
 
 /// Egress network configuration for the guest VM (air-gapped by default).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct NetConfig {
     pub enabled: bool,
     /// Allow connections to private/LAN/loopback IPv4 ranges (disabled by default for SSRF/homelab safety).
@@ -131,10 +132,12 @@ pub struct NetConfig {
     /// resolved via an allowed DNS query.
     pub allow_hosts: Vec<String>,
     /// Optional inbound host-to-guest TCP port forwards (QEMU SLiRP `hostfwd` style).
+    #[serde(skip)]
     pub port_forwards: Vec<PortForward>,
     /// Method 1: Zero-touch host-side VMI `SharedMemory` TLS key extraction & HTTPS plaintext auditing.
     pub vmi_tls: bool,
     /// Optional pre-opened host file where Method 1 appends Wireshark `SSLKEYLOGFILE` entries.
+    #[serde(skip)]
     pub tls_keylog_file: Option<Arc<Mutex<File>>>,
     /// Method 2: Opt-in transparent host TLS MITM proxy using an ephemeral per-VM Root CA
     /// installed into the disposable guest trust store.

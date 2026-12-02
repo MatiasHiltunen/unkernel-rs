@@ -190,11 +190,14 @@ pub type AuditCallback = Arc<dyn Fn(AuditEvent) + Send + Sync>;
 pub type ApprovalCallback = Arc<dyn Fn(&ApprovalRequest) -> ApprovalDecision + Send + Sync>;
 
 /// Monitoring, interactive approval, and freeze-on-ask configuration for [`crate::VmConfig`].
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MonitorConfig {
     /// Emit audit events to this callback (in addition to `audit_file` if set).
+    #[serde(skip)]
     pub audit_callback: Option<AuditCallback>,
     /// Optional pre-opened JSONL audit log file (opened before Landlock).
+    #[serde(skip)]
     pub audit_file: Option<Arc<Mutex<File>>>,
     /// Emit audit events even when no approval gates are enabled.
     pub audit_enabled: bool,
@@ -208,6 +211,7 @@ pub struct MonitorConfig {
     pub freeze_on_ask: bool,
     /// Optional synchronous callback for resolving approvals; when `None`, approvals wait on
     /// [`crate::Vm::resolve_approval`] (used by NDJSON `serve` mode and async controllers).
+    #[serde(skip)]
     pub approval_callback: Option<ApprovalCallback>,
 }
 

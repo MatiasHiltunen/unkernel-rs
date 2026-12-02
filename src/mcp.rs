@@ -311,7 +311,7 @@ fn call_tool(state: &mut McpState, name: &str, args: &Value) -> Result<Value> {
             if let Some(t) = args.get("timeout_ms").and_then(|v| v.as_u64()) {
                 opts.timeout_ms = Some(t);
             }
-            let branch = snap.boot_branch(None, None)?;
+            let branch = snap.boot_with_runtime_policy(&state.base_cfg)?;
             let res = branch.exec(&opts)?;
             let diffs: Vec<Value> = branch
                 .diff_all_workspaces()

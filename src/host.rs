@@ -224,6 +224,19 @@ struct PortableVmSnapshot {
     data_disk_snapshot: bool,
     disk: Option<DiskSnapshot>,
     workspaces: Vec<WorkspaceSnapshot>,
+    #[serde(default)]
+    policy: PortableVmPolicy,
+}
+
+#[derive(Default, Serialize, serde::Deserialize)]
+#[serde(default)]
+struct PortableVmPolicy {
+    offline: bool,
+    sandbox: bool,
+    require_sandbox: bool,
+    vm_timeout: Option<Duration>,
+    net: NetConfig,
+    monitor: MonitorConfig,
 }
 
 impl VmSnapshot {
@@ -238,8 +251,52 @@ impl VmSnapshot {
         Vm::branch_from_snapshot(self, net, monitor)
     }
 
+    pub(crate) fn boot_with_runtime_policy(&self, local: &VmConfig) -> Result<Vm> {
+        let mut cfg = self.branch_config();
+        cfg.net = local.net.clone();
+        cfg.monitor = local.monitor.clone();
+        cfg.cache_dir.clone_from(&local.cache_dir);
+        cfg.offline |= local.offline;
+        cfg.sandbox |= local.sandbox;
+        cfg.require_sandbox |= local.require_sandbox;
+        cfg.vm_timeout = cfg.vm_timeout.into_iter().chain(local.vm_timeout).min();
+        Vm::boot(cfg)
+    }
+
+    fn branch_config(&self) -> VmConfig {
+        let mut cfg = self.base_config.clone();
+        if let Some(disk) = &self.disk {
+            cfg.data_disk = Some(disk.base_path.clone());
+            cfg.data_disk_ro = false;
+            cfg.data_disk_snapshot = true;
+            cfg.data_disk_snapshot_state = Some(disk.clone());
+        }
+        cfg.workspace_snapshots.clone_from(&self.workspaces);
+        for workspace in &self.workspaces {
+            let guest_path = workspace.guest_path.trim_end_matches('/');
+            if let Some(mount) = cfg
+                .mounts
+                .iter_mut()
+                .find(|mount| mount.guest_path.trim_end_matches('/') == guest_path)
+            {
+                mount.copy_on_write = true;
+                mount.read_only = false;
+            } else {
+                cfg.mounts.push(MountSpec {
+                    host_path: workspace.host_root.clone(),
+                    guest_path: workspace.guest_path.clone(),
+                    read_only: false,
+                    copy_on_write: true,
+                });
+            }
+        }
+        cfg
+    }
+
     /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk so it can be
     /// reloaded and branched in a later process or shared across machines.
+    /// The archive records runtime policy. Open logs, callbacks, and host port forwards
+    /// are supplied by the process that boots the branch.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         use flate2::Compression;
         use flate2::write::GzEncoder;
@@ -262,6 +319,14 @@ impl VmSnapshot {
             data_disk_snapshot: self.base_config.data_disk_snapshot,
             disk: self.disk.clone(),
             workspaces: self.workspaces.clone(),
+            policy: PortableVmPolicy {
+                offline: self.base_config.offline,
+                sandbox: self.base_config.sandbox,
+                require_sandbox: self.base_config.require_sandbox,
+                vm_timeout: self.base_config.vm_timeout,
+                net: self.base_config.net.clone(),
+                monitor: self.base_config.monitor.clone(),
+            },
         };
         let mut out = Vec::from(*SNAPSHOT_MAGIC);
         let mut enc = GzEncoder::new(&mut out, Compression::fast());
@@ -294,6 +359,12 @@ impl VmSnapshot {
             data_disk: portable.data_disk,
             data_disk_ro: portable.data_disk_ro,
             data_disk_snapshot: portable.data_disk_snapshot,
+            offline: portable.policy.offline,
+            sandbox: portable.policy.sandbox,
+            require_sandbox: portable.policy.require_sandbox,
+            vm_timeout: portable.policy.vm_timeout,
+            net: portable.policy.net,
+            monitor: portable.policy.monitor,
             ..VmConfig::default()
         };
         Ok(Self {
@@ -1672,10 +1743,8 @@ impl Vm {
             );
         }
 
-        // Preserve a clean blueprint config for Tier-A snapshot branching (without transient
-        // snapshot payloads or callback closures).
+        // Keep the effective runtime policy and clear transient snapshot payloads.
         let mut boot_config = cfg.clone();
-        boot_config.monitor = MonitorConfig::default();
         boot_config.data_disk_snapshot_state = None;
         boot_config.workspace_snapshots.clear();
 
@@ -2123,38 +2192,12 @@ impl Vm {
         net: Option<NetConfig>,
         monitor: Option<MonitorConfig>,
     ) -> Result<Self> {
-        let mut cfg = snap.base_config.clone();
+        let mut cfg = snap.branch_config();
         if let Some(n) = net {
             cfg.net = n;
         }
         if let Some(m) = monitor {
             cfg.monitor = m;
-        }
-        if let Some(d) = &snap.disk {
-            cfg.data_disk = Some(d.base_path.clone());
-            cfg.data_disk_ro = false;
-            cfg.data_disk_snapshot = true;
-            cfg.data_disk_snapshot_state = Some(d.clone());
-        }
-        cfg.workspace_snapshots = snap.workspaces.clone();
-        // Ensure every snapshotted workspace is mounted as :cow on the branch
-        for ws in &snap.workspaces {
-            let want = ws.guest_path.trim_end_matches('/');
-            if let Some(m) = cfg
-                .mounts
-                .iter_mut()
-                .find(|m| m.guest_path.trim_end_matches('/') == want)
-            {
-                m.copy_on_write = true;
-                m.read_only = false;
-            } else {
-                cfg.mounts.push(MountSpec {
-                    host_path: ws.host_root.clone(),
-                    guest_path: ws.guest_path.clone(),
-                    read_only: false,
-                    copy_on_write: true,
-                });
-            }
         }
         Self::boot(cfg)
     }
@@ -2328,6 +2371,42 @@ impl Drop for Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_keeps_runtime_policy_across_save_and_load() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("checkpoint.uksnap");
+        let snapshot = VmSnapshot {
+            base_config: VmConfig {
+                offline: true,
+                sandbox: true,
+                require_sandbox: true,
+                vm_timeout: Some(Duration::from_secs(8)),
+                net: NetConfig {
+                    enabled: true,
+                    allow_hosts: vec!["example.org".to_string()],
+                    ..NetConfig::default()
+                },
+                monitor: MonitorConfig {
+                    audit_enabled: true,
+                    ask_fs_write: true,
+                    freeze_on_ask: true,
+                    ..MonitorConfig::default()
+                },
+                ..VmConfig::default()
+            },
+            disk: None,
+            workspaces: Vec::new(),
+        };
+        snapshot.save(&path)?;
+        let config = VmSnapshot::load(&path)?.branch_config();
+        assert!(config.offline && config.sandbox && config.require_sandbox);
+        assert_eq!(config.vm_timeout, Some(Duration::from_secs(8)));
+        assert_eq!(config.net.allow_hosts, ["example.org"]);
+        assert!(config.monitor.audit_enabled && config.monitor.ask_fs_write);
+        assert!(config.monitor.freeze_on_ask);
+        Ok(())
+    }
 
     #[test]
     fn mount_spec_parsing() {
