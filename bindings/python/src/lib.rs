@@ -470,7 +470,7 @@ impl PyVmSnapshot {
             .allow_threads(move || snap.boot_branch(net_override, monitor_override))
             .map_err(to_py_err)?;
         Ok(PyVm {
-            inner: Mutex::new(Some(vm)),
+            inner: Mutex::new(Some(Arc::new(vm))),
         })
     }
 }
@@ -478,16 +478,19 @@ impl PyVmSnapshot {
 /// A live disposable Linux 7.x micro-VM running inside Wasmtime.
 #[pyclass(name = "Vm")]
 pub struct PyVm {
-    inner: Mutex<Option<RsVm>>,
+    inner: Mutex<Option<Arc<RsVm>>>,
 }
 
 impl PyVm {
     fn with_vm<T>(&self, f: impl FnOnce(&RsVm) -> PyResult<T>) -> PyResult<T> {
-        let guard = self.inner.lock().unwrap();
-        let vm = guard
+        let vm = self
+            .inner
+            .lock()
+            .unwrap()
             .as_ref()
+            .cloned()
             .ok_or_else(|| PyRuntimeError::new_err("VM has already been shut down"))?;
-        f(vm)
+        f(&vm)
     }
 }
 
@@ -632,7 +635,7 @@ impl PyVm {
 
         let vm = py.allow_threads(move || RsVm::boot(cfg)).map_err(to_py_err)?;
         Ok(Self {
-            inner: Mutex::new(Some(vm)),
+            inner: Mutex::new(Some(Arc::new(vm))),
         })
     }
 

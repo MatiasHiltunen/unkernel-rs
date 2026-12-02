@@ -1,4 +1,6 @@
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import unkernel_rs
@@ -87,6 +89,27 @@ def test_freeze_on_ask_approval_callback():
         assert not res.ok
 
     assert any(r.get("kind") == "net_connect" for r in seen_requests)
+
+
+def test_manual_approval_while_exec_is_running():
+    with tempfile.TemporaryDirectory() as workspace, unkernel_rs.Vm(
+        mounts=[f"{workspace}:/work:cow"],
+        ask_fs_write=True,
+        freeze_on_ask=True,
+    ) as vm, ThreadPoolExecutor(max_workers=1) as executor:
+        command = executor.submit(vm.shell, "mkdir /work/staged-dir", timeout_ms=10_000)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            requests = vm.pending_approvals()
+            if requests:
+                assert vm.resolve_approval(requests[0]["approval_id"], "allow_once")
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("Guest command did not publish its approval request")
+        result = command.result(timeout=3)
+        assert result.ok, result.stderr_text
+        assert "staged-dir" in vm.workspace_diff("/work").created
 
 
 def test_inbound_tcp_port_forward_http():
