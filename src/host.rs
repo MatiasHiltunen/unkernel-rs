@@ -295,11 +295,13 @@ impl VmSnapshot {
 
     /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk so it can be
     /// reloaded and branched in a later process or shared across machines.
+    /// The archive embeds the captured data disk as sparse blocks.
     /// The archive records runtime policy. Open logs, callbacks, and host port forwards
     /// are supplied by the process that boots the branch.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         use flate2::Compression;
         use flate2::write::GzEncoder;
+        use std::io::Write;
 
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -328,26 +330,29 @@ impl VmSnapshot {
                 monitor: self.base_config.monitor.clone(),
             },
         };
-        let mut out = Vec::from(*SNAPSHOT_MAGIC);
-        let mut enc = GzEncoder::new(&mut out, Compression::fast());
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut out = tempfile::NamedTempFile::new_in(parent)?;
+        out.write_all(SNAPSHOT_MAGIC)?;
+        let mut enc = GzEncoder::new(out, Compression::fast());
         serde_json::to_writer(&mut enc, &portable)?;
-        enc.finish()?;
-
-        let tmp = path.with_extension("uksnap.tmp");
-        std::fs::write(&tmp, &out)?;
-        std::fs::rename(&tmp, path)?;
+        enc.finish()?.persist(path)?;
         Ok(())
     }
 
     /// Load a portable `.uksnap` file previously created by [`VmSnapshot::save`].
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
         use flate2::read::GzDecoder;
+        use std::io::Read;
 
-        let raw = std::fs::read(path.as_ref())?;
-        if raw.len() < SNAPSHOT_MAGIC.len() || &raw[..SNAPSHOT_MAGIC.len()] != SNAPSHOT_MAGIC {
+        let mut file = std::fs::File::open(path)?;
+        let mut header = [0; SNAPSHOT_MAGIC.len()];
+        if file.read_exact(&mut header).is_err() || &header != SNAPSHOT_MAGIC {
             bail!("invalid snapshot file (missing UKSP1 magic header)");
         }
-        let dec = GzDecoder::new(&raw[SNAPSHOT_MAGIC.len()..]);
+        let dec = GzDecoder::new(std::io::BufReader::new(file));
         let portable: PortableVmSnapshot = serde_json::from_reader(dec)?;
         let base_config = VmConfig {
             memory_mib: portable.memory_mib,
@@ -2169,7 +2174,15 @@ impl Vm {
                 let mut opts = ExecOptions::new("sync", Vec::<String>::new());
                 opts.user = Some("root".to_string());
                 opts.timeout_ms = Some(5_000);
-                let _ = exec_subprocess(&self.vsock, &opts);
+                let result = self
+                    .exec(&opts)
+                    .context("flush guest disk before snapshot")?;
+                if result.exit_code != Some(0) || result.signal.is_some() {
+                    bail!(
+                        "guest disk sync failed before snapshot: {}",
+                        result.stderr_lossy()
+                    );
+                }
             }
             Some(data_dev.snapshot()?)
         } else {

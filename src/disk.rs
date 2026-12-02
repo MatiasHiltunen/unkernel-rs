@@ -2,12 +2,14 @@
 //! overlay disk) and native `KWSPARS1` (optional gzip) sparse disk template unpacker.
 
 use flate2::read::GzDecoder;
+use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use wasmtime::error::Context;
 use wasmtime::{Result, bail};
 
@@ -71,22 +73,24 @@ fn erofs_error() -> io::Error {
 }
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn DeviceIoControl(
+        h_device: *mut core::ffi::c_void,
+        dw_io_control_code: u32,
+        lp_in_buffer: *const core::ffi::c_void,
+        n_in_buffer_size: u32,
+        lp_out_buffer: *mut core::ffi::c_void,
+        n_out_buffer_size: u32,
+        lp_bytes_returned: *mut u32,
+        lp_overlapped: *mut core::ffi::c_void,
+    ) -> i32;
+}
+
+#[cfg(windows)]
 fn mark_sparse(file: &File) {
     use std::os::windows::io::AsRawHandle;
     const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn DeviceIoControl(
-            h_device: *mut core::ffi::c_void,
-            dw_io_control_code: u32,
-            lp_in_buffer: *const core::ffi::c_void,
-            n_in_buffer_size: u32,
-            lp_out_buffer: *mut core::ffi::c_void,
-            n_out_buffer_size: u32,
-            lp_bytes_returned: *mut u32,
-            lp_overlapped: *mut core::ffi::c_void,
-        ) -> i32;
-    }
     let mut bytes_returned: u32 = 0;
     unsafe {
         let _ = DeviceIoControl(
@@ -203,19 +207,160 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
     Ok(size)
 }
 
-#[derive(Serialize, Deserialize)]
+const SNAPSHOT_CHUNK_SIZE: usize = 1 << 20;
+
+#[cfg(windows)]
+fn disk_data_ranges(file: &File, size: u64) -> Option<Vec<Range<u64>>> {
+    use std::os::windows::io::AsRawHandle;
+    const FSCTL_QUERY_ALLOCATED_RANGES: u32 = 0x0009_40CF;
+    let request = [0i64, i64::try_from(size).ok()?];
+    let mut ranges = vec![[0i64; 2]; 4096];
+    let mut returned = 0;
+    // SAFETY: The request and output are buffers of FILE_ALLOCATED_RANGE_BUFFER pairs.
+    let status = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_QUERY_ALLOCATED_RANGES,
+            request.as_ptr().cast(),
+            size_of_val(&request) as u32,
+            ranges.as_mut_ptr().cast(),
+            size_of_val(ranges.as_slice()) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if status == 0 {
+        return None;
+    }
+    let count = returned as usize / size_of::<[i64; 2]>();
+    ranges
+        .get(..count)?
+        .iter()
+        .map(|&[start, len]| {
+            let start = u64::try_from(start).ok()?;
+            let end = start.checked_add(u64::try_from(len).ok()?)?.min(size);
+            Some(start..end)
+        })
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn disk_data_ranges(file: &File, size: u64) -> Option<Vec<Range<u64>>> {
+    use std::os::fd::AsRawFd;
+    let size = libc::off_t::try_from(size).ok()?;
+    let mut offset = 0;
+    let mut ranges = Vec::new();
+    while offset < size {
+        // SAFETY: file owns the descriptor. Offset lookups do not alter file data.
+        let start = unsafe { libc::lseek(file.as_raw_fd(), offset, libc::SEEK_DATA) };
+        if start < 0 {
+            return (io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO))
+                .then_some(ranges);
+        }
+        let end = unsafe { libc::lseek(file.as_raw_fd(), start, libc::SEEK_HOLE) }.min(size);
+        if end <= start {
+            return None;
+        }
+        ranges.push(start as u64..end as u64);
+        offset = end;
+    }
+    Some(ranges)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn disk_data_ranges(_file: &File, _size: u64) -> Option<Vec<Range<u64>>> {
+    None
+}
+
+fn snapshot_base_file(size: u64) -> io::Result<File> {
+    let file = tempfile::tempfile();
+    #[cfg(target_os = "linux")]
+    let file = file.or_else(|error| {
+        use std::os::fd::FromRawFd;
+        if error.kind() != io::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        // A Landlock-restricted caller can allocate an anonymous file without a path grant.
+        // SAFETY: memfd_create receives a valid C string and returns an owned descriptor.
+        let fd = unsafe { libc::memfd_create(c"unkernel-snapshot".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was created successfully above and ownership passes to File.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    });
+    let file = file?;
+    #[cfg(windows)]
+    mark_sparse(&file);
+    file.set_len(size)?;
+    Ok(file)
+}
+
+fn visit_disk_data<E>(
+    file: &File,
+    size: u64,
+    from_io: impl Fn(io::Error) -> E,
+    mut visit: impl FnMut(u64, &[u8]) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut buffer = vec![0; SNAPSHOT_CHUNK_SIZE];
+    let zeros = vec![0; SNAPSHOT_CHUNK_SIZE];
+    let chunk_size = SNAPSHOT_CHUNK_SIZE as u64;
+    let mut ranges =
+        disk_data_ranges(file, size).unwrap_or_else(|| std::iter::once(0..size).collect());
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut next_chunk = 0;
+    for range in ranges {
+        let first = (range.start / chunk_size * chunk_size).max(next_chunk);
+        for offset in (first..range.end).step_by(SNAPSHOT_CHUNK_SIZE) {
+            let count = (size - offset).min(chunk_size) as usize;
+            let data = &mut buffer[..count];
+            file_read_exact_at(file, data, offset).map_err(&from_io)?;
+            if &*data != &zeros[..count] {
+                visit(offset, data)?;
+            }
+            next_chunk = offset.saturating_add(chunk_size);
+        }
+    }
+    Ok(())
+}
+
+struct SparseSnapshotBase<'a> {
+    file: &'a File,
+    size: u64,
+}
+
+impl Serialize for SparseSnapshotBase<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(None)?;
+        visit_disk_data(
+            self.file,
+            self.size,
+            serde::ser::Error::custom,
+            |offset, bytes| sequence.serialize_element(&(offset, bytes)),
+        )?;
+        sequence.end()
+    }
+}
+
+#[derive(Deserialize)]
 struct PortableDiskSnapshot {
     base_path: PathBuf,
     size: u64,
     dirty_blocks: Vec<(u64, Vec<u8>)>,
+    #[serde(default)]
+    base_data: Option<Vec<(u64, Vec<u8>)>>,
 }
 
-/// Cloneable in-memory snapshot of a block device's 4 KiB COW overlay anchored to `base_path`.
-/// Allows branching multiple independent VMs from an exact ext4 rootfs state in < 1 ms.
+/// Cloneable snapshot of an owned disk image and its 4 KiB COW overlay.
 #[derive(Clone)]
 pub struct DiskSnapshot {
+    /// Path of the source disk. Archives created before embedded bases use this path to reopen it.
     pub base_path: PathBuf,
     pub size: u64,
+    base_file: Option<Arc<File>>,
     dirty_blocks: HashMap<u64, Box<[u8; COW_BLOCK_SIZE]>>,
 }
 
@@ -224,18 +369,22 @@ impl Serialize for DiskSnapshot {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        let mut dirty: Vec<(u64, Vec<u8>)> = self
+        let mut dirty: Vec<(u64, &[u8])> = self
             .dirty_blocks
             .iter()
-            .map(|(&idx, blk)| (idx, blk.as_slice().to_vec()))
+            .map(|(&idx, blk)| (idx, blk.as_slice()))
             .collect();
         dirty.sort_by_key(|(idx, _)| *idx);
-        PortableDiskSnapshot {
-            base_path: self.base_path.clone(),
+        let base = self.base_file.as_deref().map(|file| SparseSnapshotBase {
+            file,
             size: self.size,
-            dirty_blocks: dirty,
-        }
-        .serialize(serializer)
+        });
+        let mut fields = serializer.serialize_struct("DiskSnapshot", 4)?;
+        fields.serialize_field("base_path", &self.base_path)?;
+        fields.serialize_field("size", &self.size)?;
+        fields.serialize_field("dirty_blocks", &dirty)?;
+        fields.serialize_field("base_data", &base)?;
+        fields.end()
     }
 }
 
@@ -246,19 +395,40 @@ impl<'de> Deserialize<'de> for DiskSnapshot {
         let p = PortableDiskSnapshot::deserialize(deserializer)?;
         let mut dirty_blocks = HashMap::with_capacity(p.dirty_blocks.len());
         for (idx, bytes) in p.dirty_blocks {
-            if bytes.len() != COW_BLOCK_SIZE {
+            if bytes.len() != COW_BLOCK_SIZE || idx >= p.size.div_ceil(COW_BLOCK_SIZE as u64) {
                 return Err(serde::de::Error::custom(format!(
-                    "invalid COW block size {} (expected {COW_BLOCK_SIZE})",
-                    bytes.len()
+                    "invalid COW block {idx} with {} bytes for disk size {}",
+                    bytes.len(),
+                    p.size
                 )));
             }
             let mut arr = Box::new([0u8; COW_BLOCK_SIZE]);
             arr.copy_from_slice(&bytes);
             dirty_blocks.insert(idx, arr);
         }
+        let base_file = if let Some(chunks) = p.base_data {
+            let file = snapshot_base_file(p.size).map_err(serde::de::Error::custom)?;
+            let mut end = 0;
+            for (offset, bytes) in chunks {
+                if offset < end
+                    || offset >= p.size
+                    || !offset.is_multiple_of(SNAPSHOT_CHUNK_SIZE as u64)
+                    || bytes.len() as u64 != (p.size - offset).min(SNAPSHOT_CHUNK_SIZE as u64)
+                {
+                    return Err(serde::de::Error::custom("invalid snapshot base data range"));
+                }
+                file_write_all_at(&file, &bytes, offset).map_err(serde::de::Error::custom)?;
+                end = offset + bytes.len() as u64;
+            }
+            Some(Arc::new(file))
+        } else {
+            // Older archives reference a disk by path.
+            None
+        };
         Ok(Self {
             base_path: p.base_path,
             size: p.size,
+            base_file,
             dirty_blocks,
         })
     }
@@ -287,7 +457,9 @@ impl DiskSnapshot {
 /// Host block device backing `/dev/wda`, `/dev/wdb`, etc.
 pub struct BlockDevice {
     base_path: PathBuf,
-    file: File,
+    file: Arc<File>,
+    private_base: bool,
+    direct_writes: Mutex<()>,
     pub size: u64,
     pub read_only: bool,
     /// When `Some`, writes go to an in-memory 4 KiB copy-on-write overlay and never mutate `file`.
@@ -300,7 +472,9 @@ impl BlockDevice {
         let size = file.metadata()?.len();
         Ok(Self {
             base_path: path.to_path_buf(),
-            file,
+            file: Arc::new(file),
+            private_base: false,
+            direct_writes: Mutex::new(()),
             size,
             read_only: true,
             cow: None,
@@ -314,7 +488,9 @@ impl BlockDevice {
             let size = file.metadata()?.len();
             Ok(Self {
                 base_path: path.to_path_buf(),
-                file,
+                file: Arc::new(file),
+                private_base: false,
+                direct_writes: Mutex::new(()),
                 size,
                 read_only: read_only && !snapshot_cow,
                 cow: if snapshot_cow {
@@ -332,7 +508,9 @@ impl BlockDevice {
             let size = file.metadata()?.len();
             Ok(Self {
                 base_path: path.to_path_buf(),
-                file,
+                file: Arc::new(file),
+                private_base: false,
+                direct_writes: Mutex::new(()),
                 size,
                 read_only: false,
                 cow: None,
@@ -343,31 +521,49 @@ impl BlockDevice {
     /// Open a writable COW [`BlockDevice`] seeded from an existing [`DiskSnapshot`].
     /// Never mutates `snap.base_path`; further writes stay isolated to this branch.
     pub fn from_snapshot(snap: &DiskSnapshot) -> Result<Self> {
-        let file = File::open(&snap.base_path)
-            .with_context(|| format!("open snapshot base disk {}", snap.base_path.display()))?;
+        let file = match &snap.base_file {
+            Some(file) => Arc::clone(file),
+            None => Arc::new(File::open(&snap.base_path).with_context(|| {
+                format!("open snapshot base disk {}", snap.base_path.display())
+            })?),
+        };
         Ok(Self {
             base_path: snap.base_path.clone(),
             file,
+            private_base: snap.base_file.is_some(),
+            direct_writes: Mutex::new(()),
             size: snap.size,
             read_only: false,
             cow: Some(Mutex::new(snap.dirty_blocks.clone())),
         })
     }
 
-    /// Capture a cloneable [`DiskSnapshot`] of this device's current state (< 1 ms for COW disks).
+    /// Capture this device's current state. Branches share the captured base file.
     pub fn snapshot(&self) -> Result<DiskSnapshot> {
-        let dirty_blocks = match &self.cow {
-            Some(cow_mu) => cow_mu.lock().unwrap().clone(),
-            None => {
-                if !self.read_only {
-                    self.file.sync_data()?;
-                }
-                HashMap::new()
+        let _writes = self.direct_writes.lock().unwrap();
+        let dirty_blocks = self
+            .cow
+            .as_ref()
+            .map_or_else(HashMap::new, |overlay| overlay.lock().unwrap().clone());
+        let base_file = if self.private_base {
+            Arc::clone(&self.file)
+        } else {
+            if !self.read_only && self.cow.is_none() {
+                self.file.sync_data()?;
             }
+            let file = snapshot_base_file(self.size)?;
+            visit_disk_data(
+                &self.file,
+                self.size,
+                |error| error,
+                |offset, bytes| file_write_all_at(&file, bytes, offset),
+            )?;
+            Arc::new(file)
         };
         Ok(DiskSnapshot {
             base_path: self.base_path.clone(),
             size: self.size,
+            base_file: Some(base_file),
             dirty_blocks,
         })
     }
@@ -430,6 +626,7 @@ impl BlockDevice {
             }
             Ok(())
         } else {
+            let _writes = self.direct_writes.lock().unwrap();
             file_write_all_at(&self.file, src, off)
         }
     }
@@ -465,6 +662,7 @@ impl BlockDevice {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
+            let _writes = self.direct_writes.lock().unwrap();
             let rc = unsafe {
                 libc::fallocate(
                     self.file.as_raw_fd(),
@@ -478,5 +676,38 @@ impl BlockDevice {
             }
         }
         self.write_zeroes(off, len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_keeps_disk_contents_when_backing_file_changes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("base.ext4");
+        let size = (SNAPSHOT_CHUNK_SIZE * 2 + 5) as u64;
+        File::create(&path)?.set_len(size)?;
+        let disk = BlockDevice::open_data_disk(&path, false, false)?;
+        disk.write_at(size - 5, b"saved")?;
+        let snapshot = disk.snapshot()?;
+        disk.write_at(size - 5, b"newer")?;
+        drop(disk);
+        fs::remove_file(path)?;
+
+        let branch = BlockDevice::from_snapshot(&snapshot)?;
+        let mut bytes = [0; 5];
+        branch.read_at(size - 5, &mut bytes)?;
+        assert_eq!(&bytes, b"saved");
+
+        let archive = serde_json::to_vec(&snapshot)?;
+        let restored: DiskSnapshot = serde_json::from_slice(&archive)?;
+        let branch = BlockDevice::from_snapshot(&restored)?;
+        branch.read_at(size - 5, &mut bytes)?;
+        assert_eq!(&bytes, b"saved");
+        branch.read_at(SNAPSHOT_CHUNK_SIZE as u64, &mut bytes)?;
+        assert_eq!(bytes, [0; 5]);
+        Ok(())
     }
 }
