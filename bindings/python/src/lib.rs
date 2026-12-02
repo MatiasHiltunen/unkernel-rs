@@ -327,8 +327,8 @@ impl PyBootTimings {
         self.inner.module_load_ms
     }
 
-    #[getter]
-    fn from_cwasm_cache(&self) -> bool {
+    #[getter(from_cwasm_cache)]
+    fn loaded_from_cwasm_cache(&self) -> bool {
         self.inner.from_cwasm_cache
     }
 
@@ -659,6 +659,10 @@ impl PyVm {
 
     /// Execute a command `[program, *args]` inside the guest VM.
     #[pyo3(signature = (cmd, *, cwd=None, user=None, env=None, stdin=None, timeout_ms=30_000))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches the public Python signature"
+    )]
     fn exec(
         &self,
         py: Python<'_>,
@@ -689,6 +693,10 @@ impl PyVm {
 
     /// Convenience helper to execute a shell command via `sh -c <command>`.
     #[pyo3(signature = (command, *, cwd=None, user=None, env=None, stdin=None, timeout_ms=30_000))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Matches the public Python signature"
+    )]
     fn shell(
         &self,
         py: Python<'_>,
