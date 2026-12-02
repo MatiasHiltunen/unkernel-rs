@@ -1766,6 +1766,7 @@ impl Vm {
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
         let net_enabled = cfg.net.enabled
             || cfg.net.deny_all_egress
+            || cfg.net.sinkhole
             || !cfg.net.allow_hosts.is_empty()
             || cfg.net.vmi_tls
             || cfg.net.mitm_tls
@@ -1876,7 +1877,7 @@ impl Vm {
         }));
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
-        let mitm_ca = if cfg.net.mitm_tls {
+        let mitm_ca = if cfg.net.mitm_tls || cfg.net.sinkhole {
             Some(MitmCa::generate(cfg.net.mitm_insecure_upstream)?)
         } else {
             None

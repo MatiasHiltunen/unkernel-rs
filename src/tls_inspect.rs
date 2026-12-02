@@ -1364,7 +1364,7 @@ impl MitmCa {
         &self.ca_cert_pem
     }
 
-    fn server_config_for(&self, host_or_ip: &str) -> Result<Arc<ServerConfig>> {
+    pub fn server_config_for(&self, host_or_ip: &str) -> Result<Arc<ServerConfig>> {
         {
             let cache = self.leaf_cache.lock().unwrap();
             if let Some(cfg) = cache.get(host_or_ip) {

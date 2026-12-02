@@ -112,6 +112,10 @@ struct CommonVmArgs {
     #[arg(long)]
     mitm_insecure_upstream: bool,
 
+    /// Zero-egress fake-internet 200-OK sinkhole: resolve all DNS locally and answer HTTP/HTTPS with 200 OK while auditing payloads
+    #[arg(long)]
+    sinkhole: bool,
+
     /// Hard VM wall-clock timeout in milliseconds (enforced via Wasmtime epoch interruption)
     #[arg(long)]
     vm_timeout_ms: Option<u64>,
@@ -259,6 +263,7 @@ impl CommonVmArgs {
             workspace_snapshots: Vec::new(),
             net: NetConfig {
                 enabled: self.net
+                    || self.sinkhole
                     || !self.allow_hosts.is_empty()
                     || !port_forwards.is_empty()
                     || vmi_tls
@@ -267,6 +272,7 @@ impl CommonVmArgs {
                 allow_lan: self.allow_lan,
                 allow_hosts: self.allow_hosts.clone(),
                 deny_all_egress: false,
+                sinkhole: self.sinkhole,
                 port_forwards,
                 vmi_tls,
                 tls_keylog_file,

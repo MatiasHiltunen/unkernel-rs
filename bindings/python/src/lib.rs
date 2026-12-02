@@ -92,6 +92,7 @@ fn build_net_config(
     tls_keylog: Option<String>,
     mitm_tls: bool,
     mitm_insecure_upstream: bool,
+    sinkhole: bool,
 ) -> PyResult<NetConfig> {
     let (deny_all_egress, allow_hosts) = match allow_hosts {
         Some(v) if v.is_empty() => (true, v),
@@ -105,6 +106,7 @@ fn build_net_config(
         }
     }
     let enabled = net
+        || sinkhole
         || deny_all_egress
         || !allow_hosts.is_empty()
         || !parsed_fwds.is_empty()
@@ -132,6 +134,7 @@ fn build_net_config(
         allow_lan,
         allow_hosts,
         deny_all_egress,
+        sinkhole,
         port_forwards: parsed_fwds,
         vmi_tls,
         tls_keylog_file,
@@ -401,6 +404,7 @@ impl PyVmSnapshot {
         tls_keylog=None,
         mitm_tls=false,
         mitm_insecure_upstream=false,
+        sinkhole=false,
         audit=false,
         audit_file=None,
         on_audit=None,
@@ -423,6 +427,7 @@ impl PyVmSnapshot {
         tls_keylog: Option<String>,
         mitm_tls: bool,
         mitm_insecure_upstream: bool,
+        sinkhole: bool,
         audit: bool,
         audit_file: Option<String>,
         on_audit: Option<Py<PyAny>>,
@@ -441,6 +446,7 @@ impl PyVmSnapshot {
             || tls_keylog.is_some()
             || mitm_tls
             || mitm_insecure_upstream
+            || sinkhole
         {
             Some(build_net_config(
                 net.unwrap_or(false),
@@ -451,6 +457,7 @@ impl PyVmSnapshot {
                 tls_keylog,
                 mitm_tls,
                 mitm_insecure_upstream,
+                sinkhole,
             )?)
         } else {
             None
@@ -538,6 +545,7 @@ impl PyVm {
         tls_keylog=None,
         mitm_tls=false,
         mitm_insecure_upstream=false,
+        sinkhole=false,
         audit=false,
         audit_file=None,
         on_audit=None,
@@ -576,6 +584,7 @@ impl PyVm {
         tls_keylog: Option<String>,
         mitm_tls: bool,
         mitm_insecure_upstream: bool,
+        sinkhole: bool,
         audit: bool,
         audit_file: Option<String>,
         on_audit: Option<Py<PyAny>>,
@@ -606,6 +615,7 @@ impl PyVm {
             tls_keylog,
             mitm_tls,
             mitm_insecure_upstream,
+            sinkhole,
         )?;
         let monitor_cfg = build_monitor_config(
             audit,
@@ -952,6 +962,7 @@ fn run_mcp_stdio(
         tls_keylog,
         mitm_tls,
         mitm_insecure_upstream,
+        false,
     )?;
     let distro = match distro {
         None | Some("none") | Some("") => None,
