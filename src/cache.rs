@@ -398,8 +398,12 @@ pub fn prepare_artifacts(
     let t0 = Instant::now();
     let bundle_bytes =
         fs::read(&bundle_path).with_context(|| format!("read {}", bundle_path.display()))?;
-    let (module, compiled, from_cwasm_cache) =
-        compile_bundle(engine, &bundle_bytes, rebuild_cache)?;
+    let (module, compiled, from_cwasm_cache) = compile_bundle(
+        engine,
+        &bundle_bytes,
+        rebuild_cache,
+        &mut COMPILED_BUNDLE.lock().unwrap(),
+    )?;
 
     let cwasm_name = format!(
         "unkernel-smp-{}-wt48-mg1-{}-ep{}.cwasm",
@@ -434,9 +438,9 @@ fn compile_bundle(
     engine: &Engine,
     bundle_bytes: &[u8],
     rebuild: bool,
+    slot: &mut Option<Arc<CompiledBundle>>,
 ) -> Result<(Module, Arc<CompiledBundle>, bool)> {
     let bundle_sha = sha256_hex(bundle_bytes);
-    let mut slot = COMPILED_BUNDLE.lock().unwrap();
     if !rebuild
         && let Some(cached) = slot.as_ref()
         && cached.bundle_sha == bundle_sha
@@ -471,9 +475,10 @@ mod tests {
     #[test]
     fn reuses_process_compiled_bytes_with_a_compatible_engine() -> Result<()> {
         let wasm = b"\0asm\x01\0\0\0";
-        let (_, compiled, reused) = compile_bundle(&Engine::default(), wasm, true)?;
+        let mut slot = None;
+        let (_, compiled, reused) = compile_bundle(&Engine::default(), wasm, true, &mut slot)?;
         assert!(!reused);
-        let (_, hit, reused) = compile_bundle(&Engine::default(), wasm, false)?;
+        let (_, hit, reused) = compile_bundle(&Engine::default(), wasm, false, &mut slot)?;
         assert!(reused && Arc::ptr_eq(&compiled, &hit));
         Ok(())
     }

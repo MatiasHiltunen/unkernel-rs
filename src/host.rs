@@ -612,6 +612,15 @@ impl VmState {
         self.wake_cv.notify_all();
     }
 
+    fn irq_callback(self: &Arc<Self>, bits: u32) -> Arc<dyn Fn() + Send + Sync> {
+        let state = Arc::downgrade(self);
+        Arc::new(move || {
+            if let Some(state) = state.upgrade() {
+                state.set_irq_bits(bits);
+            }
+        })
+    }
+
     fn pending_irqs(&self) -> u32 {
         let addr = self.irq_addr.load(Ordering::Acquire);
         if addr == 0 {
@@ -1902,10 +1911,7 @@ impl Vm {
             exit_code: AtomicI32::new(0),
         });
 
-        let state_irq = state.clone();
-        let vsock = VsockHost::new(Arc::new(move || {
-            state_irq.set_irq_bits(IRQ_VSOCK_BIT);
-        }));
+        let vsock = VsockHost::new(state.irq_callback(IRQ_VSOCK_BIT));
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
         let mitm_ca = if cfg.net.mitm_tls {
@@ -1916,10 +1922,7 @@ impl Vm {
         let mitm_ca_pem = mitm_ca.as_ref().map(|ca| ca.ca_cert_pem().to_string());
 
         if let Some(att) = cfg.switch.clone() {
-            let st_irq = state.clone();
-            let raise_irq: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                st_irq.set_irq_bits(IRQ_NET_BIT);
-            });
+            let raise_irq = state.irq_callback(IRQ_NET_BIT);
             let port = att.switch.add_port(
                 att.node_name.clone(),
                 att.mac,
@@ -1939,7 +1942,7 @@ impl Vm {
                 } else {
                     None
                 };
-                let sw_sink = att.switch.clone();
+                let sw_sink = Arc::downgrade(&att.switch);
                 let pid = port.port_id();
                 let uplink = NetStack::new_with_identity(
                     net_cfg,
@@ -1951,7 +1954,9 @@ impl Vm {
                     u32::from_be_bytes(att.ip),
                     true,
                     Some(Arc::new(move |frame| {
-                        sw_sink.inject_uplink_reply(pid, frame);
+                        if let Some(switch) = sw_sink.upgrade() {
+                            switch.inject_uplink_reply(pid, frame);
+                        }
                     })),
                     raise_irq,
                 );
@@ -1970,16 +1975,13 @@ impl Vm {
             } else {
                 None
             };
-            let st_net = state.clone();
             let net = NetStack::new_with_tls(
                 net_cfg,
                 host_resolvers,
                 Some(monitor.clone()),
                 vmi_tls_ctx,
                 mitm_ca.clone(),
-                Arc::new(move || {
-                    st_net.set_irq_bits(IRQ_NET_BIT);
-                }),
+                state.irq_callback(IRQ_NET_BIT),
             );
             *state.net.lock().unwrap() = Some(Arc::new(NetStackDevice(net)));
         }
@@ -2039,7 +2041,8 @@ impl Vm {
                     st_boot.trigger_exit(254);
                 }
             })
-            .context("spawn boot thread")?;
+            .context("spawn boot thread")
+            .inspect_err(|_| state.trigger_exit(254))?;
 
         // Wait for guest kwtty readiness by running `true`
         let mut ready_probe = ExecOptions::new("true", Vec::<String>::new());
@@ -2384,6 +2387,26 @@ impl Drop for Vm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_is_released_after_vm_shutdown() -> Result<()> {
+        let cached = default_cache_dir().join(format!("v{DEFAULT_UNKERNEL_VERSION}"));
+        if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
+            return Ok(());
+        }
+        let vm = Vm::boot(VmConfig {
+            offline: true,
+            ..VmConfig::default()
+        })?;
+        let state = Arc::downgrade(&vm.state);
+        vm.shutdown();
+        drop(vm);
+        assert!(
+            state.upgrade().is_none(),
+            "VM state retained after shutdown"
+        );
+        Ok(())
+    }
 
     #[test]
     fn snapshot_keeps_runtime_policy_across_save_and_load() -> Result<()> {
