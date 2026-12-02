@@ -714,4 +714,72 @@ mod tests {
             io::ErrorKind::TimedOut
         );
     }
+
+    mod properties {
+        use super::*;
+        use hegel::{TestCase, generators as gs};
+
+        #[hegel::test(test_cases = 128)]
+        fn stream_packets_preserve_header_fields_and_payload(tc: TestCase) {
+            let from_host = tc.draw(gs::booleans());
+            let data_frame = tc.draw(gs::booleans());
+            let (src_cid, dst_cid) = if from_host {
+                (VSOCK_HOST_CID, VSOCK_GUEST_CID)
+            } else {
+                (VSOCK_GUEST_CID, VSOCK_HOST_CID)
+            };
+            let (op, flags, payload) = if data_frame {
+                (OP_RW, 0, tc.draw(gs::binary().min_size(1).max_size(512)))
+            } else {
+                let flags = tc.draw(
+                    gs::integers::<u32>()
+                        .min_value(SHUTDOWN_RCV)
+                        .max_value(SHUTDOWN_RCV | SHUTDOWN_SEND),
+                );
+                (OP_SHUTDOWN, flags, Vec::new())
+            };
+            let header = VsockHeader {
+                src_cid,
+                dst_cid,
+                src_port: tc.draw(gs::integers::<u32>().min_value(1)),
+                dst_port: tc.draw(gs::integers::<u32>().min_value(1)),
+                len: 0,
+                pkt_type: TYPE_STREAM,
+                op,
+                flags,
+                buf_alloc: tc.draw(gs::integers::<u32>()),
+                fwd_cnt: tc.draw(gs::integers::<u32>()),
+            };
+            let wire = header.encode(&payload);
+            assert_eq!(wire.len(), VSOCK_HEADER_SIZE + payload.len());
+            assert_eq!(&wire[16..20], &header.src_port.to_le_bytes());
+            assert_eq!(&wire[24..28], &(payload.len() as u32).to_le_bytes());
+            assert_eq!(&wire[VSOCK_HEADER_SIZE..], payload);
+
+            let decoded = VsockHeader::decode(&wire).unwrap();
+            assert_eq!(
+                (
+                    decoded.src_cid,
+                    decoded.dst_cid,
+                    decoded.src_port,
+                    decoded.dst_port
+                ),
+                (
+                    header.src_cid,
+                    header.dst_cid,
+                    header.src_port,
+                    header.dst_port
+                )
+            );
+            assert_eq!(decoded.len as usize, payload.len());
+            assert_eq!(
+                (decoded.pkt_type, decoded.op, decoded.flags),
+                (TYPE_STREAM, op, flags)
+            );
+            assert_eq!(
+                (decoded.buf_alloc, decoded.fwd_cnt),
+                (header.buf_alloc, header.fwd_cnt)
+            );
+        }
+    }
 }

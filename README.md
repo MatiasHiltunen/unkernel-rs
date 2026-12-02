@@ -354,6 +354,12 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 cargo test --release
 ```
 
+The Rust suite includes Hegel property tests for sparse workspace edits, disk snapshot isolation, snapshot archive limits, MCP restore policy, and virtio-vsock framing. Run just the property tests with this command.
+
+```bash
+cargo test --locked --lib properties::
+```
+
 Tests verify native `kwpatch` SHA-256 identity, `exec` stdout/stderr/stdin/env/cwd/exit-code, fake-root + air-gap isolation, 9P2000.L read-write/read-only/`:cow` mounts + symlink escape blocking + `diff`/`discard`/`commit`, persistent sparse ext4 disks + immutable `--disk-snapshot` COW overlays + multi-branch Tier-A OS snapshot branching (`Vm::snapshot` / `boot_branch`), Level-3 VMI dynamic `task_struct` calibration + process attribution + frozen-VM process listing, forensic HTTPS decryption via both zero-touch `SharedMemory` VMI key extraction (`--vmi-tls` + Wireshark `SSLKEYLOGFILE`) and transparent ephemeral-CA MITM (`--mitm-tls`), user-space NAT DHCP/ICMP + SSRF/LAN blocking + `--allow-host` domain refusal, Cranelift guest JIT block compilation, Wasmtime epoch hard timeout on infinite loops, Linux Landlock ABI v4 NDJSON `serve` mode (including `procs`, `diff`, `snapshot`, `restore`), host-side audit telemetry (TLS SNI, HTTP request line, sensitive credential detection), whole-VM freeze/resume with frozen guest monotonic clock, and interactive approve/deny gates across both Rust API and concurrent NDJSON `serve`.
 
 ---

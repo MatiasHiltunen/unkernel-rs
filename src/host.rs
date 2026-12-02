@@ -2557,6 +2557,107 @@ mod tests {
         Ok(())
     }
 
+    mod properties {
+        use super::*;
+        use hegel::{TestCase, generators as gs};
+
+        #[hegel::test(test_cases = 128)]
+        fn mcp_restore_keeps_operator_authority_and_stricter_limits(tc: TestCase) {
+            let draw_timeout = || {
+                tc.draw(gs::booleans()).then(|| {
+                    Duration::from_millis(
+                        tc.draw(gs::integers::<u64>().min_value(1).max_value(60_000)),
+                    )
+                })
+            };
+            let saved = VmConfig {
+                memory_mib: tc.draw(gs::integers::<u32>().min_value(48).max_value(2048)),
+                offline: tc.draw(gs::booleans()),
+                sandbox: tc.draw(gs::booleans()),
+                require_sandbox: tc.draw(gs::booleans()),
+                vm_timeout: draw_timeout(),
+                net: NetConfig {
+                    enabled: tc.draw(gs::booleans()),
+                    allow_hosts: vec!["saved.example".into()],
+                    ..NetConfig::default()
+                },
+                bundle_file: Some("saved/kernel.wasm".into()),
+                distro_file: Some("saved/rootfs.erofs".into()),
+                ..VmConfig::default()
+            };
+            let copy_on_write = tc.draw(gs::booleans());
+            let guest_path = format!("/workspace-{}", tc.draw(gs::integers::<u16>()));
+            let local = VmConfig {
+                memory_mib: tc.draw(gs::integers::<u32>().min_value(48).max_value(2048)),
+                offline: tc.draw(gs::booleans()),
+                sandbox: tc.draw(gs::booleans()),
+                require_sandbox: tc.draw(gs::booleans()),
+                vm_timeout: draw_timeout(),
+                net: NetConfig {
+                    enabled: tc.draw(gs::booleans()),
+                    allow_hosts: vec!["configured.example".into()],
+                    ..NetConfig::default()
+                },
+                bundle_file: Some("configured/kernel.wasm".into()),
+                distro_file: Some("configured/rootfs.erofs".into()),
+                mounts: vec![MountSpec {
+                    host_path: "configured/work".into(),
+                    guest_path: guest_path.clone(),
+                    read_only: !copy_on_write,
+                    copy_on_write,
+                }],
+                ..VmConfig::default()
+            };
+            let workspace = serde_json::from_value(serde_json::json!({
+                "host_root": "saved/work",
+                "guest_path": format!("{guest_path}/"),
+                "layer": {"entries": {}, "opaque_dirs": [], "discard_gen": 0}
+            }))
+            .unwrap();
+            let snapshot = VmSnapshot {
+                base_config: saved.clone(),
+                disk: None,
+                workspaces: vec![workspace],
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let archive = directory.path().join("checkpoint.uksnap");
+            snapshot.save(&archive).unwrap();
+            let loaded = VmSnapshot::load(&archive).unwrap();
+            let branch = loaded.runtime_branch_config(&local);
+            if !copy_on_write {
+                assert!(branch.is_err());
+                return;
+            }
+
+            let branch = branch.unwrap();
+            assert_eq!(branch.bundle_file, local.bundle_file);
+            assert_eq!(branch.distro_file, local.distro_file);
+            assert_eq!(branch.net.enabled, local.net.enabled);
+            assert_eq!(branch.net.allow_hosts, local.net.allow_hosts);
+            assert_eq!(branch.memory_mib, saved.memory_mib.min(local.memory_mib));
+            assert_eq!(branch.offline, saved.offline || local.offline);
+            assert_eq!(branch.sandbox, saved.sandbox || local.sandbox);
+            assert_eq!(
+                branch.require_sandbox,
+                saved.require_sandbox || local.require_sandbox
+            );
+            let expected_timeout = match (saved.vm_timeout, local.vm_timeout) {
+                (Some(saved), Some(local)) => Some(saved.min(local)),
+                (saved, local) => saved.or(local),
+            };
+            assert_eq!(branch.vm_timeout, expected_timeout);
+            assert_eq!(branch.mounts.len(), 1);
+            assert_eq!(branch.mounts[0].host_path, local.mounts[0].host_path);
+            assert!(branch.mounts[0].copy_on_write && !branch.mounts[0].read_only);
+            assert_eq!(branch.workspace_snapshots.len(), 1);
+            assert_eq!(
+                branch.workspace_snapshots[0].host_root,
+                local.mounts[0].host_path
+            );
+            assert_eq!(branch.workspace_snapshots[0].guest_path, guest_path);
+        }
+    }
+
     #[test]
     fn mount_spec_parsing() {
         let rw = MountSpec::parse("./work:/workspace").unwrap();

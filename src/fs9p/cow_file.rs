@@ -310,4 +310,67 @@ mod tests {
         assert_eq!(legacy.read_all(), Ok(vec![17, 42, 1]));
         Ok(())
     }
+
+    mod properties {
+        use super::*;
+        use hegel::{TestCase, generators as gs};
+
+        #[hegel::test(test_cases = 128)]
+        fn sparse_edits_match_a_dense_file(tc: TestCase) {
+            let mut file = CowFile::default();
+            let mut model = Vec::new();
+            let edits = tc.draw(gs::integers::<usize>().min_value(1).max_value(16));
+            for _ in 0..edits {
+                let page = tc.draw(gs::integers::<usize>().max_value(3));
+                let shift = tc.draw(gs::integers::<usize>().max_value(64));
+                let offset = (page * BLOCK_SIZE + shift).saturating_sub(32);
+                if tc.draw(gs::booleans()) {
+                    file.truncate(offset as u64).unwrap();
+                    model.resize(offset, 0);
+                } else {
+                    let bytes = tc.draw(gs::binary().max_size(96));
+                    file.write_at(offset as u64, &bytes, WORKSPACE_BLOCK_LIMIT)
+                        .unwrap();
+                    if !bytes.is_empty() {
+                        let end = offset + bytes.len();
+                        model.resize(model.len().max(end), 0);
+                        model[offset..end].copy_from_slice(&bytes);
+                    }
+                }
+
+                let start = offset.saturating_sub(16);
+                let width = tc.draw(gs::integers::<usize>().max_value(128));
+                let mut actual = vec![0xa5; width];
+                let count = file.read_at(start as u64, &mut actual);
+                let first = start.min(model.len());
+                let end = (first + width).min(model.len());
+                assert_eq!(count, end - first);
+                assert_eq!(&actual[..count], &model[first..end]);
+                assert!(actual[count..].iter().all(|&byte| byte == 0xa5));
+                assert_eq!(file.len, model.len() as u64);
+            }
+
+            assert_eq!(file.read_all().unwrap(), model);
+            let encoded = serde_json::to_vec(&file).unwrap();
+            let restored: CowFile = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(restored.read_all().unwrap(), model);
+        }
+
+        #[hegel::test(test_cases = 128)]
+        fn a_write_over_quota_is_atomic(tc: TestCase) {
+            let page = tc.draw(gs::integers::<u64>().max_value(3));
+            let last_byte = (page + 1) * BLOCK_SIZE as u64 - 1;
+            let initial = tc.draw(gs::integers::<u8>());
+            let tail = tc.draw(gs::binary().min_size(1).max_size(96));
+            let mut edit = vec![!initial];
+            edit.extend(tail);
+
+            let mut file = CowFile::default();
+            file.write_at(last_byte, &[initial], 1).unwrap();
+            let original = file.read_all().unwrap();
+            assert_eq!(file.write_at(last_byte, &edit, 0), Err(ENOSPC));
+            assert_eq!(file.block_count(), 1);
+            assert_eq!(file.read_all().unwrap(), original);
+        }
+    }
 }

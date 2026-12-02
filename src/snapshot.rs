@@ -148,4 +148,35 @@ mod tests {
         assert!(serde_json::from_str::<SnapshotBytes<3>>("[11,22,33,44]").is_err());
         Ok(())
     }
+
+    mod properties {
+        use super::*;
+        use hegel::{TestCase, generators as gs};
+
+        #[hegel::test(test_cases = 128)]
+        fn quoted_archive_budget_is_independent_of_read_boundaries(tc: TestCase) {
+            let strings = tc.draw(gs::vecs(gs::text().max_size(24)).max_size(8));
+            let numbers = tc.draw(gs::vecs(gs::integers::<u16>()).max_size(8));
+            let expected = serde_json::to_vec(&(&strings, &numbers)).unwrap();
+            let quoted = strings
+                .iter()
+                .map(|value| serde_json::to_string(value).unwrap().len())
+                .sum();
+            let chunk_size = tc.draw(gs::integers::<usize>().min_value(1).max_value(32));
+            let mut input = SnapshotArchive::new(&expected[..]);
+            input.quoted_remaining = quoted;
+
+            let mut actual = Vec::new();
+            let mut chunk = vec![0; chunk_size];
+            loop {
+                let read = input.read(&mut chunk).unwrap();
+                if read == 0 {
+                    break;
+                }
+                actual.extend_from_slice(&chunk[..read]);
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(input.quoted_remaining, 0);
+        }
+    }
 }

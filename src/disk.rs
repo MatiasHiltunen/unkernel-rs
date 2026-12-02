@@ -858,4 +858,65 @@ mod tests {
         assert_eq!(&bytes, b"state");
         Ok(())
     }
+
+    mod properties {
+        use super::*;
+        use hegel::{TestCase, generators as gs};
+
+        #[hegel::test(test_cases = 128)]
+        fn disk_snapshots_isolate_parent_and_sibling_edits(tc: TestCase) {
+            let tail = tc.draw(gs::integers::<usize>().min_value(1).max_value(128));
+            let len = 2 * COW_BLOCK_SIZE + tail;
+            let seed = tc.draw(gs::integers::<u8>().min_value(1));
+            let base = vec![seed; len];
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("base.ext4");
+            fs::write(&path, &base).unwrap();
+            let parent = BlockDevice::open_data_disk(&path, false, true).unwrap();
+            let mut model = base.clone();
+
+            let edits = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+            for _ in 0..edits {
+                let boundary = tc.draw(gs::integers::<usize>().min_value(1).max_value(2));
+                let before = tc.draw(gs::integers::<usize>().max_value(32));
+                let offset = boundary * COW_BLOCK_SIZE - before;
+                let bytes = tc.draw(gs::binary().min_size(1).max_size((len - offset).min(96)));
+                let range = offset..offset + bytes.len();
+                if tc.draw(gs::booleans()) {
+                    parent.discard(offset as u64, bytes.len() as u64).unwrap();
+                    model[range].fill(0);
+                } else {
+                    parent.write_at(offset as u64, &bytes).unwrap();
+                    model[range].copy_from_slice(&bytes);
+                }
+            }
+            let read = |disk: &BlockDevice| {
+                let mut bytes = vec![0; len];
+                disk.read_at(0, &mut bytes).unwrap();
+                bytes
+            };
+            assert_eq!(read(&parent), model);
+
+            let snapshot = parent.snapshot().unwrap();
+            let offset = tc.draw(gs::integers::<usize>().max_value(len - 1));
+            let parent_byte = model[offset].wrapping_add(1);
+            parent.write_at(offset as u64, &[parent_byte]).unwrap();
+            let archived = serde_json::to_vec(&snapshot).unwrap();
+            let restored: DiskSnapshot = serde_json::from_slice(&archived).unwrap();
+            let branch = BlockDevice::from_snapshot(&restored).unwrap();
+            let sibling = BlockDevice::from_snapshot(&restored).unwrap();
+            assert_eq!(read(&branch), model);
+
+            let branch_byte = model[offset].wrapping_add(2);
+            branch.write_at(offset as u64, &[branch_byte]).unwrap();
+            assert_eq!(read(&sibling), model);
+            assert_eq!(read(&BlockDevice::from_snapshot(&restored).unwrap()), model);
+            let mut parent_model = model.clone();
+            parent_model[offset] = parent_byte;
+            assert_eq!(read(&parent), parent_model);
+            model[offset] = branch_byte;
+            assert_eq!(read(&branch), model);
+            assert_eq!(fs::read(path).unwrap(), base);
+        }
+    }
 }

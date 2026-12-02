@@ -38,6 +38,9 @@ webpki-roots = "0.26"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[dev-dependencies]
+hegeltest = "=0.54.3"
+
 [profile.release]
 strip = "symbols"
 lto = "thin"
