@@ -2089,3 +2089,53 @@ fn oci_image_import_runs_alpine_without_docker() {
         "expected Alpine 3.21 from pulled OCI image, got: {out:?}"
     );
 }
+
+#[test]
+fn vm_pool_acquires_warm_branch_in_under_50ms() {
+    let base = Vm::boot(test_vm_config()).expect("boot base VM for VmPool");
+    let snap = base.snapshot().expect("snapshot base VM");
+    base.shutdown();
+
+    let pool = snap
+        .warm_pool(2, None, None)
+        .expect("create pre-warmed VmPool of size 2");
+    assert_eq!(pool.target_size(), 2);
+    assert_eq!(pool.available(), 2);
+
+    let t0 = std::time::Instant::now();
+    let b1 = pool.acquire().expect("acquire warm branch 1");
+    let acquire1_ms = t0.elapsed().as_millis();
+    assert!(
+        acquire1_ms < 50,
+        "expected warm VmPool::acquire() < 50ms, took {acquire1_ms}ms"
+    );
+    assert_eq!(
+        b1.timings().module_load_ms,
+        0,
+        "expected process-cached Module/Engine with 0ms module_load_ms"
+    );
+
+    let t1 = std::time::Instant::now();
+    let b2 = pool.acquire().expect("acquire warm branch 2");
+    let acquire2_ms = t1.elapsed().as_millis();
+    assert!(
+        acquire2_ms < 50,
+        "expected second warm VmPool::acquire() < 50ms, took {acquire2_ms}ms"
+    );
+
+    let r1 = b1
+        .exec(&ExecOptions::shell("echo pool-branch-1"))
+        .expect("exec on branch 1");
+    let r2 = b2
+        .exec(&ExecOptions::shell("echo pool-branch-2"))
+        .expect("exec on branch 2");
+
+    b1.shutdown();
+    b2.shutdown();
+    pool.shutdown();
+
+    assert_eq!(r1.exit_code, Some(0));
+    assert_eq!(r2.exit_code, Some(0));
+    assert_eq!(r1.stdout_lossy().trim(), "pool-branch-1");
+    assert_eq!(r2.stdout_lossy().trim(), "pool-branch-2");
+}

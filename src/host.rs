@@ -249,6 +249,19 @@ impl VmSnapshot {
         Vm::branch_from_snapshot(self, net, monitor)
     }
 
+    /// Create a pre-warmed [`VmPool`] of `size` ready-to-exec branch VMs from this snapshot.
+    ///
+    /// Calling [`VmPool::acquire`] hands out a warm Linux micro-VM in sub-millisecond time while
+    /// a background replenisher boots replacement branches asynchronously.
+    pub fn warm_pool(
+        &self,
+        size: usize,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<VmPool> {
+        VmPool::new(self.clone(), size, net, monitor)
+    }
+
     /// Return a cloned snapshot with `time_warp` overridden for subsequent `boot_branch()` calls.
     pub fn with_time_warp(&self, enabled: bool) -> Self {
         let mut copy = self.clone();
@@ -1685,6 +1698,88 @@ fn run_forked_task(vm: Arc<VmState>, prev: i64, next: i64, globals: CpuGlobals) 
     Ok(())
 }
 
+/// Process-wide shared Wasmtime `Engine` configured for `unkernel` micro-VMs.
+///
+/// Sharing one `Engine` across boots/branches avoids repeated Cranelift/runtime initialization
+/// and allows compiled `Module`s to be reused directly from memory.
+fn shared_engine() -> Result<Engine> {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    if let Some(eng) = ENGINE.get() {
+        return Ok(eng.clone());
+    }
+    let mut wt_cfg = Config::new();
+    wt_cfg.wasm_threads(true);
+    wt_cfg.shared_memory(true);
+    wt_cfg.wasm_simd(true);
+    wt_cfg.epoch_interruption(true);
+    let eng = Engine::new(&wt_cfg)?;
+    Ok(ENGINE.get_or_init(|| eng).clone())
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct ArtifactCacheKey {
+    bundle_file: Option<PathBuf>,
+    distro: Option<String>,
+    distro_file: Option<PathBuf>,
+    cache_root: PathBuf,
+    unkernel_version: String,
+}
+
+#[derive(Clone)]
+struct CachedArtifacts {
+    module: Module,
+    from_cwasm_cache: bool,
+    initrd: Arc<Vec<u8>>,
+    datadisk_template: Arc<Vec<u8>>,
+    cmdline: String,
+    distro_path: Option<PathBuf>,
+}
+
+fn load_cached_artifacts(
+    engine: &Engine,
+    cfg: &VmConfig,
+    cache_root: &std::path::Path,
+) -> Result<(CachedArtifacts, u64)> {
+    static CACHE: OnceLock<Mutex<HashMap<ArtifactCacheKey, CachedArtifacts>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = ArtifactCacheKey {
+        bundle_file: cfg.bundle_file.clone(),
+        distro: cfg.distro.clone(),
+        distro_file: cfg.distro_file.clone(),
+        cache_root: cache_root.to_path_buf(),
+        unkernel_version: cfg.unkernel_version.clone(),
+    };
+
+    if !cfg.rebuild_cache
+        && let Some(hit) = cache.lock().unwrap().get(&key).cloned()
+    {
+        return Ok((hit, 0));
+    }
+
+    let resolved = prepare_artifacts(
+        engine,
+        cfg.bundle_file.as_deref(),
+        cfg.distro.as_deref(),
+        cfg.distro_file.as_deref(),
+        cache_root,
+        &cfg.unkernel_version,
+        cfg.offline,
+        true,
+        cfg.rebuild_cache,
+    )?;
+    let load_ms = resolved.load_ms;
+    let entry = CachedArtifacts {
+        module: resolved.module,
+        from_cwasm_cache: resolved.from_cwasm_cache,
+        initrd: Arc::new(resolved.initrd),
+        datadisk_template: Arc::new(resolved.datadisk_template),
+        cmdline: resolved.cmdline,
+        distro_path: resolved.distro_path,
+    };
+    cache.lock().unwrap().insert(key, entry.clone());
+    Ok((entry, load_ms))
+}
+
 /// A live `unkernel` Linux VM running inside `wasmtime`.
 pub struct Vm {
     state: Arc<VmState>,
@@ -1720,12 +1815,7 @@ impl Vm {
         boot_config.data_disk_snapshot_state = None;
         boot_config.workspace_snapshots.clear();
 
-        let mut wt_cfg = Config::new();
-        wt_cfg.wasm_threads(true);
-        wt_cfg.shared_memory(true);
-        wt_cfg.wasm_simd(true);
-        wt_cfg.epoch_interruption(true);
-        let engine = Engine::new(&wt_cfg)?;
+        let engine = shared_engine()?;
 
         let cache_root = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
@@ -1741,17 +1831,7 @@ impl Vm {
                 });
             }
         }
-        let artifacts = prepare_artifacts(
-            &engine,
-            cfg.bundle_file.as_deref(),
-            cfg.distro.as_deref(),
-            cfg.distro_file.as_deref(),
-            &cache_root,
-            &cfg.unkernel_version,
-            cfg.offline,
-            true,
-            cfg.rebuild_cache,
-        )?;
+        let (artifacts, module_load_ms) = load_cached_artifacts(&engine, &cfg, &cache_root)?;
 
         let mut disks = Vec::new();
         if let Some(dp) = &artifacts.distro_path {
@@ -1861,7 +1941,7 @@ impl Vm {
                 b"vmlinux\0".to_vec(),
                 format!("{}\0", artifacts.cmdline).into_bytes(),
             ],
-            initrd: Arc::new(artifacts.initrd),
+            initrd: artifacts.initrd,
             disks,
             forward_console: cfg.forward_console,
             time_warp: cfg.time_warp,
@@ -2104,7 +2184,7 @@ impl Vm {
         let _ = vmi.calibrate();
 
         let timings = BootTimings {
-            module_load_ms: artifacts.load_ms,
+            module_load_ms,
             from_cwasm_cache: artifacts.from_cwasm_cache,
             ready_ms,
             total_boot_ms: t_total.elapsed().as_millis() as u64,
@@ -2434,6 +2514,205 @@ impl Vm {
 }
 
 impl Drop for Vm {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct VmPoolQueue {
+    ready: VecDeque<Vm>,
+    inflight: usize,
+    closed: bool,
+}
+
+struct VmPoolInner {
+    snapshot: VmSnapshot,
+    net: Option<NetConfig>,
+    monitor: Option<MonitorConfig>,
+    target_size: usize,
+    queue: Mutex<VmPoolQueue>,
+    cv: Condvar,
+}
+
+/// Pool of pre-warmed branch [`Vm`]s created from a [`VmSnapshot`].
+///
+/// [`VmPool::acquire`] returns a ready-to-exec Linux micro-VM in sub-millisecond time while a
+/// background thread replenishes the pool asynchronously. Dropping or calling
+/// [`VmPool::shutdown`] cleanly shuts down every pre-warmed VM and stops replenishment.
+pub struct VmPool {
+    inner: Arc<VmPoolInner>,
+    replenisher: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl VmPool {
+    /// Pre-boot `size` warm branch VMs from `snapshot` in parallel and start background
+    /// replenishment.
+    pub fn new(
+        snapshot: VmSnapshot,
+        size: usize,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<Self> {
+        if size == 0 {
+            bail!("VmPool size must be at least 1");
+        }
+
+        // Pre-warm the initial `size` branches in parallel so the first `acquire()` is instant.
+        let mut handles = Vec::with_capacity(size);
+        for i in 0..size {
+            let snap = snapshot.clone();
+            let n = net.clone();
+            let m = monitor.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("unkernel-pool-init-{i}"))
+                    .spawn(move || Vm::branch_from_snapshot(&snap, n, m))
+                    .context("spawn VmPool warmup thread")?,
+            );
+        }
+
+        let mut initial = VecDeque::with_capacity(size);
+        let mut first_err: Option<wasmtime::Error> = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(vm)) => initial.push_back(vm),
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(format_err!("VmPool warmup thread panicked"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            for vm in initial {
+                vm.shutdown();
+            }
+            return Err(err);
+        }
+
+        let inner = Arc::new(VmPoolInner {
+            snapshot,
+            net,
+            monitor,
+            target_size: size,
+            queue: Mutex::new(VmPoolQueue {
+                ready: initial,
+                inflight: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+
+        let bg = inner.clone();
+        let replenisher = std::thread::Builder::new()
+            .name("unkernel-pool-replenish".into())
+            .spawn(move || {
+                loop {
+                    {
+                        let mut q = bg.queue.lock().unwrap();
+                        while !q.closed && (q.ready.len() + q.inflight) >= bg.target_size {
+                            q = bg.cv.wait(q).unwrap();
+                        }
+                        if q.closed {
+                            break;
+                        }
+                        q.inflight += 1;
+                    }
+
+                    let booted =
+                        Vm::branch_from_snapshot(&bg.snapshot, bg.net.clone(), bg.monitor.clone());
+
+                    let mut discard: Option<Vm> = None;
+                    {
+                        let mut q = bg.queue.lock().unwrap();
+                        q.inflight = q.inflight.saturating_sub(1);
+                        match booted {
+                            Ok(vm) if !q.closed => {
+                                q.ready.push_back(vm);
+                                bg.cv.notify_all();
+                            }
+                            Ok(vm) => {
+                                discard = Some(vm);
+                            }
+                            Err(e) => {
+                                if !q.closed {
+                                    eprintln!("[unkernel-rs] VmPool replenish failed: {e:#}");
+                                    drop(q);
+                                    std::thread::sleep(Duration::from_millis(250));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(vm) = discard {
+                        vm.shutdown();
+                    }
+                }
+            })
+            .context("spawn VmPool replenisher thread")?;
+
+        Ok(Self {
+            inner,
+            replenisher: Mutex::new(Some(replenisher)),
+        })
+    }
+
+    /// Acquire a ready-to-exec warm [`Vm`] from the pool.
+    ///
+    /// Returns immediately (< 1 ms) whenever a pre-warmed branch is queued, and wakes the
+    /// background replenisher. If the pool is temporarily drained by burst callers, falls back
+    /// to booting a fresh branch directly without blocking the replenisher.
+    pub fn acquire(&self) -> Result<Vm> {
+        {
+            let mut q = self.inner.queue.lock().unwrap();
+            if q.closed {
+                bail!("VmPool has been shut down");
+            }
+            if let Some(vm) = q.ready.pop_front() {
+                self.inner.cv.notify_all();
+                return Ok(vm);
+            }
+        }
+        Vm::branch_from_snapshot(
+            &self.inner.snapshot,
+            self.inner.net.clone(),
+            self.inner.monitor.clone(),
+        )
+    }
+
+    /// Number of pre-warmed [`Vm`] instances currently queued and ready for instant [`VmPool::acquire`].
+    pub fn available(&self) -> usize {
+        self.inner.queue.lock().unwrap().ready.len()
+    }
+
+    /// Configured target number of pre-warmed [`Vm`] instances maintained by this pool.
+    pub fn target_size(&self) -> usize {
+        self.inner.target_size
+    }
+
+    /// Stop background replenishment and cleanly shut down all pre-warmed [`Vm`] instances.
+    pub fn shutdown(&self) {
+        let drained: Vec<Vm> = {
+            let mut q = self.inner.queue.lock().unwrap();
+            q.closed = true;
+            self.inner.cv.notify_all();
+            q.ready.drain(..).collect()
+        };
+        for vm in drained {
+            vm.shutdown();
+        }
+        if let Some(h) = self.replenisher.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for VmPool {
     fn drop(&mut self) {
         self.shutdown();
     }

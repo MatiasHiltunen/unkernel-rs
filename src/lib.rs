@@ -25,7 +25,7 @@ pub use cache::{
 };
 pub use disk::DiskSnapshot;
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
-pub use host::{BootTimings, MountSpec, Vm, VmConfig, VmSnapshot};
+pub use host::{BootTimings, MountSpec, Vm, VmConfig, VmPool, VmSnapshot};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
 pub use mcp::{run_mcp_stdio, run_mcp_with_io};

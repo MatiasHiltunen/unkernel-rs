@@ -110,6 +110,39 @@ class VmSnapshot:
         on_approval: Optional[ApprovalCallback] = None,
         time_warp: Optional[bool] = None,
     ) -> "Vm": ...
+    def warm_pool(
+        self,
+        size: int = 2,
+        *,
+        net: Optional[bool] = None,
+        allow_lan: bool = False,
+        allow_hosts: Optional[Sequence[str]] = None,
+        port_forwards: Optional[Sequence[str]] = None,
+        vmi_tls: bool = False,
+        tls_keylog: Optional[str] = None,
+        mitm_tls: bool = False,
+        mitm_insecure_upstream: bool = False,
+        sinkhole: bool = False,
+        audit: bool = False,
+        audit_file: Optional[str] = None,
+        on_audit: Optional[AuditCallback] = None,
+        ask_net: bool = False,
+        ask_fs_write: bool = False,
+        ask_sensitive_read: bool = False,
+        freeze_on_ask: bool = False,
+        on_approval: Optional[ApprovalCallback] = None,
+        time_warp: Optional[bool] = None,
+    ) -> "VmPool": ...
+
+class VmPool:
+    def acquire(self) -> "Vm": ...
+    @property
+    def available(self) -> int: ...
+    @property
+    def target_size(self) -> int: ...
+    def shutdown(self) -> None: ...
+    def __enter__(self) -> "VmPool": ...
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None: ...
 
 class Vm:
     def __init__(

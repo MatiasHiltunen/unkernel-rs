@@ -11,7 +11,7 @@ use std::time::Duration;
 use unkernel_rs::{
     ApprovalDecision, ApprovalRequest, AuditEvent, BootTimings as RsBootTimings,
     DEFAULT_UNKERNEL_VERSION, ExecOptions, ExecResult as RsExecResult, MonitorConfig, MountSpec,
-    NetConfig, PortForward, ProcInfo as RsProcInfo, Vm as RsVm, VmConfig,
+    NetConfig, PortForward, ProcInfo as RsProcInfo, Vm as RsVm, VmConfig, VmPool as RsVmPool,
     VmSnapshot as RsVmSnapshot, WorkspaceDiff as RsWorkspaceDiff,
     default_cache_dir as rs_default_cache_dir, open_audit_file,
 };
@@ -496,6 +496,193 @@ impl PyVmSnapshot {
         Ok(PyVm {
             inner: Mutex::new(Some(vm)),
         })
+    }
+
+    /// Create a pre-warmed `VmPool` of ready-to-exec branch VMs for sub-millisecond `pool.acquire()`.
+    #[pyo3(signature = (
+        size=2,
+        *,
+        net=None,
+        allow_lan=false,
+        allow_hosts=None,
+        port_forwards=None,
+        vmi_tls=false,
+        tls_keylog=None,
+        mitm_tls=false,
+        mitm_insecure_upstream=false,
+        sinkhole=false,
+        audit=false,
+        audit_file=None,
+        on_audit=None,
+        ask_net=false,
+        ask_fs_write=false,
+        ask_sensitive_read=false,
+        freeze_on_ask=false,
+        on_approval=None,
+        time_warp=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn warm_pool(
+        &self,
+        py: Python<'_>,
+        size: usize,
+        net: Option<bool>,
+        allow_lan: bool,
+        allow_hosts: Option<Vec<String>>,
+        port_forwards: Option<Vec<String>>,
+        vmi_tls: bool,
+        tls_keylog: Option<String>,
+        mitm_tls: bool,
+        mitm_insecure_upstream: bool,
+        sinkhole: bool,
+        audit: bool,
+        audit_file: Option<String>,
+        on_audit: Option<Py<PyAny>>,
+        ask_net: bool,
+        ask_fs_write: bool,
+        ask_sensitive_read: bool,
+        freeze_on_ask: bool,
+        on_approval: Option<Py<PyAny>>,
+        time_warp: Option<bool>,
+    ) -> PyResult<PyVmPool> {
+        let net_override = if net.is_some()
+            || allow_lan
+            || allow_hosts.is_some()
+            || port_forwards.is_some()
+            || vmi_tls
+            || tls_keylog.is_some()
+            || mitm_tls
+            || mitm_insecure_upstream
+            || sinkhole
+        {
+            Some(build_net_config(
+                net.unwrap_or(false),
+                allow_lan,
+                allow_hosts,
+                port_forwards,
+                vmi_tls,
+                tls_keylog,
+                mitm_tls,
+                mitm_insecure_upstream,
+                sinkhole,
+            )?)
+        } else {
+            None
+        };
+
+        let monitor_override = if audit
+            || audit_file.is_some()
+            || on_audit.is_some()
+            || ask_net
+            || ask_fs_write
+            || ask_sensitive_read
+            || freeze_on_ask
+            || on_approval.is_some()
+        {
+            Some(build_monitor_config(
+                audit,
+                audit_file,
+                on_audit,
+                ask_net,
+                ask_fs_write,
+                ask_sensitive_read,
+                freeze_on_ask,
+                on_approval,
+            )?)
+        } else {
+            None
+        };
+
+        let snap = match time_warp {
+            Some(tw) => self.inner.with_time_warp(tw),
+            None => self.inner.clone(),
+        };
+        let pool = py
+            .allow_threads(move || snap.warm_pool(size, net_override, monitor_override))
+            .map_err(to_py_err)?;
+        Ok(PyVmPool {
+            inner: Mutex::new(Some(pool)),
+        })
+    }
+}
+
+/// Pool of pre-warmed branch VMs backed by a `VmSnapshot` for sub-millisecond `acquire()`.
+#[pyclass(name = "VmPool")]
+pub struct PyVmPool {
+    inner: Mutex<Option<RsVmPool>>,
+}
+
+#[pymethods]
+impl PyVmPool {
+    /// Acquire a ready-to-exec warm `Vm` from the pool (sub-millisecond when warmed).
+    fn acquire(&self, py: Python<'_>) -> PyResult<PyVm> {
+        // Take a brief lock only to verify the pool is open; acquire() itself may boot a fallback
+        // branch if drained, so release the GIL while acquiring.
+        let vm = py.allow_threads(|| {
+            let guard = self.inner.lock().unwrap();
+            let pool = guard
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("VmPool has already been shut down"))?;
+            pool.acquire().map_err(to_py_err)
+        })?;
+        Ok(PyVm {
+            inner: Mutex::new(Some(vm)),
+        })
+    }
+
+    #[getter]
+    fn available(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.available())
+            .unwrap_or(0)
+    }
+
+    #[getter]
+    fn target_size(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.target_size())
+            .unwrap_or(0)
+    }
+
+    /// Stop background replenishment and cleanly shut down all pre-warmed VMs.
+    fn shutdown(&self, py: Python<'_>) {
+        let pool = self.inner.lock().unwrap().take();
+        if let Some(p) = pool {
+            py.allow_threads(move || p.shutdown());
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.shutdown(py);
+    }
+
+    fn __repr__(&self) -> String {
+        let guard = self.inner.lock().unwrap();
+        match guard.as_ref() {
+            Some(p) => format!(
+                "VmPool(available={}, target_size={})",
+                p.available(),
+                p.target_size()
+            ),
+            None => "VmPool(closed)".to_string(),
+        }
     }
 }
 
@@ -1007,6 +1194,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(default_cache_dir, m)?)?;
     m.add_function(wrap_pyfunction!(run_mcp_stdio, m)?)?;
     m.add_class::<PyVm>()?;
+    m.add_class::<PyVmPool>()?;
     m.add_class::<PyVmSnapshot>()?;
     m.add_class::<PyExecResult>()?;
     m.add_class::<PyWorkspaceDiff>()?;
