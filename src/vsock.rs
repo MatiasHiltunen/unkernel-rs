@@ -516,6 +516,20 @@ pub struct VsockStream {
     conn: Arc<ConnHandle>,
 }
 
+fn remaining_time(
+    deadline: Option<Instant>,
+    message: &'static str,
+) -> io::Result<Option<Duration>> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|wait| !wait.is_zero())
+        .map(Some)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, message))
+}
+
 impl VsockStream {
     /// Read available bytes (blocking until >= 1 byte, EOF `Ok(0)`, or error).
     pub fn read_chunk(&self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
@@ -525,6 +539,7 @@ impl VsockStream {
         let (n, need_credit_update) = {
             let mut c = self.conn.inner.lock().unwrap();
             loop {
+                let remaining = remaining_time(deadline, "vsock read timed out")?;
                 if !c.rx_buf.is_empty() {
                     let take = buf.len().min(c.rx_buf.len());
                     for dst in buf.iter_mut().take(take) {
@@ -546,15 +561,8 @@ impl VsockStream {
                     }
                     return Ok(0);
                 }
-                if let Some(dl) = deadline {
-                    let now = Instant::now();
-                    if now >= dl {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "vsock read timed out",
-                        ));
-                    }
-                    let (g, _) = self.conn.cv.wait_timeout(c, dl - now).unwrap();
+                if let Some(wait) = remaining {
+                    let (g, _) = self.conn.cv.wait_timeout(c, wait).unwrap();
                     c = g;
                 } else {
                     c = self.conn.cv.wait(c).unwrap();
@@ -596,6 +604,7 @@ impl VsockStream {
                 let mut c = self.conn.inner.lock().unwrap();
                 let mut asked_credit = false;
                 loop {
+                    let remaining = remaining_time(deadline, "vsock write timed out")?;
                     if c.state == ConnState::Closed {
                         return Err(io::Error::new(
                             c.error.unwrap_or(io::ErrorKind::BrokenPipe),
@@ -622,18 +631,8 @@ impl VsockStream {
                         c = self.conn.inner.lock().unwrap();
                         continue;
                     }
-                    let wait = if let Some(dl) = deadline {
-                        let now = Instant::now();
-                        if now >= dl {
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "vsock write timed out",
-                            ));
-                        }
-                        (dl - now).min(Duration::from_millis(200))
-                    } else {
-                        Duration::from_millis(200)
-                    };
+                    let interval = Duration::from_millis(200);
+                    let wait = remaining.unwrap_or(interval).min(interval);
                     let (g, res) = self.conn.cv.wait_timeout(c, wait).unwrap();
                     c = g;
                     if res.timed_out() {
@@ -685,5 +684,34 @@ impl VsockStream {
 
     pub fn reset(&self) {
         self.host.reset_conn(&self.conn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_vsock_io_respects_expired_deadlines() {
+        let host = VsockHost::new(Arc::new(|| {}));
+        let conn = Arc::new(ConnHandle::new(4000, 1022, ConnState::Established));
+        {
+            let mut state = conn.inner.lock().unwrap();
+            state.rx_buf.push_back(1);
+            state.peer_buf_alloc = 1;
+        }
+        let stream = VsockStream { host, conn };
+        let deadline = Some(Instant::now());
+        assert_eq!(
+            stream.read_chunk(&mut [0], deadline).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            stream
+                .write_all_deadline(&[1], deadline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 }

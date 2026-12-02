@@ -242,6 +242,14 @@ fn read_opened(stream: &VsockStream, deadline: Option<Instant>) -> Result<u32> {
     }
 }
 
+fn abort_exec(stream: &VsockStream) {
+    if let Ok(kill) = encode_frame(FRAME_SIGNAL, 1, b"KILL") {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let _ = stream.write_all_deadline(&kill, Some(deadline));
+    }
+    stream.reset();
+}
+
 /// Run a command inside the guest Linux VM over `kwtty` pipes (`stdout` + `stderr` separated).
 pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<ExecResult> {
     if opts.program.is_empty() {
@@ -249,7 +257,9 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
     }
     let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(30_000));
     let max_buf = opts.max_buffer_bytes.unwrap_or(64 << 20);
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| format_err!("kwtty: timeout_ms is out of range"))?;
 
     let stream = connect_kwtty_retry(vsock, deadline)?;
     let open_payload = encode_open_payload(
@@ -309,20 +319,14 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
             Ok((ftype, flags, payload)) => match ftype {
                 FRAME_DATA => {
                     if stdout.len() + payload.len() > max_buf {
-                        if let Ok(kill) = encode_frame(FRAME_SIGNAL, 1, b"KILL") {
-                            let _ = stream.write_all_deadline(&kill, None);
-                        }
-                        stream.reset();
+                        abort_exec(&stream);
                         bail!("kwtty: stdout exceeded max_buffer_bytes ({max_buf})");
                     }
                     stdout.extend_from_slice(&payload);
                 }
                 FRAME_STDERR => {
                     if stderr.len() + payload.len() > max_buf {
-                        if let Ok(kill) = encode_frame(FRAME_SIGNAL, 1, b"KILL") {
-                            let _ = stream.write_all_deadline(&kill, None);
-                        }
-                        stream.reset();
+                        abort_exec(&stream);
                         bail!("kwtty: stderr exceeded max_buffer_bytes ({max_buf})");
                     }
                     stderr.extend_from_slice(&payload);
@@ -349,10 +353,7 @@ pub fn exec_subprocess(vsock: &Arc<VsockHost>, opts: &ExecOptions) -> Result<Exe
                 }
             },
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-                if let Ok(kill) = encode_frame(FRAME_SIGNAL, 1, b"KILL") {
-                    let _ = stream.write_all_deadline(&kill, None);
-                }
-                stream.reset();
+                abort_exec(&stream);
                 bail!("kwtty: command timed out after {} ms", timeout.as_millis());
             }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
