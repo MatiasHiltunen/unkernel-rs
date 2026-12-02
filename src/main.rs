@@ -786,6 +786,81 @@ impl Drop for RawModeGuard {
     }
 }
 
+#[cfg(windows)]
+use windows_console::RawModeGuard;
+
+#[cfg(windows)]
+mod windows_console {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const ENABLE_PROCESSED_OUTPUT: u32 = 0x0001;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleMode(handle: RawHandle, mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: RawHandle, mode: u32) -> i32;
+    }
+
+    pub(super) struct RawModeGuard {
+        input: RawHandle,
+        output: RawHandle,
+        input_mode: u32,
+        output_mode: u32,
+    }
+
+    impl RawModeGuard {
+        pub(super) fn enter() -> Option<Self> {
+            let input = io::stdin().as_raw_handle();
+            let output = io::stdout().as_raw_handle();
+            let mut input_mode = 0;
+            let mut output_mode = 0;
+            // Terminal queries need console handles in both directions.
+            if unsafe {
+                GetConsoleMode(input, &mut input_mode) == 0
+                    || GetConsoleMode(output, &mut output_mode) == 0
+            } {
+                return None;
+            }
+
+            // The guest PTY handles line editing, echo, and Ctrl+C.
+            let raw_input = (input_mode
+                & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
+                | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            if unsafe { SetConsoleMode(input, raw_input) } == 0 {
+                return None;
+            }
+
+            let guard = Self {
+                input,
+                output,
+                input_mode,
+                output_mode,
+            };
+            let vt_output =
+                output_mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            if unsafe { SetConsoleMode(output, vt_output) } == 0 {
+                return None;
+            }
+            Some(guard)
+        }
+    }
+
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetConsoleMode(self.output, self.output_mode);
+                SetConsoleMode(self.input, self.input_mode);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn terminal_size() -> (u16, u16) {
     unsafe {
@@ -857,7 +932,7 @@ fn cmd_shell(vm_args: CommonVmArgs, user: Option<String>, cwd: Option<String>) -
     let vm = Vm::boot(cfg)?;
     let (cols, rows) = terminal_size();
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let _raw = RawModeGuard::enter();
 
     let code = vm.interactive_pty(cols, rows, user.as_deref(), cwd.as_deref(), None, &[])?;
