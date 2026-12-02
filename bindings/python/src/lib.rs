@@ -100,8 +100,12 @@ fn build_net_config(
             parsed_fwds.push(PortForward::parse(&spec).map_err(PyValueError::new_err)?);
         }
     }
-    let enabled =
-        net || !allow_hosts.is_empty() || !parsed_fwds.is_empty() || allow_lan || vmi_tls || mitm_tls;
+    let enabled = net
+        || !allow_hosts.is_empty()
+        || !parsed_fwds.is_empty()
+        || allow_lan
+        || vmi_tls
+        || mitm_tls;
     let tls_keylog_file = if let Some(path) = tls_keylog {
         let p = PathBuf::from(&path);
         if let Some(parent) = p.parent()
@@ -666,7 +670,9 @@ impl PyVm {
         timeout_ms: Option<u64>,
     ) -> PyResult<PyExecResult> {
         if cmd.is_empty() {
-            return Err(PyValueError::new_err("cmd must be a non-empty list of strings"));
+            return Err(PyValueError::new_err(
+                "cmd must be a non-empty list of strings",
+            ));
         }
         let mut opts = ExecOptions::new(&cmd[0], &cmd[1..]);
         opts.cwd = cwd;
@@ -706,11 +712,15 @@ impl PyVm {
 
     /// Mount a host directory into the running guest via 9P.
     #[pyo3(signature = (host_path, guest_path, *, read_only=false))]
-    fn mount(&self, py: Python<'_>, host_path: String, guest_path: String, read_only: bool) -> PyResult<()> {
+    fn mount(
+        &self,
+        py: Python<'_>,
+        host_path: String,
+        guest_path: String,
+        read_only: bool,
+    ) -> PyResult<()> {
         let hp = PathBuf::from(host_path);
-        py.detach(|| {
-            self.with_vm(|vm| vm.mount(&hp, &guest_path, read_only).map_err(to_py_err))
-        })
+        py.detach(|| self.with_vm(|vm| vm.mount(&hp, &guest_path, read_only).map_err(to_py_err)))
     }
 
     /// Mount a host directory into the running guest with Copy-on-Write isolation.
@@ -760,9 +770,8 @@ impl PyVm {
 
     /// Commit all staged `:cow` changes back to the host directory.
     fn commit_workspace(&self, py: Python<'_>, guest_path: String) -> PyResult<PyWorkspaceDiff> {
-        let d = py.detach(|| {
-            self.with_vm(|vm| vm.commit_workspace(&guest_path).map_err(to_py_err))
-        })?;
+        let d =
+            py.detach(|| self.with_vm(|vm| vm.commit_workspace(&guest_path).map_err(to_py_err)))?;
         Ok(PyWorkspaceDiff { inner: d })
     }
 
@@ -821,7 +830,11 @@ impl PyVm {
 
     #[getter]
     fn timings(&self) -> PyResult<PyBootTimings> {
-        self.with_vm(|vm| Ok(PyBootTimings { inner: vm.timings() }))
+        self.with_vm(|vm| {
+            Ok(PyBootTimings {
+                inner: vm.timings(),
+            })
+        })
     }
 
     #[getter]
@@ -930,8 +943,7 @@ fn run_mcp_stdio(
         distro_file: distro_file.map(PathBuf::from),
         bundle_file: bundle_file.map(PathBuf::from),
         cache_dir: cache_dir.map(PathBuf::from),
-        unkernel_version: unkernel_version
-            .unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
+        unkernel_version: unkernel_version.unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
         offline,
         rebuild_cache: false,
         jit,
