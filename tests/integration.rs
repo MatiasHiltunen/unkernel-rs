@@ -283,6 +283,22 @@ fn persistent_disk_and_snapshot_cow() {
 }
 
 #[test]
+fn cli_reports_unavailable_port_forward() {
+    let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve a local port");
+    let port = occupied.local_addr().unwrap().port();
+    let spec = format!("127.0.0.1:{port}:8080");
+    let output = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .args(["exec", "--offline", "--publish", &spec, "--", "true"])
+        .output()
+        .expect("run CLI");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("bind failed"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn net_dhcp_icmp_and_ssrf_allowlist_blocking() {
     let mut cfg = test_vm_config();
     cfg.net = NetConfig {

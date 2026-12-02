@@ -8,7 +8,10 @@ use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{ExecOptions, ExecResult, exec_subprocess, run_interactive_pty};
 use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
-use crate::net::{NetConfig, NetDevice, NetStack, NetStackDevice, load_host_resolvers};
+use crate::net::{
+    GUEST_IP, GUEST_MAC_DEFAULT, NetConfig, NetDevice, NetStack, NetStackDevice,
+    bind_port_forwards, load_host_resolvers,
+};
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
@@ -1765,6 +1768,7 @@ impl Vm {
                 cfg.memory_mib
             );
         }
+        let forwards = bind_port_forwards(&cfg.net.port_forwards)?;
 
         // Keep the effective runtime policy and clear transient snapshot payloads.
         let mut boot_config = cfg.clone();
@@ -1823,6 +1827,7 @@ impl Vm {
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
         let net_enabled = cfg.net.enabled
             || !cfg.net.allow_hosts.is_empty()
+            || !forwards.is_empty()
             || cfg.net.vmi_tls
             || cfg.net.mitm_tls
             || cfg.monitor.ask_net;
@@ -1953,7 +1958,7 @@ impl Vm {
                 };
                 let sw_sink = Arc::downgrade(&att.switch);
                 let pid = port.port_id();
-                let uplink = NetStack::new_with_identity(
+                let uplink = NetStack::with_bound_forwards(
                     net_cfg,
                     host_resolvers,
                     Some(monitor.clone()),
@@ -1968,7 +1973,8 @@ impl Vm {
                         }
                     })),
                     raise_irq,
-                );
+                    forwards,
+                )?;
                 port.attach_uplink(uplink);
             }
             *state.net.lock().unwrap() = Some(port);
@@ -1984,14 +1990,19 @@ impl Vm {
             } else {
                 None
             };
-            let net = NetStack::new_with_tls(
+            let net = NetStack::with_bound_forwards(
                 net_cfg,
                 host_resolvers,
                 Some(monitor.clone()),
                 vmi_tls_ctx,
                 mitm_ca.clone(),
+                GUEST_MAC_DEFAULT,
+                GUEST_IP,
+                false,
+                None,
                 state.irq_callback(IRQ_NET_BIT),
-            );
+                forwards,
+            )?;
             *state.net.lock().unwrap() = Some(Arc::new(NetStackDevice(net)));
         }
 

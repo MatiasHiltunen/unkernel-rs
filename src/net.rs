@@ -73,6 +73,36 @@ pub struct PortForward {
     pub guest_port: u16,
 }
 
+pub(crate) struct BoundForward {
+    listener: TcpListener,
+    host_port: u16,
+    guest_port: u16,
+}
+
+pub(crate) fn bind_port_forwards(forwards: &[PortForward]) -> std::io::Result<Vec<BoundForward>> {
+    forwards
+        .iter()
+        .map(|forward| {
+            let address = SocketAddrV4::new(forward.host_ip, forward.host_port);
+            let listener = TcpListener::bind(address).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "port forward {address} -> guest:{}: bind failed: {error}",
+                        forward.guest_port
+                    ),
+                )
+            })?;
+            listener.set_nonblocking(true)?;
+            Ok(BoundForward {
+                host_port: listener.local_addr()?.port(),
+                guest_port: forward.guest_port,
+                listener,
+            })
+        })
+        .collect()
+}
+
 impl PortForward {
     /// Parse `"host_port:guest_port"` (binds `127.0.0.1`) or `"host_ip:host_port:guest_port"`.
     pub fn parse(spec: &str) -> Result<Self, String> {
@@ -236,7 +266,7 @@ pub struct NetStack {
 
 impl NetStack {
     /// Construct a `NetStack`, pre-reading host DNS resolvers from `/etc/resolv.conf`.
-    pub fn new(cfg: NetConfig, raise_irq: RaiseIrqFn) -> Arc<Self> {
+    pub fn new(cfg: NetConfig, raise_irq: RaiseIrqFn) -> std::io::Result<Arc<Self>> {
         Self::new_with_resolvers(cfg, load_host_resolvers(), None, raise_irq)
     }
 
@@ -247,7 +277,7 @@ impl NetStack {
         resolvers: Vec<SocketAddrV4>,
         monitor: Option<Arc<Monitor>>,
         raise_irq: RaiseIrqFn,
-    ) -> Arc<Self> {
+    ) -> std::io::Result<Arc<Self>> {
         Self::new_with_tls(cfg, resolvers, monitor, None, None, raise_irq)
     }
 
@@ -259,7 +289,7 @@ impl NetStack {
         vmi_tls: Option<Arc<VmiTlsContext>>,
         mitm_ca: Option<Arc<MitmCa>>,
         raise_irq: RaiseIrqFn,
-    ) -> Arc<Self> {
+    ) -> std::io::Result<Arc<Self>> {
         Self::new_with_identity(
             cfg,
             resolvers,
@@ -288,7 +318,37 @@ impl NetStack {
         gateway_only_arp: bool,
         frame_sink: Option<FrameSinkFn>,
         raise_irq: RaiseIrqFn,
-    ) -> Arc<Self> {
+    ) -> std::io::Result<Arc<Self>> {
+        let forwards = bind_port_forwards(&cfg.port_forwards)?;
+        Self::with_bound_forwards(
+            cfg,
+            resolvers,
+            monitor,
+            vmi_tls,
+            mitm_ca,
+            guest_mac,
+            guest_ip,
+            gateway_only_arp,
+            frame_sink,
+            raise_irq,
+            forwards,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_bound_forwards(
+        cfg: NetConfig,
+        resolvers: Vec<SocketAddrV4>,
+        monitor: Option<Arc<Monitor>>,
+        vmi_tls: Option<Arc<VmiTlsContext>>,
+        mitm_ca: Option<Arc<MitmCa>>,
+        guest_mac: [u8; 6],
+        guest_ip: u32,
+        gateway_only_arp: bool,
+        frame_sink: Option<FrameSinkFn>,
+        raise_irq: RaiseIrqFn,
+        forwards: Vec<BoundForward>,
+    ) -> std::io::Result<Arc<Self>> {
         let stack = Arc::new(Self {
             cfg,
             resolvers,
@@ -329,51 +389,41 @@ impl NetStack {
             })
             .ok();
 
-        // Spawn host TCP listeners for any configured inbound port forwards
-        for pf in stack.cfg.port_forwards.clone() {
-            let bind_addr = SocketAddrV4::new(pf.host_ip, pf.host_port);
-            match TcpListener::bind(bind_addr) {
-                Ok(listener) => {
-                    let _ = listener.set_nonblocking(true);
-                    let st_fwd = Arc::downgrade(&stack);
-                    let guest_port = pf.guest_port;
-                    std::thread::Builder::new()
-                        .name(format!("unkernel-fwd-{}-{}", pf.host_port, guest_port))
-                        .spawn(move || {
-                            loop {
-                                let Some(s) = st_fwd.upgrade() else { break };
-                                if s.stop.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                match listener.accept() {
-                                    Ok((stream, _peer)) => {
-                                        let _ = stream.set_nonblocking(false);
-                                        let _ = stream.set_nodelay(true);
-                                        s.open_inbound_tcp(guest_port, stream);
-                                    }
-                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                        drop(s);
-                                        std::thread::sleep(Duration::from_millis(15));
-                                    }
-                                    Err(_) => {
-                                        drop(s);
-                                        std::thread::sleep(Duration::from_millis(50));
-                                    }
-                                }
+        for BoundForward {
+            listener,
+            host_port,
+            guest_port,
+        } in forwards
+        {
+            let stack = Arc::downgrade(&stack);
+            std::thread::Builder::new()
+                .name(format!("unkernel-fwd-{host_port}-{guest_port}"))
+                .spawn(move || {
+                    while let Some(stack) = stack.upgrade() {
+                        if stack.stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match listener.accept() {
+                            Ok((stream, _peer)) => {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_nodelay(true);
+                                stack.open_inbound_tcp(guest_port, stream);
                             }
-                        })
-                        .ok();
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[unkernel-rs] port forward {bind_addr} -> guest:{}: bind failed: {e}",
-                        pf.guest_port
-                    );
-                }
-            }
+                            Err(error) => {
+                                drop(stack);
+                                let wait = if error.kind() == std::io::ErrorKind::WouldBlock {
+                                    15
+                                } else {
+                                    50
+                                };
+                                std::thread::sleep(Duration::from_millis(wait));
+                            }
+                        }
+                    }
+                })?;
         }
 
-        stack
+        Ok(stack)
     }
 
     pub fn mac(&self) -> [u8; 6] {
