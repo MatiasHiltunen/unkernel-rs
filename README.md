@@ -139,6 +139,9 @@ cargo build --release
 # Download and verify pinned unkernel.wasm and alpine.erofs
 ./target/release/unkernel-rs fetch
 
+# List locally cached distro images
+./target/release/unkernel-rs images
+
 # Run an air-gapped, Landlock-sandboxed Linux command
 ./target/release/unkernel-rs exec --sandbox -- uname -a
 
@@ -190,6 +193,10 @@ printf '{"id":1,"cmd":"uname -sr"}\n{"id":2,"cmd":"id -u","user":"root"}\n{"shut
   --run "reconnect:web" \
   --run "macs"
 ```
+
+The CLI and Python bindings share a per-user cache with a `v<version>` directory for each release. The usual locations are `%LOCALAPPDATA%\unkernel-rs\cache` on Windows and `~/.cache/unkernel-rs` on Linux and macOS. Set `UNKERNEL_RS_CACHE_DIR` to override the default.
+
+`unkernel-rs images` shows the release, size, and path of local images in the configured cache and the upstream `unkernel` cache used for image reuse. Use `images --cache-dir PATH` to select a different `unkernel-rs` cache. The command works offline.
 
 Offline boots by distro name use the pinned Alpine and Debian images for the default release. For other releases, pass a verified local image with `--distro-file`.
 

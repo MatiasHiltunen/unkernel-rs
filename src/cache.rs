@@ -5,7 +5,7 @@ use crate::kwpatch::unpack_smp_bundle;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -102,30 +102,90 @@ pub fn default_cache_dir() -> PathBuf {
     std::env::temp_dir().join("unkernel-rs-cache")
 }
 
-fn upstream_unkernel_cache_dir(version: &str) -> Option<PathBuf> {
+fn upstream_unkernel_cache_root() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR")
         && !dir.is_empty()
     {
-        return Some(PathBuf::from(dir).join(format!("v{version}")));
+        return Some(PathBuf::from(dir));
     }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && Path::new(&xdg).is_absolute()
     {
-        return Some(
-            PathBuf::from(xdg)
-                .join("unkernel")
-                .join(format!("v{version}")),
-        );
+        return Some(PathBuf::from(xdg).join("unkernel"));
     }
     std::env::var("HOME")
         .ok()
         .filter(|h| !h.is_empty())
-        .map(|h| {
-            PathBuf::from(h)
-                .join(".cache")
-                .join("unkernel")
-                .join(format!("v{version}"))
-        })
+        .map(|h| PathBuf::from(h).join(".cache").join("unkernel"))
+}
+
+/// A distro image file found in a versioned artifact cache.
+pub struct CachedDistroImage {
+    pub release: String,
+    pub path: PathBuf,
+    pub size_bytes: u64,
+}
+
+/// List distro image files in the configured cache and the upstream fallback cache.
+pub fn list_cached_distro_images(cache_root: &Path) -> Result<Vec<CachedDistroImage>> {
+    let upstream_root = upstream_unkernel_cache_root().filter(|root| root != cache_root);
+    let mut images = Vec::new();
+    for root in std::iter::once(cache_root.to_path_buf()).chain(upstream_root) {
+        let Some(releases) = read_cache_dir(&root)? else {
+            continue;
+        };
+        for directory in releases {
+            let directory = directory?.path();
+            let Some(release) = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| name.starts_with('v') && name.len() > 1)
+            else {
+                continue;
+            };
+            if !directory.is_dir() {
+                continue;
+            }
+            let Some(files) = read_cache_dir(&directory)? else {
+                continue;
+            };
+            for file in files {
+                let path = file?.path();
+                if !path.extension().is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("erofs")
+                        || extension.eq_ignore_ascii_case("ext4")
+                }) {
+                    continue;
+                }
+                let metadata = match path.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("stat {}", path.display()));
+                    }
+                };
+                if metadata.is_file() {
+                    images.push(CachedDistroImage {
+                        release: release.to_owned(),
+                        path,
+                        size_bytes: metadata.len(),
+                    });
+                }
+            }
+        }
+    }
+    images.sort_by(|a, b| a.release.cmp(&b.release).then_with(|| a.path.cmp(&b.path)));
+    Ok(images)
+}
+
+fn read_cache_dir(directory: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(directory) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("read cache directory {}", directory.display()))
+        }
+    }
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -327,8 +387,10 @@ pub fn resolve_distro_path(
         ),
         _ => fetch_distro_entry(&base, name)?,
     };
-    let ver_dir = cache_root.join(format!("v{version}"));
-    for dir in std::iter::once(ver_dir.clone()).chain(upstream_unkernel_cache_dir(version)) {
+    let release = format!("v{version}");
+    let ver_dir = cache_root.join(&release);
+    let upstream_dir = upstream_unkernel_cache_root().map(|root| root.join(&release));
+    for dir in std::iter::once(ver_dir.clone()).chain(upstream_dir) {
         let path = dir.join(&entry.file);
         if cached_distro_matches(&path, &entry) {
             return Ok(Some(path));

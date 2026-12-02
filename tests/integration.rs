@@ -20,6 +20,72 @@ fn test_vm_config() -> VmConfig {
 }
 
 #[test]
+fn cli_images_lists_configured_release_caches() {
+    let temp = TempDir::new().expect("cache fixture");
+    let cache = temp.path().join("local cache");
+    let upstream = temp.path().join("upstream cache");
+    let local_release = cache.join("v0.2.0");
+    let shared_release = upstream.join("v0.3.0");
+    std::fs::create_dir_all(&local_release).unwrap();
+    std::fs::create_dir_all(&shared_release).unwrap();
+    let alpine = local_release.join("alpine.erofs");
+    let debian = shared_release.join("debian.erofs");
+    std::fs::File::create(&alpine)
+        .unwrap()
+        .set_len(1 << 20)
+        .unwrap();
+    std::fs::write(&debian, b"image fixture").unwrap();
+    std::fs::write(local_release.join("unkernel.wasm"), b"kernel fixture").unwrap();
+    std::fs::write(cache.join("outside-release.erofs"), b"image fixture").unwrap();
+    std::fs::create_dir(local_release.join("directory.erofs")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .arg("images")
+        .env("UNKERNEL_RS_CACHE_DIR", &cache)
+        .env("UNKERNEL_CACHE_DIR", &upstream)
+        .output()
+        .expect("run images");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let alpine_row = stdout
+        .lines()
+        .find(|line| line.starts_with("alpine.erofs "))
+        .expect("Alpine image row");
+    let columns: Vec<_> = alpine_row.split_whitespace().take(3).collect();
+    assert_eq!(columns, ["alpine.erofs", "v0.2.0", "1.0"]);
+    assert!(stdout.contains(&alpine.display().to_string()), "{stdout}");
+    assert!(stdout.contains(&debian.display().to_string()), "{stdout}");
+    assert!(!stdout.contains("unkernel.wasm"), "{stdout}");
+    assert!(!stdout.contains("outside-release.erofs"), "{stdout}");
+    assert!(!stdout.contains("directory.erofs"), "{stdout}");
+}
+
+#[test]
+fn cli_images_reports_a_missing_override_without_creating_it() {
+    let temp = TempDir::new().expect("cache fixture");
+    let existing = temp.path().join("v0.3.0");
+    std::fs::create_dir(&existing).unwrap();
+    std::fs::write(existing.join("alpine.erofs"), b"image fixture").unwrap();
+    let missing = temp.path().join("missing cache");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .args(["images", "--cache-dir"])
+        .arg(&missing)
+        .env("UNKERNEL_RS_CACHE_DIR", temp.path())
+        .env(
+            "UNKERNEL_CACHE_DIR",
+            temp.path().join("missing upstream cache"),
+        )
+        .output()
+        .expect("run images with an override");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(&missing.display().to_string()), "{stdout}");
+    assert!(stdout.contains("No cached distro images found"), "{stdout}");
+    assert!(!missing.exists());
+}
+
+#[test]
 fn exec_stdout_stderr_stdin_env_cwd_exit_code() {
     let vm = Vm::boot(test_vm_config()).expect("boot VM");
 

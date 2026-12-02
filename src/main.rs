@@ -7,7 +7,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unkernel_rs::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
+use unkernel_rs::cache::{
+    DEFAULT_UNKERNEL_VERSION, default_cache_dir, list_cached_distro_images, prepare_artifacts,
+};
 use unkernel_rs::{
     ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig,
     SwitchAttachment, VirtualSwitch, Vm, VmConfig, VmSnapshot, open_audit_file, peak_rss_mib,
@@ -44,7 +46,7 @@ struct CommonVmArgs {
     #[arg(long)]
     bundle: Option<PathBuf>,
 
-    /// Override cache directory (defaults to ~/.cache/unkernel-rs)
+    /// Override the unkernel-rs artifact cache directory
     #[arg(long)]
     cache_dir: Option<PathBuf>,
 
@@ -295,6 +297,13 @@ enum Commands {
         vm: CommonVmArgs,
     },
 
+    /// List locally cached distro images
+    Images {
+        /// Override the unkernel-rs artifact cache directory
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+    },
+
     /// Boot a disposable Linux VM, execute a command, and exit with its status code
     Exec {
         #[command(flatten)]
@@ -496,6 +505,7 @@ fn run() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Fetch { vm } => cmd_fetch(vm),
+        Commands::Images { cache_dir } => cmd_images(cache_dir),
         Commands::Exec {
             vm,
             user,
@@ -578,6 +588,34 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
             .unwrap_or_else(|| "none".into()),
         art.initrd.len() / 1024
     );
+    Ok(0)
+}
+
+fn cmd_images(cache_dir: Option<PathBuf>) -> Result<i32> {
+    let cache_root = cache_dir.unwrap_or_else(default_cache_dir);
+    let images = list_cached_distro_images(&cache_root)?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "Cache directory {}", cache_root.display())?;
+    if images.is_empty() {
+        writeln!(out, "No cached distro images found.")?;
+        return Ok(0);
+    }
+
+    writeln!(
+        out,
+        "\n{:<16} {:<24} {:>10}  PATH",
+        "IMAGE", "RELEASE", "SIZE (MiB)"
+    )?;
+    for image in images {
+        let name = image.path.file_name().unwrap_or_default().to_string_lossy();
+        let size_mib = image.size_bytes as f64 / 1_048_576.0;
+        writeln!(
+            out,
+            "{name:<16} {:<24} {size_mib:>10.1}  {}",
+            image.release,
+            image.path.display()
+        )?;
+    }
     Ok(0)
 }
 
