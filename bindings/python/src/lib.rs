@@ -11,7 +11,7 @@ use std::time::Duration;
 use unkernel_rs::{
     ApprovalDecision, ApprovalRequest, AuditEvent, BootTimings as RsBootTimings,
     DEFAULT_UNKERNEL_VERSION, ExecOptions, ExecResult as RsExecResult, MonitorConfig, MountSpec,
-    NetConfig, PortForward, ProcInfo as RsProcInfo, Vm as RsVm, VmConfig,
+    NetConfig, PortForward, ProcInfo as RsProcInfo, Vm as RsVm, VmConfig, VmPool as RsVmPool,
     VmSnapshot as RsVmSnapshot, WorkspaceDiff as RsWorkspaceDiff,
     default_cache_dir as rs_default_cache_dir, open_audit_file,
 };
@@ -92,8 +92,13 @@ fn build_net_config(
     tls_keylog: Option<String>,
     mitm_tls: bool,
     mitm_insecure_upstream: bool,
+    sinkhole: bool,
 ) -> PyResult<NetConfig> {
-    let allow_hosts = allow_hosts.unwrap_or_default();
+    let (deny_all_egress, allow_hosts) = match allow_hosts {
+        Some(v) if v.is_empty() => (true, v),
+        Some(v) => (false, v),
+        None => (false, Vec::new()),
+    };
     let mut parsed_fwds = Vec::new();
     if let Some(specs) = port_forwards {
         for spec in specs {
@@ -101,6 +106,8 @@ fn build_net_config(
         }
     }
     let enabled = net
+        || sinkhole
+        || deny_all_egress
         || !allow_hosts.is_empty()
         || !parsed_fwds.is_empty()
         || allow_lan
@@ -126,6 +133,8 @@ fn build_net_config(
         enabled,
         allow_lan,
         allow_hosts,
+        deny_all_egress,
+        sinkhole,
         port_forwards: parsed_fwds,
         vmi_tls,
         tls_keylog_file,
@@ -393,6 +402,7 @@ impl PyVmSnapshot {
         tls_keylog=None,
         mitm_tls=false,
         mitm_insecure_upstream=false,
+        sinkhole=false,
         audit=false,
         audit_file=None,
         on_audit=None,
@@ -401,6 +411,7 @@ impl PyVmSnapshot {
         ask_sensitive_read=false,
         freeze_on_ask=false,
         on_approval=None,
+        time_warp=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn branch(
@@ -414,6 +425,7 @@ impl PyVmSnapshot {
         tls_keylog: Option<String>,
         mitm_tls: bool,
         mitm_insecure_upstream: bool,
+        sinkhole: bool,
         audit: bool,
         audit_file: Option<String>,
         on_audit: Option<Py<PyAny>>,
@@ -422,6 +434,7 @@ impl PyVmSnapshot {
         ask_sensitive_read: bool,
         freeze_on_ask: bool,
         on_approval: Option<Py<PyAny>>,
+        time_warp: Option<bool>,
     ) -> PyResult<PyVm> {
         let net_override = if net.is_some()
             || allow_lan
@@ -431,6 +444,7 @@ impl PyVmSnapshot {
             || tls_keylog.is_some()
             || mitm_tls
             || mitm_insecure_upstream
+            || sinkhole
         {
             Some(build_net_config(
                 net.unwrap_or(false),
@@ -441,6 +455,7 @@ impl PyVmSnapshot {
                 tls_keylog,
                 mitm_tls,
                 mitm_insecure_upstream,
+                sinkhole,
             )?)
         } else {
             None
@@ -469,13 +484,202 @@ impl PyVmSnapshot {
             None
         };
 
-        let snap = self.inner.clone();
+        let snap = match time_warp {
+            Some(tw) => self.inner.with_time_warp(tw),
+            None => self.inner.clone(),
+        };
         let vm = py
             .detach(move || snap.boot_branch(net_override, monitor_override))
             .map_err(to_py_err)?;
         Ok(PyVm {
             inner: Mutex::new(Some(Arc::new(vm))),
         })
+    }
+
+    /// Create a pre-warmed `VmPool` of ready-to-exec branch VMs for sub-millisecond `pool.acquire()`.
+    #[pyo3(signature = (
+        size=2,
+        *,
+        net=None,
+        allow_lan=false,
+        allow_hosts=None,
+        port_forwards=None,
+        vmi_tls=false,
+        tls_keylog=None,
+        mitm_tls=false,
+        mitm_insecure_upstream=false,
+        sinkhole=false,
+        audit=false,
+        audit_file=None,
+        on_audit=None,
+        ask_net=false,
+        ask_fs_write=false,
+        ask_sensitive_read=false,
+        freeze_on_ask=false,
+        on_approval=None,
+        time_warp=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn warm_pool(
+        &self,
+        py: Python<'_>,
+        size: usize,
+        net: Option<bool>,
+        allow_lan: bool,
+        allow_hosts: Option<Vec<String>>,
+        port_forwards: Option<Vec<String>>,
+        vmi_tls: bool,
+        tls_keylog: Option<String>,
+        mitm_tls: bool,
+        mitm_insecure_upstream: bool,
+        sinkhole: bool,
+        audit: bool,
+        audit_file: Option<String>,
+        on_audit: Option<Py<PyAny>>,
+        ask_net: bool,
+        ask_fs_write: bool,
+        ask_sensitive_read: bool,
+        freeze_on_ask: bool,
+        on_approval: Option<Py<PyAny>>,
+        time_warp: Option<bool>,
+    ) -> PyResult<PyVmPool> {
+        let net_override = if net.is_some()
+            || allow_lan
+            || allow_hosts.is_some()
+            || port_forwards.is_some()
+            || vmi_tls
+            || tls_keylog.is_some()
+            || mitm_tls
+            || mitm_insecure_upstream
+            || sinkhole
+        {
+            Some(build_net_config(
+                net.unwrap_or(false),
+                allow_lan,
+                allow_hosts,
+                port_forwards,
+                vmi_tls,
+                tls_keylog,
+                mitm_tls,
+                mitm_insecure_upstream,
+                sinkhole,
+            )?)
+        } else {
+            None
+        };
+
+        let monitor_override = if audit
+            || audit_file.is_some()
+            || on_audit.is_some()
+            || ask_net
+            || ask_fs_write
+            || ask_sensitive_read
+            || freeze_on_ask
+            || on_approval.is_some()
+        {
+            Some(build_monitor_config(
+                audit,
+                audit_file,
+                on_audit,
+                ask_net,
+                ask_fs_write,
+                ask_sensitive_read,
+                freeze_on_ask,
+                on_approval,
+            )?)
+        } else {
+            None
+        };
+
+        let snap = match time_warp {
+            Some(tw) => self.inner.with_time_warp(tw),
+            None => self.inner.clone(),
+        };
+        let pool = py
+            .detach(move || snap.warm_pool(size, net_override, monitor_override))
+            .map_err(to_py_err)?;
+        Ok(PyVmPool {
+            inner: Mutex::new(Some(Arc::new(pool))),
+        })
+    }
+}
+
+/// Pool of pre-warmed branch VMs backed by a `VmSnapshot` for sub-millisecond `acquire()`.
+#[pyclass(name = "VmPool")]
+pub struct PyVmPool {
+    inner: Mutex<Option<Arc<RsVmPool>>>,
+}
+
+#[pymethods]
+impl PyVmPool {
+    /// Acquire a ready-to-exec warm `Vm` from the pool (sub-millisecond when warmed).
+    fn acquire(&self, py: Python<'_>) -> PyResult<PyVm> {
+        // A fallback boot can run Python callbacks. Hold neither the mutex nor the GIL.
+        let pool = self
+            .inner
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("VmPool has already been shut down"))?;
+        let vm = py.detach(move || pool.acquire()).map_err(to_py_err)?;
+        Ok(PyVm {
+            inner: Mutex::new(Some(Arc::new(vm))),
+        })
+    }
+
+    #[getter]
+    fn available(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.available())
+            .unwrap_or(0)
+    }
+
+    #[getter]
+    fn target_size(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.target_size())
+            .unwrap_or(0)
+    }
+
+    /// Stop background replenishment and cleanly shut down all pre-warmed VMs.
+    fn shutdown(&self, py: Python<'_>) {
+        let pool = self.inner.lock().unwrap().take();
+        if let Some(p) = pool {
+            py.detach(move || p.shutdown());
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.shutdown(py);
+    }
+
+    fn __repr__(&self) -> String {
+        let guard = self.inner.lock().unwrap();
+        match guard.as_ref() {
+            Some(p) => format!(
+                "VmPool(available={}, target_size={})",
+                p.available(),
+                p.target_size()
+            ),
+            None => "VmPool(closed)".to_string(),
+        }
     }
 }
 
@@ -510,6 +714,7 @@ impl PyVm {
         memory_mib=128,
         distro="alpine",
         distro_file=None,
+        image=None,
         bundle_file=None,
         cache_dir=None,
         unkernel_version=None,
@@ -528,6 +733,7 @@ impl PyVm {
         tls_keylog=None,
         mitm_tls=false,
         mitm_insecure_upstream=false,
+        sinkhole=false,
         audit=false,
         audit_file=None,
         on_audit=None,
@@ -537,6 +743,7 @@ impl PyVm {
         freeze_on_ask=false,
         on_approval=None,
         vm_timeout_ms=None,
+        time_warp=false,
         sandbox=false,
         require_sandbox=false,
         forward_console=false,
@@ -547,6 +754,7 @@ impl PyVm {
         memory_mib: u32,
         distro: Option<&str>,
         distro_file: Option<String>,
+        image: Option<String>,
         bundle_file: Option<String>,
         cache_dir: Option<String>,
         unkernel_version: Option<String>,
@@ -565,6 +773,7 @@ impl PyVm {
         tls_keylog: Option<String>,
         mitm_tls: bool,
         mitm_insecure_upstream: bool,
+        sinkhole: bool,
         audit: bool,
         audit_file: Option<String>,
         on_audit: Option<Py<PyAny>>,
@@ -574,6 +783,7 @@ impl PyVm {
         freeze_on_ask: bool,
         on_approval: Option<Py<PyAny>>,
         vm_timeout_ms: Option<u64>,
+        time_warp: bool,
         sandbox: bool,
         require_sandbox: bool,
         forward_console: bool,
@@ -594,6 +804,7 @@ impl PyVm {
             tls_keylog,
             mitm_tls,
             mitm_insecure_upstream,
+            sinkhole,
         )?;
         let monitor_cfg = build_monitor_config(
             audit,
@@ -615,6 +826,7 @@ impl PyVm {
             memory_mib,
             distro,
             distro_file: distro_file.map(PathBuf::from),
+            image,
             bundle_file: bundle_file.map(PathBuf::from),
             cache_dir: cache_dir.map(PathBuf::from),
             unkernel_version: unkernel_version
@@ -632,6 +844,7 @@ impl PyVm {
             switch: None,
             monitor: monitor_cfg,
             vm_timeout: vm_timeout_ms.map(Duration::from_millis),
+            time_warp,
             sandbox,
             require_sandbox,
             forward_console,
@@ -940,6 +1153,7 @@ fn run_mcp_stdio(
         tls_keylog,
         mitm_tls,
         mitm_insecure_upstream,
+        false,
     )?;
     let distro = match distro {
         None | Some("none") | Some("") => None,
@@ -949,6 +1163,7 @@ fn run_mcp_stdio(
         memory_mib,
         distro,
         distro_file: distro_file.map(PathBuf::from),
+        image: None,
         bundle_file: bundle_file.map(PathBuf::from),
         cache_dir: cache_dir.map(PathBuf::from),
         unkernel_version: unkernel_version.unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.to_string()),
@@ -965,6 +1180,7 @@ fn run_mcp_stdio(
         switch: None,
         monitor: MonitorConfig::default(),
         vm_timeout: None,
+        time_warp: false,
         sandbox,
         require_sandbox,
         forward_console: false,
@@ -979,6 +1195,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(default_cache_dir, m)?)?;
     m.add_function(wrap_pyfunction!(run_mcp_stdio, m)?)?;
     m.add_class::<PyVm>()?;
+    m.add_class::<PyVmPool>()?;
     m.add_class::<PyVmSnapshot>()?;
     m.add_class::<PyExecResult>()?;
     m.add_class::<PyWorkspaceDiff>()?;

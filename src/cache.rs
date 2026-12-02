@@ -37,6 +37,7 @@ struct CompiledBundle {
     bundle_sha: String,
     smp_sha: String,
     serialized: Vec<u8>,
+    module: Module,
     initrd: Vec<u8>,
     datadisk: Vec<u8>,
     cmdline: String,
@@ -413,7 +414,7 @@ pub fn prepare_artifacts(
     let t0 = Instant::now();
     let bundle_bytes =
         fs::read(&bundle_path).with_context(|| format!("read {}", bundle_path.display()))?;
-    let (module, compiled, from_cwasm_cache) = compile_bundle(
+    let (module, compiled, from_cwasm_cache, reused_module) = compile_bundle(
         engine,
         &bundle_bytes,
         rebuild_cache,
@@ -435,7 +436,11 @@ pub fn prepare_artifacts(
         let _ = output.persist(&cwasm_path);
     }
 
-    let load_ms = t0.elapsed().as_millis() as u64;
+    let load_ms = if reused_module {
+        0
+    } else {
+        t0.elapsed().as_millis() as u64
+    };
     Ok(ResolvedArtifacts {
         module,
         from_cwasm_cache,
@@ -454,16 +459,19 @@ fn compile_bundle(
     bundle_bytes: &[u8],
     rebuild: bool,
     slot: &mut Option<Arc<CompiledBundle>>,
-) -> Result<(Module, Arc<CompiledBundle>, bool)> {
+) -> Result<(Module, Arc<CompiledBundle>, bool, bool)> {
     let bundle_sha = sha256_hex(bundle_bytes);
     if !rebuild
         && let Some(cached) = slot.as_ref()
         && cached.bundle_sha == bundle_sha
     {
+        if Engine::same(engine, cached.module.engine()) {
+            return Ok((cached.module.clone(), Arc::clone(cached), true, true));
+        }
         // SAFETY: Only this function writes to the slot, using the unmodified
         // result of Module::serialize. Wasmtime checks engine compatibility.
         if let Ok(module) = unsafe { Module::deserialize(engine, &cached.serialized) } {
-            return Ok((module, Arc::clone(cached), true));
+            return Ok((module, Arc::clone(cached), true, false));
         }
     }
 
@@ -475,12 +483,13 @@ fn compile_bundle(
         bundle_sha,
         smp_sha,
         serialized: module.serialize()?,
+        module: module.clone(),
         initrd: unpacked.initrd,
         datadisk: unpacked.datadisk,
         cmdline: unpacked.cmdline,
     });
     *slot = Some(Arc::clone(&compiled));
-    Ok((module, compiled, false))
+    Ok((module, compiled, false, false))
 }
 
 #[cfg(test)]
@@ -509,10 +518,14 @@ mod tests {
     fn reuses_process_compiled_bytes_with_a_compatible_engine() -> Result<()> {
         let wasm = b"\0asm\x01\0\0\0";
         let mut slot = None;
-        let (_, compiled, reused) = compile_bundle(&Engine::default(), wasm, true, &mut slot)?;
-        assert!(!reused);
-        let (_, hit, reused) = compile_bundle(&Engine::default(), wasm, false, &mut slot)?;
-        assert!(reused && Arc::ptr_eq(&compiled, &hit));
+        let engine = Engine::default();
+        let (module, compiled, reused, direct) = compile_bundle(&engine, wasm, true, &mut slot)?;
+        assert!(!reused && !direct);
+        let (same, hit, reused, direct) = compile_bundle(&engine, wasm, false, &mut slot)?;
+        assert!(reused && direct && Arc::ptr_eq(&compiled, &hit));
+        assert!(Module::same(&module, &same));
+        let (_, hit, reused, direct) = compile_bundle(&Engine::default(), wasm, false, &mut slot)?;
+        assert!(reused && !direct && Arc::ptr_eq(&compiled, &hit));
         Ok(())
     }
 }

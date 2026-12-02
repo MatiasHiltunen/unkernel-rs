@@ -6,7 +6,9 @@ use crate::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifact
 use crate::disk::{BlockDevice, DiskSnapshot, create_disk_from_kwsparse};
 use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
-use crate::kwtty::{ExecOptions, ExecResult, exec_subprocess, run_interactive_pty};
+use crate::kwtty::{
+    ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_stdio_pipes,
+};
 use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
 use crate::net::{
     GUEST_IP, GUEST_MAC_DEFAULT, NetConfig, NetDevice, NetStack, NetStackDevice,
@@ -131,6 +133,10 @@ pub struct VmConfig {
     pub memory_mib: u32,
     pub distro: Option<String>,
     pub distro_file: Option<PathBuf>,
+    /// Optional OCI/Docker image reference (e.g. `"alpine:3.21"`, `"python:3.13-alpine"`).
+    /// Pulled over HTTPS without Docker, cached locally, mounted `:cow` at `/mnt/oci`, and
+    /// used as the chroot rootfs for `vm.exec()`.
+    pub image: Option<String>,
     pub bundle_file: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub unkernel_version: String,
@@ -157,6 +163,9 @@ pub struct VmConfig {
     /// Host-side audit telemetry, interactive approval gates, and freeze-on-ask policy.
     pub monitor: MonitorConfig,
     pub vm_timeout: Option<Duration>,
+    /// Fast-forward idle guest clock waits (`sleep()`, `nanosleep()`, `setTimeout()`) by advancing
+    /// a virtual clock offset in `clock_time_get` / `poll_oneoff` (defeats malware time-bombs).
+    pub time_warp: bool,
     pub sandbox: bool,
     pub require_sandbox: bool,
     pub forward_console: bool,
@@ -168,6 +177,7 @@ impl Default for VmConfig {
             memory_mib: 128,
             distro: Some("alpine".to_string()),
             distro_file: None,
+            image: None,
             bundle_file: None,
             cache_dir: None,
             unkernel_version: DEFAULT_UNKERNEL_VERSION.to_string(),
@@ -184,6 +194,7 @@ impl Default for VmConfig {
             switch: None,
             monitor: MonitorConfig::default(),
             vm_timeout: None,
+            time_warp: false,
             sandbox: false,
             require_sandbox: false,
             forward_console: false,
@@ -338,6 +349,26 @@ impl VmSnapshot {
             }
         }
         cfg
+    }
+
+    /// Create a pre-warmed [`VmPool`] of `size` ready-to-exec branch VMs from this snapshot.
+    ///
+    /// Calling [`VmPool::acquire`] hands out a warm Linux micro-VM in sub-millisecond time while
+    /// a background replenisher boots replacement branches asynchronously.
+    pub fn warm_pool(
+        &self,
+        size: usize,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<VmPool> {
+        VmPool::new(self.clone(), size, net, monitor)
+    }
+
+    /// Return a cloned snapshot with `time_warp` overridden for subsequent `boot_branch()` calls.
+    pub fn with_time_warp(&self, enabled: bool) -> Self {
+        let mut copy = self.clone();
+        copy.base_config.time_warp = enabled;
+        copy
     }
 
     /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk so it can be
@@ -542,6 +573,8 @@ struct VmState {
     initrd: Arc<Vec<u8>>,
     disks: Vec<BlockDevice>,
     forward_console: bool,
+    time_warp: bool,
+    virtual_offset_ns: AtomicU64,
     vm_deadline: Option<Instant>,
 
     // Exported linear-memory address of `wasm_host_irqs` (0 until boot instance attaches)
@@ -635,16 +668,21 @@ impl VmState {
 
     fn monotonic_ns(&self) -> u64 {
         let paused = self.pause.paused_ns();
-        let raw = (self.boot_instant.elapsed().as_nanos() as u64).saturating_sub(paused);
+        let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
+        let raw = (self.boot_instant.elapsed().as_nanos() as u64)
+            .saturating_sub(paused)
+            .saturating_add(warp);
         let prev = self.last_monotonic_ns.fetch_max(raw, Ordering::Relaxed);
         prev.max(raw)
     }
 
     fn realtime_ns(&self) -> u64 {
-        SystemTime::now()
+        let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
+        (SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos() as u64
+            .as_nanos() as u64)
+            .saturating_add(warp)
     }
 
     fn set_irq_bits(&self, bits: u32) {
@@ -1653,11 +1691,26 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 }
                 let wait = if min_wait_ns == u64::MAX {
                     Duration::from_millis(50)
+                } else if vm.time_warp && min_wait_ns >= 20_000_000 {
+                    // Brief 2ms yield lets host vsock/net IRQs wake immediately with ~0% idle CPU
+                    Duration::from_millis(2)
                 } else {
                     Duration::from_nanos(min_wait_ns.min(50_000_000))
                 };
-                let (g, _) = vm.wake_cv.wait_timeout(guard, wait).unwrap();
+                let (g, wait_res) = vm.wake_cv.wait_timeout(guard, wait).unwrap();
                 guard = g;
+                if vm.time_warp
+                    && wait_res.timed_out()
+                    && min_wait_ns != u64::MAX
+                    && min_wait_ns >= 20_000_000
+                    && vm.pending_irqs() == 0
+                    && guard.is_empty()
+                    && !vm.exited.load(Ordering::SeqCst)
+                {
+                    // Advance virtual clock up to 10s per idle tick (~5,000x sleep speedup)
+                    let advance = min_wait_ns.min(10_000_000_000);
+                    vm.virtual_offset_ns.fetch_add(advance, Ordering::Relaxed);
+                }
                 events = collect_ready(guard.len());
             }
             drop(guard);
@@ -1791,6 +1844,24 @@ fn run_forked_task(vm: Arc<VmState>, prev: i64, next: i64, globals: CpuGlobals) 
     Ok(())
 }
 
+/// Process-wide shared Wasmtime `Engine` configured for `unkernel` micro-VMs.
+///
+/// Sharing one `Engine` across boots/branches avoids repeated Cranelift/runtime initialization
+/// and allows compiled `Module`s to be reused directly from memory.
+fn shared_engine() -> Result<Engine> {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    if let Some(eng) = ENGINE.get() {
+        return Ok(eng.clone());
+    }
+    let mut wt_cfg = Config::new();
+    wt_cfg.wasm_threads(true);
+    wt_cfg.shared_memory(true);
+    wt_cfg.wasm_simd(true);
+    wt_cfg.epoch_interruption(true);
+    let eng = Engine::new(&wt_cfg)?;
+    Ok(ENGINE.get_or_init(|| eng).clone())
+}
+
 /// A live `unkernel` Linux VM running inside `wasmtime`.
 pub struct Vm {
     state: Arc<VmState>,
@@ -1799,6 +1870,7 @@ pub struct Vm {
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
     mitm_ca_pem: Option<String>,
+    oci_config: Option<crate::oci::OciImageConfig>,
     boot_config: VmConfig,
     has_data_disk: bool,
     sandbox_status: SandboxStatus,
@@ -1809,7 +1881,7 @@ pub struct Vm {
 impl Vm {
     /// Boot an air-gapped Linux VM with the given [`VmConfig`], waiting until `kwtty` is ready
     /// and mounting any configured host directories over 9P2000.L.
-    pub fn boot(cfg: VmConfig) -> Result<Self> {
+    pub fn boot(mut cfg: VmConfig) -> Result<Self> {
         let t_total = Instant::now();
         if cfg.memory_mib < 48 || cfg.memory_mib > 2048 {
             bail!(
@@ -1824,14 +1896,24 @@ impl Vm {
         boot_config.data_disk_snapshot_state = None;
         boot_config.workspace_snapshots.clear();
 
-        let mut wt_cfg = Config::new();
-        wt_cfg.wasm_threads(true);
-        wt_cfg.shared_memory(true);
-        wt_cfg.wasm_simd(true);
-        wt_cfg.epoch_interruption(true);
-        let engine = Engine::new(&wt_cfg)?;
+        let engine = shared_engine()?;
 
         let cache_root = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
+        let mut oci_config: Option<crate::oci::OciImageConfig> = None;
+        if let Some(image_ref) = &cfg.image {
+            let oci = crate::oci::fetch_oci_rootfs(image_ref, "arm64", &cache_root, cfg.offline)?;
+            oci_config = Some(oci.config);
+            if !cfg.mounts.iter().any(|m| m.guest_path == "/mnt/oci") {
+                cfg.mounts.push(MountSpec {
+                    host_path: oci.rootfs_dir,
+                    guest_path: "/mnt/oci".to_string(),
+                    read_only: false,
+                    copy_on_write: true,
+                });
+            }
+        }
+        // Re-run artifact resolution on every boot; a path-only cache would skip
+        // pin verification and could reuse an online resolution in offline mode.
         let artifacts = prepare_artifacts(
             &engine,
             cfg.bundle_file.as_deref(),
@@ -1843,6 +1925,7 @@ impl Vm {
             true,
             cfg.rebuild_cache,
         )?;
+        let module_load_ms = artifacts.load_ms;
 
         let mut disks = Vec::new();
         if let Some(dp) = &artifacts.distro_path {
@@ -1876,6 +1959,8 @@ impl Vm {
 
         // Pre-read host DNS resolvers BEFORE Landlock locks down /etc
         let net_enabled = cfg.net.enabled
+            || cfg.net.deny_all_egress
+            || cfg.net.sinkhole
             || !cfg.net.allow_hosts.is_empty()
             || !forwards.is_empty()
             || cfg.net.vmi_tls
@@ -1955,6 +2040,8 @@ impl Vm {
             initrd: Arc::new(artifacts.initrd),
             disks,
             forward_console: cfg.forward_console,
+            time_warp: cfg.time_warp,
+            virtual_offset_ns: AtomicU64::new(0),
             vm_deadline,
             irq_addr: AtomicUsize::new(0),
             resumers: Mutex::new(HashMap::new()),
@@ -1978,7 +2065,7 @@ impl Vm {
         let vsock = VsockHost::new(state.irq_callback(IRQ_VSOCK_BIT));
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
-        let mitm_ca = if cfg.net.mitm_tls {
+        let mitm_ca = if cfg.net.mitm_tls || cfg.net.sinkhole {
             Some(MitmCa::generate(cfg.net.mitm_insecure_upstream)?)
         } else {
             None
@@ -2164,12 +2251,28 @@ impl Vm {
             }
         }
 
+        if oci_config.is_some() {
+            let mut prep_oci = ExecOptions::shell(
+                "mkdir -p /mnt/oci/proc /mnt/oci/dev /mnt/oci/sys /mnt/oci/etc/ssl/certs && \
+                 mount -t proc proc /mnt/oci/proc 2>/dev/null || true; \
+                 mount --bind /dev /mnt/oci/dev 2>/dev/null || true; \
+                 mount --bind /sys /mnt/oci/sys 2>/dev/null || true; \
+                 cp /etc/resolv.conf /mnt/oci/etc/resolv.conf 2>/dev/null || true; \
+                 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then \
+                   cat /etc/ssl/certs/ca-certificates.crt >> /mnt/oci/etc/ssl/certs/ca-certificates.crt 2>/dev/null || true; \
+                 fi",
+            );
+            prep_oci.user = Some("root".to_string());
+            prep_oci.timeout_ms = Some(15_000);
+            let _ = exec_subprocess(&vsock, &prep_oci);
+        }
+
         // Auto-calibrate Level-3 VMI task_struct offsets directly from SharedMemory once boot +
         // initial mounts have settled so boot-time helper processes don't spam proc.exec events.
         let _ = vmi.calibrate();
 
         let timings = BootTimings {
-            module_load_ms: artifacts.load_ms,
+            module_load_ms,
             from_cwasm_cache: artifacts.from_cwasm_cache,
             ready_ms,
             total_boot_ms: t_total.elapsed().as_millis() as u64,
@@ -2183,6 +2286,7 @@ impl Vm {
             monitor,
             vmi,
             mitm_ca_pem,
+            oci_config,
             boot_config,
             has_data_disk,
             sandbox_status,
@@ -2199,7 +2303,23 @@ impl Vm {
             }
             bail!("VM has already exited");
         }
-        let res = exec_subprocess(&self.vsock, opts);
+        let res = if let Some(oci) = &self.oci_config {
+            let mut wrapped = opts.clone();
+            let mut chroot_args = vec!["/mnt/oci".to_string(), opts.program.clone()];
+            chroot_args.extend(opts.args.iter().cloned());
+            wrapped.program = "chroot".to_string();
+            wrapped.args = chroot_args;
+            wrapped.user = Some("root".to_string());
+            for (k, v) in &oci.env {
+                wrapped.env.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if wrapped.cwd.is_none() {
+                wrapped.cwd = oci.working_dir.clone();
+            }
+            exec_subprocess(&self.vsock, &wrapped)
+        } else {
+            exec_subprocess(&self.vsock, opts)
+        };
         if res.is_err() && self.state.timed_out.load(Ordering::SeqCst) {
             bail!("VM timed out (epoch interrupted)");
         }
@@ -2357,6 +2477,12 @@ impl Vm {
         run_interactive_pty(&self.vsock, cols, rows, user, cwd, program, args)
     }
 
+    /// Run a guest command with raw non-PTY bidirectional stdio pipes bridged directly to host
+    /// stdin/stdout/stderr (ideal for sandboxing stdio JSON-RPC MCP servers via `wrap-mcp`).
+    pub fn run_stdio_pipes(&self, opts: &ExecOptions) -> Result<i32> {
+        run_stdio_pipes(&self.vsock, opts)
+    }
+
     pub fn jit_stats(&self) -> JitStats {
         self.state.jit.stats()
     }
@@ -2437,11 +2563,20 @@ impl Vm {
         if let Some(h) = self.boot_thread.lock().unwrap().take() {
             let _ = h.join();
         }
-        let drain_until = Instant::now() + Duration::from_millis(500);
+        let drain_until = Instant::now() + Duration::from_millis(1500);
         while self.state.active_kthreads.load(Ordering::SeqCst) > 0 && Instant::now() < drain_until
         {
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Release subsystem handles eagerly so SharedMemory and overlays drop immediately
+        if let Some(vsock) = self.state.vsock.lock().unwrap().take() {
+            vsock.shutdown();
+        }
+        if let Some(net) = self.state.net.lock().unwrap().take() {
+            net.shutdown();
+        }
+        self.state.open_files.lock().unwrap().clear();
+        self.state.resumers.lock().unwrap().clear();
         for d in &self.state.disks {
             let _ = d.flush();
         }
@@ -2449,6 +2584,205 @@ impl Vm {
 }
 
 impl Drop for Vm {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct VmPoolQueue {
+    ready: VecDeque<Vm>,
+    inflight: usize,
+    closed: bool,
+}
+
+struct VmPoolInner {
+    snapshot: VmSnapshot,
+    net: Option<NetConfig>,
+    monitor: Option<MonitorConfig>,
+    target_size: usize,
+    queue: Mutex<VmPoolQueue>,
+    cv: Condvar,
+}
+
+/// Pool of pre-warmed branch [`Vm`]s created from a [`VmSnapshot`].
+///
+/// [`VmPool::acquire`] returns a ready-to-exec Linux micro-VM in sub-millisecond time while a
+/// background thread replenishes the pool asynchronously. Dropping or calling
+/// [`VmPool::shutdown`] cleanly shuts down every pre-warmed VM and stops replenishment.
+pub struct VmPool {
+    inner: Arc<VmPoolInner>,
+    replenisher: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl VmPool {
+    /// Pre-boot `size` warm branch VMs from `snapshot` in parallel and start background
+    /// replenishment.
+    pub fn new(
+        snapshot: VmSnapshot,
+        size: usize,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<Self> {
+        if size == 0 {
+            bail!("VmPool size must be at least 1");
+        }
+
+        // Pre-warm the initial `size` branches in parallel so the first `acquire()` is instant.
+        let mut handles = Vec::with_capacity(size);
+        for i in 0..size {
+            let snap = snapshot.clone();
+            let n = net.clone();
+            let m = monitor.clone();
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("unkernel-pool-init-{i}"))
+                    .spawn(move || Vm::branch_from_snapshot(&snap, n, m))
+                    .context("spawn VmPool warmup thread")?,
+            );
+        }
+
+        let mut initial = VecDeque::with_capacity(size);
+        let mut first_err: Option<wasmtime::Error> = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(vm)) => initial.push_back(vm),
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(format_err!("VmPool warmup thread panicked"));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            for vm in initial {
+                vm.shutdown();
+            }
+            return Err(err);
+        }
+
+        let inner = Arc::new(VmPoolInner {
+            snapshot,
+            net,
+            monitor,
+            target_size: size,
+            queue: Mutex::new(VmPoolQueue {
+                ready: initial,
+                inflight: 0,
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        });
+
+        let bg = inner.clone();
+        let replenisher = std::thread::Builder::new()
+            .name("unkernel-pool-replenish".into())
+            .spawn(move || {
+                loop {
+                    {
+                        let mut q = bg.queue.lock().unwrap();
+                        while !q.closed && (q.ready.len() + q.inflight) >= bg.target_size {
+                            q = bg.cv.wait(q).unwrap();
+                        }
+                        if q.closed {
+                            break;
+                        }
+                        q.inflight += 1;
+                    }
+
+                    let booted =
+                        Vm::branch_from_snapshot(&bg.snapshot, bg.net.clone(), bg.monitor.clone());
+
+                    let mut discard: Option<Vm> = None;
+                    {
+                        let mut q = bg.queue.lock().unwrap();
+                        q.inflight = q.inflight.saturating_sub(1);
+                        match booted {
+                            Ok(vm) if !q.closed => {
+                                q.ready.push_back(vm);
+                                bg.cv.notify_all();
+                            }
+                            Ok(vm) => {
+                                discard = Some(vm);
+                            }
+                            Err(e) => {
+                                if !q.closed {
+                                    eprintln!("[unkernel-rs] VmPool replenish failed: {e:#}");
+                                    drop(q);
+                                    std::thread::sleep(Duration::from_millis(250));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(vm) = discard {
+                        vm.shutdown();
+                    }
+                }
+            })
+            .context("spawn VmPool replenisher thread")?;
+
+        Ok(Self {
+            inner,
+            replenisher: Mutex::new(Some(replenisher)),
+        })
+    }
+
+    /// Acquire a ready-to-exec warm [`Vm`] from the pool.
+    ///
+    /// Returns immediately (< 1 ms) whenever a pre-warmed branch is queued, and wakes the
+    /// background replenisher. If the pool is temporarily drained by burst callers, falls back
+    /// to booting a fresh branch directly without blocking the replenisher.
+    pub fn acquire(&self) -> Result<Vm> {
+        {
+            let mut q = self.inner.queue.lock().unwrap();
+            if q.closed {
+                bail!("VmPool has been shut down");
+            }
+            if let Some(vm) = q.ready.pop_front() {
+                self.inner.cv.notify_all();
+                return Ok(vm);
+            }
+        }
+        Vm::branch_from_snapshot(
+            &self.inner.snapshot,
+            self.inner.net.clone(),
+            self.inner.monitor.clone(),
+        )
+    }
+
+    /// Number of pre-warmed [`Vm`] instances currently queued and ready for instant [`VmPool::acquire`].
+    pub fn available(&self) -> usize {
+        self.inner.queue.lock().unwrap().ready.len()
+    }
+
+    /// Configured target number of pre-warmed [`Vm`] instances maintained by this pool.
+    pub fn target_size(&self) -> usize {
+        self.inner.target_size
+    }
+
+    /// Stop background replenishment and cleanly shut down all pre-warmed [`Vm`] instances.
+    pub fn shutdown(&self) {
+        let drained: Vec<Vm> = {
+            let mut q = self.inner.queue.lock().unwrap();
+            q.closed = true;
+            self.inner.cv.notify_all();
+            q.ready.drain(..).collect()
+        };
+        for vm in drained {
+            vm.shutdown();
+        }
+        if let Some(h) = self.replenisher.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for VmPool {
     fn drop(&mut self) {
         self.shutdown();
     }
