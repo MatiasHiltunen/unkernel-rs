@@ -40,6 +40,10 @@ struct CommonVmArgs {
     #[arg(long)]
     distro_file: Option<PathBuf>,
 
+    /// Pull & run an OCI/Docker image (e.g. alpine:3.21, python:3.13-alpine) over HTTPS without Docker
+    #[arg(long)]
+    image: Option<String>,
+
     /// Explicit path to a local unkernel.wasm bundle
     #[arg(long)]
     bundle: Option<PathBuf>,
@@ -249,6 +253,7 @@ impl CommonVmArgs {
                 Some(self.distro.clone())
             },
             distro_file: self.distro_file.clone(),
+            image: self.image.clone(),
             bundle_file: self.bundle.clone(),
             cache_dir: self.cache_dir.clone(),
             unkernel_version: self.unkernel_version.clone(),

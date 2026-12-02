@@ -129,6 +129,10 @@ pub struct VmConfig {
     pub memory_mib: u32,
     pub distro: Option<String>,
     pub distro_file: Option<PathBuf>,
+    /// Optional OCI/Docker image reference (e.g. `"alpine:3.21"`, `"python:3.13-alpine"`).
+    /// Pulled over HTTPS without Docker, cached locally, mounted `:cow` at `/mnt/oci`, and
+    /// used as the chroot rootfs for `vm.exec()`.
+    pub image: Option<String>,
     pub bundle_file: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
     pub unkernel_version: String,
@@ -169,6 +173,7 @@ impl Default for VmConfig {
             memory_mib: 128,
             distro: Some("alpine".to_string()),
             distro_file: None,
+            image: None,
             bundle_file: None,
             cache_dir: None,
             unkernel_version: DEFAULT_UNKERNEL_VERSION.to_string(),
@@ -1688,6 +1693,7 @@ pub struct Vm {
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
     mitm_ca_pem: Option<String>,
+    oci_config: Option<crate::oci::OciImageConfig>,
     boot_config: VmConfig,
     has_data_disk: bool,
     sandbox_status: SandboxStatus,
@@ -1698,7 +1704,7 @@ pub struct Vm {
 impl Vm {
     /// Boot an air-gapped Linux VM with the given [`VmConfig`], waiting until `kwtty` is ready
     /// and mounting any configured host directories over 9P2000.L.
-    pub fn boot(cfg: VmConfig) -> Result<Self> {
+    pub fn boot(mut cfg: VmConfig) -> Result<Self> {
         let t_total = Instant::now();
         if cfg.memory_mib < 48 || cfg.memory_mib > 2048 {
             bail!(
@@ -1722,6 +1728,19 @@ impl Vm {
         let engine = Engine::new(&wt_cfg)?;
 
         let cache_root = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
+        let mut oci_config: Option<crate::oci::OciImageConfig> = None;
+        if let Some(image_ref) = &cfg.image {
+            let oci = crate::oci::fetch_oci_rootfs(image_ref, "arm64", &cache_root, cfg.offline)?;
+            oci_config = Some(oci.config);
+            if !cfg.mounts.iter().any(|m| m.guest_path == "/mnt/oci") {
+                cfg.mounts.push(MountSpec {
+                    host_path: oci.rootfs_dir,
+                    guest_path: "/mnt/oci".to_string(),
+                    read_only: false,
+                    copy_on_write: true,
+                });
+            }
+        }
         let artifacts = prepare_artifacts(
             &engine,
             cfg.bundle_file.as_deref(),
@@ -2064,6 +2083,22 @@ impl Vm {
             }
         }
 
+        if oci_config.is_some() {
+            let mut prep_oci = ExecOptions::shell(
+                "mkdir -p /mnt/oci/proc /mnt/oci/dev /mnt/oci/sys /mnt/oci/etc/ssl/certs && \
+                 mount -t proc proc /mnt/oci/proc 2>/dev/null || true; \
+                 mount --bind /dev /mnt/oci/dev 2>/dev/null || true; \
+                 mount --bind /sys /mnt/oci/sys 2>/dev/null || true; \
+                 cp /etc/resolv.conf /mnt/oci/etc/resolv.conf 2>/dev/null || true; \
+                 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then \
+                   cat /etc/ssl/certs/ca-certificates.crt >> /mnt/oci/etc/ssl/certs/ca-certificates.crt 2>/dev/null || true; \
+                 fi",
+            );
+            prep_oci.user = Some("root".to_string());
+            prep_oci.timeout_ms = Some(15_000);
+            let _ = exec_subprocess(&vsock, &prep_oci);
+        }
+
         // Auto-calibrate Level-3 VMI task_struct offsets directly from SharedMemory once boot +
         // initial mounts have settled so boot-time helper processes don't spam proc.exec events.
         let _ = vmi.calibrate();
@@ -2083,6 +2118,7 @@ impl Vm {
             monitor,
             vmi,
             mitm_ca_pem,
+            oci_config,
             boot_config,
             has_data_disk,
             sandbox_status,
@@ -2099,7 +2135,23 @@ impl Vm {
             }
             bail!("VM has already exited");
         }
-        let res = exec_subprocess(&self.vsock, opts);
+        let res = if let Some(oci) = &self.oci_config {
+            let mut wrapped = opts.clone();
+            let mut chroot_args = vec!["/mnt/oci".to_string(), opts.program.clone()];
+            chroot_args.extend(opts.args.iter().cloned());
+            wrapped.program = "chroot".to_string();
+            wrapped.args = chroot_args;
+            wrapped.user = Some("root".to_string());
+            for (k, v) in &oci.env {
+                wrapped.env.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            if wrapped.cwd.is_none() {
+                wrapped.cwd = oci.working_dir.clone();
+            }
+            exec_subprocess(&self.vsock, &wrapped)
+        } else {
+            exec_subprocess(&self.vsock, opts)
+        };
         if res.is_err() && self.state.timed_out.load(Ordering::SeqCst) {
             bail!("VM timed out (epoch interrupted)");
         }

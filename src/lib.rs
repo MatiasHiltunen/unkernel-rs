@@ -12,6 +12,7 @@ pub mod kwtty;
 pub mod mcp;
 pub mod monitor;
 pub mod net;
+pub mod oci;
 pub mod sandbox;
 pub mod switch;
 pub mod tls_inspect;

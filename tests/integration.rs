@@ -2064,3 +2064,28 @@ fn native_sinkhole_captures_http_and_https_post_with_zero_egress() {
         "expected captured POST body CANARY_EXFIL_999 in NetTlsDecrypted: {evs:?}"
     );
 }
+
+#[test]
+fn oci_image_import_runs_alpine_without_docker() {
+    let mut cfg = test_vm_config();
+    cfg.offline = false;
+    cfg.image = Some("alpine:3.21".to_string());
+
+    let vm = Vm::boot(cfg).expect("boot VM with zero-daemon OCI image alpine:3.21");
+    let res = vm
+        .exec(&ExecOptions::shell("cat /etc/os-release"))
+        .expect("exec inside OCI chroot");
+    vm.shutdown();
+
+    assert_eq!(
+        res.exit_code,
+        Some(0),
+        "OCI chroot exec failed: stderr={}",
+        res.stderr_lossy()
+    );
+    let out = res.stdout_lossy();
+    assert!(
+        out.contains("3.21"),
+        "expected Alpine 3.21 from pulled OCI image, got: {out:?}"
+    );
+}

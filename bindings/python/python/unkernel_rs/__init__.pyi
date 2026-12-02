@@ -118,6 +118,7 @@ class Vm:
         memory_mib: int = 128,
         distro: Optional[str] = "alpine",
         distro_file: Optional[str] = None,
+        image: Optional[str] = None,
         bundle_file: Optional[str] = None,
         cache_dir: Optional[str] = None,
         unkernel_version: Optional[str] = None,
