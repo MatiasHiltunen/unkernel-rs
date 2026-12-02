@@ -9,6 +9,11 @@ on:
 permissions: {}
 
 jobs:
+  python-tests:
+    uses: ./.github/workflows/python-ci.yml
+    permissions:
+      contents: read
+
   linux:
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -76,7 +81,7 @@ jobs:
 
   publish:
     name: Upload to PyPI
-    needs: [linux, macos, windows]
+    needs: [linux, macos, windows, python-tests]
     runs-on: ubuntu-latest
     environment:
       name: pypi

@@ -315,7 +315,7 @@ fn visit_disk_data<E>(
             let count = (size - offset).min(chunk_size) as usize;
             let data = &mut buffer[..count];
             file_read_exact_at(file, data, offset).map_err(&from_io)?;
-            if &*data != &zeros[..count] {
+            if *data != zeros[..count] {
                 visit(offset, data)?;
             }
             next_chunk = offset.saturating_add(chunk_size);

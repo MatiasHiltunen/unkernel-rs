@@ -1,6 +1,10 @@
+import socket
+import ssl
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import unkernel_rs
@@ -55,16 +59,37 @@ def test_cow_workspace_snapshot_and_counterfactual_branching():
 
 
 def test_vmi_tls_and_python_audit_callback():
+    body = b"Local HTTPS response\n"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
     events = []
-    with unkernel_rs.Vm(
-        net=True,
-        allow_hosts=["example.com"],
-        vmi_tls=True,
-        on_audit=events.append,
-    ) as vm:
-        res = vm.shell("wget -qO- https://example.com | head -n 5")
-        assert res.ok
-        assert "Example Domain" in res.stdout_text
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(Path(__file__).with_name("loopback-test.pem"))
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with unkernel_rs.Vm(
+                net=True,
+                allow_lan=True,
+                vmi_tls=True,
+                on_audit=events.append,
+            ) as vm:
+                res = vm.shell(
+                    f"wget -T 10 -qO- --no-check-certificate https://10.0.2.2:{server.server_port}/"
+                )
+                assert res.ok, res.stderr_text
+                assert res.stdout == body
+        finally:
+            server.shutdown()
+            worker.join()
 
     decrypted = [e for e in events if e.get("event") == "net.tls_decrypted"]
     assert any(e.get("method") == "vmi" and e.get("direction") == "tx" for e in decrypted)
@@ -78,15 +103,19 @@ def test_freeze_on_ask_approval_callback():
         seen_requests.append(req)
         return "deny_once"
 
-    with unkernel_rs.Vm(
-        net=True,
-        allow_hosts=["example.com"],
-        ask_net=True,
-        freeze_on_ask=True,
-        on_approval=decide,
-    ) as vm:
-        res = vm.shell("wget -T 5 -qO- https://example.com")
-        assert not res.ok
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        with unkernel_rs.Vm(
+            net=True,
+            allow_lan=True,
+            ask_net=True,
+            freeze_on_ask=True,
+            on_approval=decide,
+        ) as vm:
+            res = vm.shell(f"wget -T 5 -qO- http://10.0.2.2:{port}/")
+            assert not res.ok
 
     assert any(r.get("kind") == "net_connect" for r in seen_requests)
 

@@ -34,14 +34,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/unkernel-rs
-          key: unkernel-artifacts-${{ runner.os }}-${{ runner.arch }}-v0.2.0-261127-3b71fa5-wt48
-      - name: Fetch & precompile unkernel bundle + Alpine rootfs
+          key: unkernel-artifacts-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/cache.rs') }}
+      - name: Fetch unkernel bundle and Alpine rootfs
         run: cargo run --release --locked -- fetch
       - name: Run unit and live Linux VM integration tests
         run: cargo test --release --locked
 
-  check-macos:
-    name: Build & Unit Tests (macOS arm64)
+  test-macos:
+    name: Build & VM Integration Tests (macOS arm64)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,8 +51,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy (macOS)
         run: cargo clippy --all-targets -- -D warnings
-      - name: Unit tests (macOS)
-        run: cargo test --release --locked --lib
+      - name: Cache unkernel runtime artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/unkernel-rs
+          key: unkernel-artifacts-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/cache.rs') }}
+      - name: Fetch unkernel bundle and Alpine rootfs
+        run: cargo run --release --locked -- fetch
+      - name: Unit and live VM integration tests (macOS)
+        run: cargo test --release --locked
 
   test-windows:
     name: Build & VM Integration Tests (Windows x86_64)
@@ -69,8 +76,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/AppData/Local/unkernel-rs/cache
-          key: unkernel-artifacts-${{ runner.os }}-${{ runner.arch }}-v0.2.0-261127-3b71fa5-wt48
-      - name: Fetch & precompile unkernel bundle + Alpine rootfs
+          key: unkernel-artifacts-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/cache.rs') }}
+      - name: Fetch unkernel bundle and Alpine rootfs
         run: cargo run --release --locked -- fetch
       - name: Run unit and live Linux VM integration tests (Windows)
         run: cargo test --release --locked
