@@ -56,7 +56,7 @@ struct CommonVmArgs {
     #[arg(long)]
     offline: bool,
 
-    /// Force recompiling the .cwasm AOT cache
+    /// Force recompilation of the guest kernel
     #[arg(long)]
     rebuild_cache: bool,
 
@@ -289,7 +289,7 @@ impl CommonVmArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Download/verify unkernel.wasm + distro image and precompile the .cwasm AOT cache
+    /// Download and verify the kernel and distro image, then export compiled code
     Fetch {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -565,9 +565,9 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
     println!(
         "Ready ({}) in {} ms\n  cache_dir: {}\n  cwasm:     {}\n  distro:    {}\n  initrd:    {} KiB",
         if art.from_cwasm_cache {
-            "cached .cwasm"
+            "reused compiled kernel"
         } else {
-            "compiled & cached .cwasm"
+            "compiled kernel"
         },
         art.load_ms,
         art.cache_dir.display(),
@@ -1157,7 +1157,7 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
         println!(
             "Module load ({}):  {} ms",
             if timings_jit.from_cwasm_cache {
-                "cached .cwasm"
+                "reused compiled kernel"
             } else {
                 "Cranelift AOT"
             },
@@ -1252,7 +1252,7 @@ fn cmd_lab(
         switch.attach_pcap(file)?;
     }
 
-    // Warm the AOT .cwasm cache once before parallel node boots so concurrent nodes share it cleanly.
+    // Compile once so the parallel node boots can use the process-local cache.
     let base_cfg = vm_args.to_vm_config()?;
     {
         let mut wt_cfg = Config::new();

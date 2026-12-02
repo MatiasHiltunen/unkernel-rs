@@ -7,7 +7,7 @@
 
 **Embeddable Linux 7.x micro-VMs for Rust, Python, CLI, and AI Agents (MCP)** — hosting [`pithings/unkernel`](https://github.com/pithings/unkernel) directly on **`wasmtime`** across **Linux, macOS, and Windows** with **zero Docker, zero KVM, zero Node.js, zero WSL2, and zero root**.
 
-Boot disposable Linux VMs in ~185 ms (~51 MiB RSS), forward TCP ports (HTTP, SSH, VNC desktop), fork counterfactual Copy-on-Write branches, freeze the entire guest kernel + clock for interactive approvals, and decrypt guest HTTPS from `SharedMemory` with zero MITM CA certificates.
+Boot disposable Linux VMs, forward TCP ports (HTTP, SSH, VNC desktop), fork counterfactual Copy-on-Write branches, freeze the entire guest kernel + clock for interactive approvals, and decrypt guest HTTPS from `SharedMemory` with zero MITM CA certificates.
 
 > **Status:** Pinned to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+ `aarch64`). Also verified via `--bundle` with **Linux `x86_64`** (`@JeremySu0818`), **Linux + OpenZFS**, **FreeBSD 16.0-CURRENT**, and **OpenBSD 8.0-current** (`tsirysndr/unkernel-assets`).
 
@@ -75,7 +75,7 @@ unkernel-rs audit-pkg --mount .:/work:cow --allow-host registry.npmjs.org --cmd 
 ## Highlights
 
 - **Single native binary (~15 MiB):** Boots an unmodified Linux 7.3.4+ kernel and Alpine `aarch64` rootfs with no Node.js runtime or hypervisor privileges.
-- **Zero-Node bootstrap:** Native Rust `KWP1` kernel patch unpacker ([`src/kwpatch.rs`](src/kwpatch.rs)), pinned HTTPS artifact fetch with SHA-256 verification ([`src/cache.rs`](src/cache.rs)), and version-keyed `.cwasm` AOT precompilation cache (**~5 ms** cached load).
+- **Zero-Node bootstrap:** Native Rust `KWP1` kernel patch unpacker ([`src/kwpatch.rs`](src/kwpatch.rs)), pinned HTTPS artifact fetch with SHA-256 verification ([`src/cache.rs`](src/cache.rs)), and process-local reuse of AOT-compiled kernels.
 - **Structured `exec`, interactive PTY, and concurrent NDJSON daemon:** Full host virtio-vsock bridge ([`src/vsock.rs`](src/vsock.rs)) speaking `kwtty` ([`src/kwtty.rs`](src/kwtty.rs)) for separated stdout/stderr/exit codes, fake-root (`uid=0`), interactive shells, and a concurrent `serve` mode for AI coding agents (`nono-agent`, Go/Python/Node controllers).
 - **Untamperable host-side telemetry, Level-3 VMI process monitoring, HTTPS forensic decryption (`--vmi-tls` / `--mitm-tls`), whole-VM freeze/resume & interactive approvals:** Observe and gate network (`net.dns`, `net.connect`, TLS `ClientHello` SNI `net.tls_sni`, decrypted HTTPS plaintext `net.tls_decrypted`, HTTP request line `net.http`, `net.close`), 9P filesystem activity (`fs.op` with automatic credential/secret detection for `.env`, `.npmrc`, `.ssh/*`, `.aws/*`, `.kube/*`, etc.), and live guest Linux processes (`proc.exec`, `proc.exit`, `vm.active_processes()`). Level-3 Virtual Machine Introspection ([`src/vmi.rs`](src/vmi.rs)) dynamically auto-calibrates Linux `struct task_struct` offsets directly from `wasmtime::SharedMemory` at boot (zero guest agents, zero kernel patches, zero hardcoded offsets), attaches originating `ProcInfo` (`pid`, `ppid`, `comm`) to network/filesystem/approval events, and lets you inspect live guest processes **even while the VM is completely frozen** via `--freeze-on-ask` or `vm.pause()` ([`src/monitor.rs`](src/monitor.rs)). For forensic HTTPS inspection ([`src/tls_inspect.rs`](src/tls_inspect.rs)), choose **Method 1 (`--vmi-tls` / `--tls-keylog`)** to extract live TLS 1.3/1.2 session keys directly from `SharedMemory` with zero CA injection (invisible to guest `root`, works even with certificate pinning, covers OpenSSL/BoringSSL as well as Go `crypto/tls` and `rustls` across AES-128/256-GCM and ChaCha20-Poly1305 via 3-pass VMI scanning, and writes Wireshark `SSLKEYLOGFILE`), or **Method 2 (`--mitm-tls`)** for a transparent Sans-I/O `rustls` MITM proxy using an ephemeral per-VM Root CA installed only in the disposable guest overlay.
 - **Scoped 9P2000.L host mounts + Copy-on-Write (`:cow`) workspace staging:** Mount host directories into the guest (`--mount ./work:/workspace[:ro|rw|cow]`) with strict canonical root confinement (blocks `..` and symlink escapes outside the mount) and `EROFS` enforcement. In `:cow` mode, all guest creates, edits, renames, truncates, symlinks, and deletes stay in a pure-Rust in-memory overlay (never touching the host directory), with `diff`, `read_workspace_file`, `discard`, and atomic `commit` ([`src/fs9p.rs`](src/fs9p.rs)).
@@ -132,7 +132,7 @@ On `wasm_switch_to(prev, next, is_new, prev_dead)`:
 # Build release binary
 cargo build --release
 
-# Download/verify pinned unkernel.wasm + alpine.erofs and precompile .cwasm cache
+# Download and verify pinned unkernel.wasm and alpine.erofs
 ./target/release/unkernel-rs fetch
 
 # Run an air-gapped, Landlock-sandboxed Linux command
@@ -324,8 +324,8 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 
 | Metric | Node.js (`v23.11.1` + JSPI) | `unkernel-rs` (`wasmtime 48`) |
 | --- | --- | --- |
-| Runtime footprint | Node.js + `unkernel` npm pkg | **15 MiB** native binary (+ 26 MiB `.cwasm` cache) |
-| Module load / compile | 103 ms (`createKernel`) | ~2.2 s cold AOT → **5–6 ms** cached `.cwasm` |
+| Runtime footprint | Node.js + `unkernel` npm pkg | **15 MiB** native binary |
+| Module load / compile | 103 ms (`createKernel`) | AOT compilation on the first boot in each process |
 | Cold boot → first `exec("true")` | **379 ms** | **254–279 ms** (total process start to ready) |
 | Peak host RSS (`VmHWM`, single VM) | **231.9 MiB** | **72.9 MiB** (**3.2× less RAM**) |
 | `exec("true")` round-trip latency | **3.4 ms** | **6.8 ms** (5-run average) |
@@ -335,7 +335,7 @@ Reproduce locally with `./target/release/unkernel-rs bench`.
 
 ### Honest Tradeoffs
 
-- **Where `unkernel-rs` shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or developer machines for short untrusted agent scripts/tools where **73 MiB RAM**, **~270 ms cold boot**, disposable fake `root`, and triple-layered isolation matter more than raw CPU throughput.
+- **Where `unkernel-rs` shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or developer machines for short untrusted agent scripts/tools where disposable fake `root` and guest isolation matter more than raw CPU throughput.
 - **Where other tools win:** Userspace binaries run via `kwemu` software `aarch64` emulation (even with Cranelift JIT, CPU-bound workloads are much slower than native). For heavy compilation builds (`cargo build`, `npm ci`), prefer `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`nono` / Landlock).
 - **Upstream ABI coupling:** `unkernel` (`v0.3.0`) is actively evolving; this crate pins and SHA-256-verifies `v0.3.0-261130-3ef745b`.
 - **Headless scope:** Display/framebuffer, GPU (`virgl`/Vulkan), audio, and evdev input are intentionally omitted.

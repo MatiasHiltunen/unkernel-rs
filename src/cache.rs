@@ -1,12 +1,13 @@
 //! Artifact resolution, pinned HTTPS download with SHA-256 verification, native `kwpatch`
-//! unpacking, and version-keyed `.cwasm` AOT precompilation cache.
+//! unpacking, and process-local AOT compilation reuse.
 
 use crate::kwpatch::unpack_smp_bundle;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wasmtime::error::Context;
 use wasmtime::{Engine, Module, Result, bail, format_err};
@@ -28,12 +29,16 @@ pub const DEFAULT_ALPINE_SHA256: &str =
 
 const RELEASE_REPO: &str = "pithings/unkernel";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BundleMeta {
-    bundle_sha256: String,
-    smp_sha256: String,
+struct CompiledBundle {
+    bundle_sha: String,
+    smp_sha: String,
+    serialized: Vec<u8>,
+    initrd: Vec<u8>,
+    datadisk: Vec<u8>,
     cmdline: String,
 }
+
+static COMPILED_BUNDLE: Mutex<Option<Arc<CompiledBundle>>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Deserialize)]
 struct DistroIndex {
@@ -364,7 +369,8 @@ pub fn resolve_distro_path(
     Ok(Some(dest))
 }
 
-/// Load (or unpack + Cranelift-compile + cache) the SMP Wasm module, initrd, cmdline, and distro.
+/// Prepare the SMP module, initrd, cmdline, and distro. Reuse compiled bytes
+/// produced by this process and export compiled code to the artifact directory.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_artifacts(
     engine: &Engine,
@@ -390,121 +396,85 @@ pub fn prepare_artifacts(
     )?;
 
     let t0 = Instant::now();
-    let meta_path = ver_dir.join("bundle-meta.json");
-    let initrd_path = ver_dir.join("initrd.bin");
-    let datadisk_path = ver_dir.join("datadisk.kwsparse.gz");
-
-    // Fast path: if bundle is the default cached bundle (or matches meta), skip re-unpacking 10.8 MiB!
-    let cached_meta: Option<BundleMeta> = fs::read_to_string(&meta_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok());
-
-    let bundle_sha = if bundle_override.is_none()
-        && version == DEFAULT_UNKERNEL_VERSION
-        && cached_meta
-            .as_ref()
-            .is_some_and(|m| m.bundle_sha256 == DEFAULT_BUNDLE_SHA256)
-    {
-        DEFAULT_BUNDLE_SHA256.to_string()
-    } else {
-        sha256_file(&bundle_path)?
-    };
-
-    let (smp_sha, initrd, datadisk_template, cmdline, unpacked_smp) = match cached_meta {
-        Some(m)
-            if !rebuild_cache
-                && m.bundle_sha256 == bundle_sha
-                && initrd_path.exists()
-                && datadisk_path.exists() =>
-        {
-            let initrd = fs::read(&initrd_path)?;
-            let datadisk_template = fs::read(&datadisk_path)?;
-            (m.smp_sha256, initrd, datadisk_template, m.cmdline, None)
-        }
-        _ => {
-            let bundle_bytes = fs::read(&bundle_path)
-                .with_context(|| format!("read {}", bundle_path.display()))?;
-            let unpacked = unpack_smp_bundle(&bundle_bytes)?;
-            let smp_sha = sha256_hex(&unpacked.smp_wasm);
-            fs::write(&initrd_path, &unpacked.initrd)?;
-            fs::write(&datadisk_path, &unpacked.datadisk)?;
-            let meta = BundleMeta {
-                bundle_sha256: bundle_sha.clone(),
-                smp_sha256: smp_sha.clone(),
-                cmdline: unpacked.cmdline.clone(),
-            };
-            fs::write(&meta_path, serde_json::to_vec_pretty(&meta)?)?;
-            (
-                smp_sha,
-                unpacked.initrd,
-                unpacked.datadisk,
-                unpacked.cmdline,
-                Some(unpacked.smp_wasm),
-            )
-        }
-    };
+    let bundle_bytes =
+        fs::read(&bundle_path).with_context(|| format!("read {}", bundle_path.display()))?;
+    let (module, compiled, from_cwasm_cache) =
+        compile_bundle(engine, &bundle_bytes, rebuild_cache)?;
 
     let cwasm_name = format!(
         "unkernel-smp-{}-wt48-mg1-{}-ep{}.cwasm",
-        &smp_sha[..12],
+        &compiled.smp_sha[..12],
         std::env::consts::ARCH,
         if epoch_enabled { 1 } else { 0 }
     );
     let cwasm_path = ver_dir.join(cwasm_name);
 
-    let (module, from_cwasm_cache) = if !rebuild_cache && cwasm_path.exists() {
-        // SAFETY: cache filename encodes exact SMP kernel SHA-256, wasmtime version, arch, and epoch setting.
-        match unsafe { Module::deserialize_file(engine, &cwasm_path) } {
-            Ok(m) => (m, true),
-            Err(_) => {
-                // Stale/corrupt cache — transparently recompile
-                let smp_bytes = match unpacked_smp {
-                    Some(b) => b,
-                    None => {
-                        let bundle_bytes = fs::read(&bundle_path)?;
-                        unpack_smp_bundle(&bundle_bytes)?.smp_wasm
-                    }
-                };
-                let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&smp_bytes)?;
-                let m = Module::new(engine, &smp_bytes)?;
-                if let Ok(serialized) = m.serialize() {
-                    let tmp = cwasm_path.with_extension("tmp");
-                    if fs::write(&tmp, serialized).is_ok() {
-                        let _ = replace_file(&tmp, &cwasm_path);
-                    }
-                }
-                (m, false)
-            }
-        }
-    } else {
-        let smp_bytes = match unpacked_smp {
-            Some(b) => b,
-            None => {
-                let bundle_bytes = fs::read(&bundle_path)?;
-                unpack_smp_bundle(&bundle_bytes)?.smp_wasm
-            }
-        };
-        let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&smp_bytes)?;
-        let m = Module::new(engine, &smp_bytes)?;
-        if let Ok(serialized) = m.serialize() {
-            let tmp = cwasm_path.with_extension("tmp");
-            if fs::write(&tmp, serialized).is_ok() {
-                let _ = replace_file(&tmp, &cwasm_path);
-            }
-        }
-        (m, false)
-    };
+    if (!from_cwasm_cache || !cwasm_path.exists())
+        && let Ok(mut output) = tempfile::NamedTempFile::new_in(&ver_dir)
+        && output.write_all(&compiled.serialized).is_ok()
+    {
+        let _ = output.persist(&cwasm_path);
+    }
 
     let load_ms = t0.elapsed().as_millis() as u64;
     Ok(ResolvedArtifacts {
         module,
         from_cwasm_cache,
         load_ms,
-        initrd,
-        datadisk_template,
-        cmdline,
+        initrd: compiled.initrd.clone(),
+        datadisk_template: compiled.datadisk.clone(),
+        cmdline: compiled.cmdline.clone(),
         distro_path,
         cache_dir: ver_dir,
         cwasm_path,
     })
+}
+
+fn compile_bundle(
+    engine: &Engine,
+    bundle_bytes: &[u8],
+    rebuild: bool,
+) -> Result<(Module, Arc<CompiledBundle>, bool)> {
+    let bundle_sha = sha256_hex(bundle_bytes);
+    let mut slot = COMPILED_BUNDLE.lock().unwrap();
+    if !rebuild
+        && let Some(cached) = slot.as_ref()
+        && cached.bundle_sha == bundle_sha
+    {
+        // SAFETY: Only this function writes to the slot, using the unmodified
+        // result of Module::serialize. Wasmtime checks engine compatibility.
+        if let Ok(module) = unsafe { Module::deserialize(engine, &cached.serialized) } {
+            return Ok((module, Arc::clone(cached), true));
+        }
+    }
+
+    let unpacked = unpack_smp_bundle(bundle_bytes)?;
+    let smp_sha = sha256_hex(&unpacked.smp_wasm);
+    let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&unpacked.smp_wasm)?;
+    let module = Module::new(engine, &smp_bytes)?;
+    let compiled = Arc::new(CompiledBundle {
+        bundle_sha,
+        smp_sha,
+        serialized: module.serialize()?,
+        initrd: unpacked.initrd,
+        datadisk: unpacked.datadisk,
+        cmdline: unpacked.cmdline,
+    });
+    *slot = Some(Arc::clone(&compiled));
+    Ok((module, compiled, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuses_process_compiled_bytes_with_a_compatible_engine() -> Result<()> {
+        let wasm = b"\0asm\x01\0\0\0";
+        let (_, compiled, reused) = compile_bundle(&Engine::default(), wasm, true)?;
+        assert!(!reused);
+        let (_, hit, reused) = compile_bundle(&Engine::default(), wasm, false)?;
+        assert!(reused && Arc::ptr_eq(&compiled, &hit));
+        Ok(())
+    }
 }
