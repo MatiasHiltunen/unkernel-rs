@@ -27,6 +27,10 @@ pub const DEFAULT_SMP_SHA256: &str =
 pub const DEFAULT_ALPINE_SHA256: &str =
     "b7f5c84d35dbcb999a8b59e57928fc3411e5f153d7cbf8422dd8efee60da15af";
 
+/// Expected SHA-256 of `debian.erofs` for `DEFAULT_UNKERNEL_VERSION`.
+pub const DEFAULT_DEBIAN_SHA256: &str =
+    "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450";
+
 const RELEASE_REPO: &str = "pithings/unkernel";
 
 struct CompiledBundle {
@@ -98,16 +102,6 @@ pub fn default_cache_dir() -> PathBuf {
     std::env::temp_dir().join("unkernel-rs-cache")
 }
 
-fn replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        if dest.exists() {
-            let _ = fs::remove_file(dest);
-        }
-    }
-    fs::rename(src, dest)
-}
-
 fn upstream_unkernel_cache_dir(version: &str) -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("UNKERNEL_CACHE_DIR")
         && !dir.is_empty()
@@ -159,31 +153,47 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         .collect())
 }
 
-fn download_to_file(urls: &[String], dest: &Path, expected_sha256: Option<&str>) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
-    }
-    let tmp = dest.with_extension("tmp");
+fn download_to_file(
+    urls: &[String],
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
     let mut last_err = None;
 
     for url in urls {
         match ureq::get(url).set("User-Agent", "unkernel-rs/0.1").call() {
             Ok(resp) => {
                 let mut reader = resp.into_reader();
-                let mut out =
-                    File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+                let mut out = tempfile::NamedTempFile::new_in(parent)?;
                 let mut hasher = Sha256::new();
                 let mut buf = [0u8; 64 * 1024];
+                let mut size = 0u64;
                 loop {
                     let n = reader.read(&mut buf)?;
                     if n == 0 {
                         break;
                     }
+                    size += n as u64;
+                    if let Some(expected) = expected_size
+                        && size > expected
+                    {
+                        bail!("{url}: download exceeds expected size {expected}");
+                    }
                     out.write_all(&buf[..n])?;
                     hasher.update(&buf[..n]);
                 }
+                if let Some(expected) = expected_size
+                    && size != expected
+                {
+                    bail!("{url}: downloaded {size} bytes, expected {expected}");
+                }
                 out.flush()?;
-                drop(out);
 
                 let got: String = hasher
                     .finalize()
@@ -193,18 +203,16 @@ fn download_to_file(urls: &[String], dest: &Path, expected_sha256: Option<&str>)
                 if let Some(expected) = expected_sha256
                     && got != expected
                 {
-                    let _ = fs::remove_file(&tmp);
                     last_err = Some(format!(
                         "{url}: SHA-256 mismatch (got {got}, expected {expected})"
                     ));
                     continue;
                 }
-                replace_file(&tmp, dest)
-                    .with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()))?;
+                out.persist(dest)
+                    .with_context(|| format!("persist download to {}", dest.display()))?;
                 return Ok(());
             }
             Err(e) => {
-                let _ = fs::remove_file(&tmp);
                 last_err = Some(format!("{url}: {e}"));
             }
         }
@@ -269,7 +277,7 @@ pub fn resolve_bundle_path(
         format!("https://cdn.jsdelivr.net/npm/unkernel@{version}/dist/unkernel.wasm"),
         format!("https://unpkg.com/unkernel@{version}/dist/unkernel.wasm"),
     ];
-    download_to_file(&urls, &cached, expected_sha)?;
+    download_to_file(&urls, &cached, expected_sha, None)?;
     Ok(cached)
 }
 
@@ -300,39 +308,51 @@ pub fn resolve_distro_path(
         bail!("invalid distro name {name:?} (expected [a-z0-9]+)");
     }
 
+    let base = format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/");
+    let entry = match (version, name) {
+        (DEFAULT_UNKERNEL_VERSION, "alpine") => DistroEntry {
+            name: name.into(),
+            file: "alpine.erofs".into(),
+            size: 4_046_848,
+            sha256: DEFAULT_ALPINE_SHA256.into(),
+        },
+        (DEFAULT_UNKERNEL_VERSION, "debian") => DistroEntry {
+            name: name.into(),
+            file: "debian.erofs".into(),
+            size: 77_791_232,
+            sha256: DEFAULT_DEBIAN_SHA256.into(),
+        },
+        _ if offline => bail!(
+            "distro {name:?} for {version} has no offline checksum (pass --distro-file PATH to use a verified local image)"
+        ),
+        _ => fetch_distro_entry(&base, name)?,
+    };
     let ver_dir = cache_root.join(format!("v{version}"));
-    let candidate_names = [format!("{name}.erofs"), format!("{name}.ext4")];
-
-    // Check unkernel-rs cache first, then upstream ~/.cache/unkernel/v{version}/
-    let mut search_dirs = vec![ver_dir.clone()];
-    if let Some(up) = upstream_unkernel_cache_dir(version) {
-        search_dirs.push(up);
-    }
-
-    let pinned_alpine = name == "alpine" && version == DEFAULT_UNKERNEL_VERSION;
-    for dir in &search_dirs {
-        for fname in &candidate_names {
-            let p = dir.join(fname);
-            if p.exists() {
-                if pinned_alpine && fname == "alpine.erofs" {
-                    if sha256_file(&p).ok().as_deref() == Some(DEFAULT_ALPINE_SHA256) {
-                        return Ok(Some(p));
-                    }
-                } else {
-                    return Ok(Some(p));
-                }
-            }
+    for dir in std::iter::once(ver_dir.clone()).chain(upstream_unkernel_cache_dir(version)) {
+        let path = dir.join(&entry.file);
+        if cached_distro_matches(&path, &entry) {
+            return Ok(Some(path));
         }
     }
 
     if offline {
         bail!(
-            "distro {name:?} not cached in {} and --offline is set (pass --distro-file PATH or run `unkernel-rs fetch`)",
+            "no verified cached image for {name:?} in {} (run `unkernel-rs fetch` or pass --distro-file PATH)",
             ver_dir.display()
         );
     }
+    let dest = ver_dir.join(&entry.file);
+    let img_url = format!("{base}{}", entry.file);
+    download_to_file(&[img_url], &dest, Some(&entry.sha256), Some(entry.size))?;
+    Ok(Some(dest))
+}
 
-    let base = format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/");
+fn cached_distro_matches(path: &Path, entry: &DistroEntry) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == entry.size)
+        && sha256_file(path).is_ok_and(|sha256| sha256 == entry.sha256)
+}
+
+fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
     let index_url = format!("{base}distros.json");
     let index_text = ureq::get(&index_url)
         .set("User-Agent", "unkernel-rs/0.1")
@@ -342,31 +362,26 @@ pub fn resolve_distro_path(
         .with_context(|| format!("read {index_url}"))?;
     let index: DistroIndex =
         serde_json::from_str(&index_text).with_context(|| format!("parse {index_url}"))?;
-
     let entry = index
         .distros
         .into_iter()
         .find(|d| d.name == name)
         .ok_or_else(|| format_err!("distro {name:?} not found in {index_url}"))?;
-
-    if entry.file.contains('/') || entry.file.contains('\\') || entry.file.contains("..") {
+    if !entry
+        .file
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphanumeric)
+        || !entry
+            .file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        || entry.file.contains("..")
+        || entry.file.ends_with('.')
+    {
         bail!("unsafe distro filename in index: {:?}", entry.file);
     }
-
-    let dest = ver_dir.join(&entry.file);
-    let img_url = format!("{base}{}", entry.file);
-    download_to_file(&[img_url], &dest, Some(&entry.sha256))?;
-    let meta = fs::metadata(&dest)?;
-    if meta.len() != entry.size {
-        let _ = fs::remove_file(&dest);
-        bail!(
-            "downloaded {} size {} != expected {}",
-            dest.display(),
-            meta.len(),
-            entry.size
-        );
-    }
-    Ok(Some(dest))
+    Ok(entry)
 }
 
 /// Prepare the SMP module, initrd, cmdline, and distro. Reuse compiled bytes
@@ -471,6 +486,24 @@ fn compile_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_distro_requires_the_expected_digest() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("debian.erofs");
+        let image = b"expected bytes";
+        let entry = DistroEntry {
+            name: "debian".into(),
+            file: "debian.erofs".into(),
+            size: image.len() as u64,
+            sha256: sha256_hex(image),
+        };
+        fs::write(&path, image)?;
+        assert!(cached_distro_matches(&path, &entry));
+        fs::write(&path, b"modified bytes")?;
+        assert!(!cached_distro_matches(&path, &entry));
+        Ok(())
+    }
 
     #[test]
     fn reuses_process_compiled_bytes_with_a_compatible_engine() -> Result<()> {

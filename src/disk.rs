@@ -1,7 +1,9 @@
 //! Block device abstraction (`wda` read-only distro image, `wdb` persistent writable ext4
 //! overlay disk) and native `KWSPARS1` (optional gzip) sparse disk template unpacker.
 
+use crate::snapshot::SnapshotBytes;
 use flate2::read::GzDecoder;
+use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -13,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use wasmtime::error::Context;
 use wasmtime::{Result, bail};
 
-fn file_read_exact_at(file: &File, dst: &mut [u8], off: u64) -> io::Result<()> {
+pub(crate) fn file_read_exact_at(file: &File, dst: &mut [u8], off: u64) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -88,7 +90,7 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-fn mark_sparse(file: &File) {
+pub(crate) fn mark_sparse(file: &File) {
     use std::os::windows::io::AsRawHandle;
     const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
     let mut bytes_returned: u32 = 0;
@@ -208,6 +210,11 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
 }
 
 const SNAPSHOT_CHUNK_SIZE: usize = 1 << 20;
+const MAX_SNAPSHOT_DISK_SIZE: u64 = 64 << 30;
+const MAX_SNAPSHOT_BASE_BYTES: u64 = 4 << 30;
+const MAX_SNAPSHOT_DIRTY_BLOCKS: usize = (256 << 20) / COW_BLOCK_SIZE;
+
+type DirtyBlocks = HashMap<u64, Arc<[u8; COW_BLOCK_SIZE]>>;
 
 #[cfg(windows)]
 fn disk_data_ranges(file: &File, size: u64) -> Option<Vec<Range<u64>>> {
@@ -335,11 +342,17 @@ impl Serialize for SparseSnapshotBase<'_> {
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         let mut sequence = serializer.serialize_seq(None)?;
+        let mut remaining = MAX_SNAPSHOT_BASE_BYTES;
         visit_disk_data(
             self.file,
             self.size,
             serde::ser::Error::custom,
-            |offset, bytes| sequence.serialize_element(&(offset, bytes)),
+            |offset, bytes| {
+                remaining = remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                    serde::ser::Error::custom("snapshot base disk exceeds its archive budget")
+                })?;
+                sequence.serialize_element(&(offset, bytes))
+            },
         )?;
         sequence.end()
     }
@@ -349,9 +362,114 @@ impl Serialize for SparseSnapshotBase<'_> {
 struct PortableDiskSnapshot {
     base_path: PathBuf,
     size: u64,
-    dirty_blocks: Vec<(u64, Vec<u8>)>,
+    #[serde(deserialize_with = "deserialize_dirty_blocks")]
+    dirty_blocks: DirtyBlocks,
     #[serde(default)]
-    base_data: Option<Vec<(u64, Vec<u8>)>>,
+    base_data: Option<ImportedBaseDisk>,
+}
+
+fn deserialize_dirty_blocks<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<DirtyBlocks, D::Error> {
+    struct DirtyBlocksVisitor;
+
+    impl<'de> Visitor<'de> for DirtyBlocksVisitor {
+        type Value = DirtyBlocks;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a sequence of dirty disk blocks")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut blocks = DirtyBlocks::new();
+            while let Some((index, SnapshotBytes(bytes))) =
+                seq.next_element::<(u64, SnapshotBytes<COW_BLOCK_SIZE>)>()?
+            {
+                if blocks.len() == MAX_SNAPSHOT_DIRTY_BLOCKS {
+                    return Err(A::Error::custom(
+                        "snapshot dirty disk blocks exceed their archive budget",
+                    ));
+                }
+                let block: [u8; COW_BLOCK_SIZE] = bytes
+                    .try_into()
+                    .map_err(|_| A::Error::custom("invalid snapshot dirty block length"))?;
+                if index >= MAX_SNAPSHOT_DISK_SIZE / COW_BLOCK_SIZE as u64
+                    || blocks.insert(index, Arc::new(block)).is_some()
+                {
+                    return Err(A::Error::custom(
+                        "invalid or duplicate snapshot dirty block index",
+                    ));
+                }
+            }
+            Ok(blocks)
+        }
+    }
+
+    deserializer.deserialize_seq(DirtyBlocksVisitor)
+}
+
+struct ImportedBaseDisk {
+    file: File,
+    end: u64,
+    has_partial_chunk: bool,
+}
+
+impl<'de> Deserialize<'de> for ImportedBaseDisk {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct BaseDiskVisitor;
+
+        impl<'de> Visitor<'de> for BaseDiskVisitor {
+            type Value = ImportedBaseDisk;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of sparse base disk chunks")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let file = snapshot_base_file(0).map_err(A::Error::custom)?;
+                let mut end = 0;
+                let mut has_partial_chunk = false;
+                let mut remaining = MAX_SNAPSHOT_BASE_BYTES;
+                while let Some((offset, SnapshotBytes(bytes))) =
+                    seq.next_element::<(u64, SnapshotBytes<SNAPSHOT_CHUNK_SIZE>)>()?
+                {
+                    if offset < end
+                        || has_partial_chunk
+                        || !offset.is_multiple_of(SNAPSHOT_CHUNK_SIZE as u64)
+                        || bytes.is_empty()
+                    {
+                        return Err(A::Error::custom("invalid snapshot base data range"));
+                    }
+                    end = offset
+                        .checked_add(bytes.len() as u64)
+                        .filter(|&end| end <= MAX_SNAPSHOT_DISK_SIZE)
+                        .ok_or_else(|| {
+                            A::Error::custom("snapshot base data exceeds disk size limit")
+                        })?;
+                    remaining = remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                        A::Error::custom("snapshot base disk exceeds its archive budget")
+                    })?;
+                    file_write_all_at(&file, &bytes, offset).map_err(A::Error::custom)?;
+                    has_partial_chunk = bytes.len() < SNAPSHOT_CHUNK_SIZE;
+                }
+                Ok(ImportedBaseDisk {
+                    file,
+                    end,
+                    has_partial_chunk,
+                })
+            }
+        }
+
+        deserializer.deserialize_seq(BaseDiskVisitor)
+    }
 }
 
 /// Cloneable snapshot of an owned disk image and its 4 KiB COW overlay.
@@ -361,7 +479,7 @@ pub struct DiskSnapshot {
     pub base_path: PathBuf,
     pub size: u64,
     base_file: Option<Arc<File>>,
-    dirty_blocks: HashMap<u64, Box<[u8; COW_BLOCK_SIZE]>>,
+    dirty_blocks: DirtyBlocks,
 }
 
 impl Serialize for DiskSnapshot {
@@ -369,6 +487,12 @@ impl Serialize for DiskSnapshot {
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
+        if self.size > MAX_SNAPSHOT_DISK_SIZE || self.dirty_blocks.len() > MAX_SNAPSHOT_DIRTY_BLOCKS
+        {
+            return Err(serde::ser::Error::custom(
+                "snapshot disk exceeds its archive budget",
+            ));
+        }
         let mut dirty: Vec<(u64, &[u8])> = self
             .dirty_blocks
             .iter()
@@ -393,34 +517,21 @@ impl<'de> Deserialize<'de> for DiskSnapshot {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let p = PortableDiskSnapshot::deserialize(deserializer)?;
-        let mut dirty_blocks = HashMap::with_capacity(p.dirty_blocks.len());
-        for (idx, bytes) in p.dirty_blocks {
-            if bytes.len() != COW_BLOCK_SIZE || idx >= p.size.div_ceil(COW_BLOCK_SIZE as u64) {
-                return Err(serde::de::Error::custom(format!(
-                    "invalid COW block {idx} with {} bytes for disk size {}",
-                    bytes.len(),
-                    p.size
-                )));
-            }
-            let mut arr = Box::new([0u8; COW_BLOCK_SIZE]);
-            arr.copy_from_slice(&bytes);
-            dirty_blocks.insert(idx, arr);
+        if p.size > MAX_SNAPSHOT_DISK_SIZE {
+            return Err(D::Error::custom("snapshot disk exceeds its size limit"));
         }
-        let base_file = if let Some(chunks) = p.base_data {
-            let file = snapshot_base_file(p.size).map_err(serde::de::Error::custom)?;
-            let mut end = 0;
-            for (offset, bytes) in chunks {
-                if offset < end
-                    || offset >= p.size
-                    || !offset.is_multiple_of(SNAPSHOT_CHUNK_SIZE as u64)
-                    || bytes.len() as u64 != (p.size - offset).min(SNAPSHOT_CHUNK_SIZE as u64)
-                {
-                    return Err(serde::de::Error::custom("invalid snapshot base data range"));
-                }
-                file_write_all_at(&file, &bytes, offset).map_err(serde::de::Error::custom)?;
-                end = offset + bytes.len() as u64;
+        if p.dirty_blocks
+            .keys()
+            .any(|&index| index >= p.size.div_ceil(COW_BLOCK_SIZE as u64))
+        {
+            return Err(D::Error::custom("snapshot dirty block is outside the disk"));
+        }
+        let base_file = if let Some(base) = p.base_data {
+            if base.end > p.size || (base.has_partial_chunk && base.end != p.size) {
+                return Err(D::Error::custom("invalid snapshot base data range"));
             }
-            Some(Arc::new(file))
+            base.file.set_len(p.size).map_err(D::Error::custom)?;
+            Some(Arc::new(base.file))
         } else {
             // Older archives reference a disk by path.
             None
@@ -429,7 +540,7 @@ impl<'de> Deserialize<'de> for DiskSnapshot {
             base_path: p.base_path,
             size: p.size,
             base_file,
-            dirty_blocks,
+            dirty_blocks: p.dirty_blocks,
         })
     }
 }
@@ -445,6 +556,15 @@ impl std::fmt::Debug for DiskSnapshot {
 }
 
 impl DiskSnapshot {
+    pub(crate) fn with_runtime_backing(&self, backing: Option<&Path>) -> Result<Self> {
+        if self.base_file.is_none() && backing.is_none() {
+            bail!("snapshot without an embedded disk image needs a configured data disk");
+        }
+        let mut snapshot = self.clone();
+        snapshot.base_path = backing.map_or_else(PathBuf::new, Path::to_path_buf);
+        Ok(snapshot)
+    }
+
     pub fn dirty_block_count(&self) -> usize {
         self.dirty_blocks.len()
     }
@@ -463,7 +583,7 @@ pub struct BlockDevice {
     pub size: u64,
     pub read_only: bool,
     /// When `Some`, writes go to an in-memory 4 KiB copy-on-write overlay and never mutate `file`.
-    cow: Option<Mutex<HashMap<u64, Box<[u8; COW_BLOCK_SIZE]>>>>,
+    cow: Option<Mutex<DirtyBlocks>>,
 }
 
 impl BlockDevice {
@@ -523,9 +643,15 @@ impl BlockDevice {
     pub fn from_snapshot(snap: &DiskSnapshot) -> Result<Self> {
         let file = match &snap.base_file {
             Some(file) => Arc::clone(file),
-            None => Arc::new(File::open(&snap.base_path).with_context(|| {
-                format!("open snapshot base disk {}", snap.base_path.display())
-            })?),
+            None => {
+                let file = File::open(&snap.base_path).with_context(|| {
+                    format!("open snapshot base disk {}", snap.base_path.display())
+                })?;
+                if file.metadata()?.len() != snap.size {
+                    bail!("snapshot base disk size does not match the archive");
+                }
+                Arc::new(file)
+            }
         };
         Ok(Self {
             base_path: snap.base_path.clone(),
@@ -617,10 +743,10 @@ impl BlockDevice {
                         if valid_len > 0 {
                             file_read_exact_at(&self.file, &mut buf[..valid_len], blk_off)?;
                         }
-                        v.insert(buf)
+                        v.insert(Arc::from(buf))
                     }
                 };
-                entry[in_blk..in_blk + take].copy_from_slice(&src[..take]);
+                Arc::make_mut(entry)[in_blk..in_blk + take].copy_from_slice(&src[..take]);
                 off += take as u64;
                 src = &src[take..];
             }
@@ -708,6 +834,28 @@ mod tests {
         assert_eq!(&bytes, b"saved");
         branch.read_at(SNAPSHOT_CHUNK_SIZE as u64, &mut bytes)?;
         assert_eq!(bytes, [0; 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_archive_restores_overlay_and_rebases_legacy_path() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("disk.ext4");
+        File::create(&path)?.set_len(COW_BLOCK_SIZE as u64)?;
+        let disk = BlockDevice::open_data_disk(&path, false, true)?;
+        disk.write_at(0, b"state")?;
+        let snapshot = disk.snapshot()?;
+        let mut archive = serde_json::to_value(&snapshot)?;
+        let restored: DiskSnapshot = serde_json::from_value(archive.clone())?;
+        let mut bytes = [0; 5];
+        BlockDevice::from_snapshot(&restored)?.read_at(0, &mut bytes)?;
+        assert_eq!(&bytes, b"state");
+
+        archive.as_object_mut().unwrap().remove("base_data");
+        let legacy: DiskSnapshot = serde_json::from_value(archive)?;
+        let disk = BlockDevice::from_snapshot(&legacy.with_runtime_backing(Some(&path))?)?;
+        disk.read_at(0, &mut bytes)?;
+        assert_eq!(&bytes, b"state");
         Ok(())
     }
 }

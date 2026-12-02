@@ -15,12 +15,13 @@ use crate::net::{
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
+use crate::snapshot::SnapshotArchive;
 use crate::switch::SwitchAttachment;
 use crate::tls_inspect::{MitmCa, VmiTlsContext};
 use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{
@@ -226,6 +227,10 @@ struct PortableVmSnapshot {
     data_disk_ro: bool,
     data_disk_snapshot: bool,
     disk: Option<DiskSnapshot>,
+    #[serde(
+        serialize_with = "crate::fs9p::serialize_workspace_snapshots",
+        deserialize_with = "crate::fs9p::deserialize_workspace_snapshots"
+    )]
     workspaces: Vec<WorkspaceSnapshot>,
     #[serde(default)]
     policy: PortableVmPolicy,
@@ -255,15 +260,54 @@ impl VmSnapshot {
     }
 
     pub(crate) fn boot_with_runtime_policy(&self, local: &VmConfig) -> Result<Vm> {
-        let mut cfg = self.branch_config();
-        cfg.net = local.net.clone();
-        cfg.monitor = local.monitor.clone();
-        cfg.cache_dir.clone_from(&local.cache_dir);
-        cfg.offline |= local.offline;
-        cfg.sandbox |= local.sandbox;
-        cfg.require_sandbox |= local.require_sandbox;
-        cfg.vm_timeout = cfg.vm_timeout.into_iter().chain(local.vm_timeout).min();
-        Vm::boot(cfg)
+        Vm::boot(self.runtime_branch_config(local)?)
+    }
+
+    fn runtime_branch_config(&self, local: &VmConfig) -> Result<VmConfig> {
+        let mut cfg = local.clone();
+        cfg.memory_mib = cfg.memory_mib.min(self.base_config.memory_mib);
+        cfg.offline |= self.base_config.offline;
+        cfg.sandbox |= self.base_config.sandbox;
+        cfg.require_sandbox |= self.base_config.require_sandbox;
+        cfg.vm_timeout = cfg
+            .vm_timeout
+            .into_iter()
+            .chain(self.base_config.vm_timeout)
+            .min();
+
+        cfg.data_disk = None;
+        cfg.data_disk_snapshot_state = self
+            .disk
+            .as_ref()
+            .map(|disk| disk.with_runtime_backing(local.data_disk.as_deref()))
+            .transpose()?;
+
+        cfg.workspace_snapshots.clear();
+        let mut seen = HashSet::new();
+        for workspace in &self.workspaces {
+            let guest_path = workspace.guest_path.trim_end_matches('/');
+            if !seen.insert(guest_path) {
+                bail!("duplicate snapshot workspace {guest_path:?}");
+            }
+            let mut candidates = cfg
+                .mounts
+                .iter()
+                .filter(|mount| mount.guest_path.trim_end_matches('/') == guest_path);
+            let mount = candidates
+                .next()
+                .filter(|mount| mount.copy_on_write && !mount.read_only)
+                .ok_or_else(|| {
+                    format_err!("snapshot workspace {guest_path:?} needs a configured :cow mount")
+                })?;
+            if candidates.next().is_some() {
+                bail!("multiple mounts configured for snapshot workspace {guest_path:?}");
+            }
+            let mut workspace = workspace.clone();
+            workspace.host_root.clone_from(&mount.host_path);
+            workspace.guest_path.clone_from(&mount.guest_path);
+            cfg.workspace_snapshots.push(workspace);
+        }
+        Ok(cfg)
     }
 
     fn branch_config(&self) -> VmConfig {
@@ -340,7 +384,7 @@ impl VmSnapshot {
         let mut out = tempfile::NamedTempFile::new_in(parent)?;
         out.write_all(SNAPSHOT_MAGIC)?;
         let mut enc = GzEncoder::new(out, Compression::fast());
-        serde_json::to_writer(&mut enc, &portable)?;
+        serde_json::to_writer(SnapshotArchive::new(&mut enc), &portable)?;
         enc.finish()?.persist(path)?;
         Ok(())
     }
@@ -355,8 +399,13 @@ impl VmSnapshot {
         if file.read_exact(&mut header).is_err() || &header != SNAPSHOT_MAGIC {
             bail!("invalid snapshot file (missing UKSP1 magic header)");
         }
-        let dec = GzDecoder::new(std::io::BufReader::new(file));
-        let portable: PortableVmSnapshot = serde_json::from_reader(dec)?;
+        let mut dec = GzDecoder::new(std::io::BufReader::new(file).take(1 << 20));
+        if dec.header().is_none() {
+            bail!("invalid or oversized gzip snapshot header");
+        }
+        dec.get_mut().set_limit(u64::MAX);
+        let json = std::io::BufReader::new(SnapshotArchive::new(dec));
+        let portable: PortableVmSnapshot = serde_json::from_reader(json)?;
         let base_config = VmConfig {
             memory_mib: portable.memory_mib,
             distro: portable.distro,
@@ -1801,10 +1850,11 @@ impl Vm {
         }
         let mut has_data_disk = false;
         if let Some(disk_snap) = &cfg.data_disk_snapshot_state {
-            disks.push(BlockDevice::from_snapshot(disk_snap)?);
+            let mut disk = BlockDevice::from_snapshot(disk_snap)?;
+            disk.read_only = cfg.data_disk_ro;
+            disks.push(disk);
             boot_config.data_disk = Some(disk_snap.base_path.clone());
             boot_config.data_disk_snapshot = true;
-            boot_config.data_disk_ro = false;
             has_data_disk = true;
         } else if let Some(data_path) = &cfg.data_disk {
             if !data_path.exists() {
@@ -2461,6 +2511,49 @@ mod tests {
         assert_eq!(config.net.allow_hosts, ["example.org"]);
         assert!(config.monitor.audit_enabled && config.monitor.ask_fs_write);
         assert!(config.monitor.freeze_on_ask);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_branch_rebinds_saved_workspaces_to_operator_mounts() -> Result<()> {
+        let saved_workspace: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "host_root": "previous-workspace",
+            "guest_path": "/work/",
+            "layer": {"entries": {}, "opaque_dirs": [], "discard_gen": 0}
+        }))?;
+        let snapshot = VmSnapshot {
+            base_config: VmConfig {
+                distro_file: Some("previous-rootfs.erofs".into()),
+                bundle_file: Some("previous-kernel.wasm".into()),
+                memory_mib: 256,
+                offline: true,
+                ..VmConfig::default()
+            },
+            disk: None,
+            workspaces: vec![saved_workspace],
+        };
+        let mut local = VmConfig {
+            distro_file: Some("configured-rootfs.erofs".into()),
+            bundle_file: Some("configured-kernel.wasm".into()),
+            data_disk: Some("configured-disk.ext4".into()),
+            mounts: vec![MountSpec::parse("configured-workspace:/work:cow")?],
+            ..VmConfig::default()
+        };
+        let branch = snapshot.runtime_branch_config(&local)?;
+        assert_eq!(branch.memory_mib, local.memory_mib);
+        assert_eq!(branch.distro_file, local.distro_file);
+        assert_eq!(branch.bundle_file, local.bundle_file);
+        assert!(branch.offline && branch.data_disk.is_none());
+        assert_eq!(branch.mounts.len(), 1);
+        assert_eq!(
+            branch.workspace_snapshots[0].host_root,
+            local.mounts[0].host_path
+        );
+        assert_eq!(branch.workspace_snapshots[0].guest_path, "/work");
+
+        local.mounts[0].copy_on_write = false;
+        local.mounts[0].read_only = true;
+        assert!(snapshot.runtime_branch_config(&local).is_err());
         Ok(())
     }
 

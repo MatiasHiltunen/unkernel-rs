@@ -1657,6 +1657,27 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
     .unwrap();
     assert_eq!(snap_resp["result"]["isError"], false);
 
+    let snapshot_path = dir.path().join("s1.uksnap");
+    for (id, tool, name) in [
+        (9, "vm_save_snapshot", "s1"),
+        (10, "vm_load_snapshot", "restored"),
+    ] {
+        let response = rpc(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": { "name": name, "path": snapshot_path },
+                }
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
+
     let branch_resp = rpc(
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -1665,7 +1686,7 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
             "params": {
                 "name": "vm_branch_exec",
                 "arguments": {
-                    "snapshot": "s1",
+                    "snapshot": "restored",
                     "command": "echo branch_only > /work/branch.txt && cat /work/out.txt"
                 }
             }

@@ -7,14 +7,19 @@
 use crate::kwtty::{ExecOptions, exec_subprocess};
 use crate::monitor::{ApprovalKind, AuditEvent, Monitor, is_sensitive_path, now_unix_ms};
 use crate::vsock::{VsockHost, VsockStream};
+use serde::de::{Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use wasmtime::{Result, bail, format_err};
+
+mod cow_file;
+use cow_file::{CowFile, WORKSPACE_BLOCK_LIMIT, WORKSPACE_DATA_LIMIT};
 
 pub const P9_VSOCK_PORT: u32 = 564;
 const P9_VERSION: &str = "9P2000.L";
@@ -84,6 +89,8 @@ const EEXIST: u32 = 17;
 const ENOTDIR: u32 = 20;
 const EISDIR: u32 = 21;
 const EINVAL: u32 = 22;
+const EFBIG: u32 = 27;
+const ENOSPC: u32 = 28;
 const EROFS: u32 = 30;
 const ENOTEMPTY: u32 = 39;
 const EPROTO: u32 = 71;
@@ -121,7 +128,7 @@ impl WorkspaceSnapshot {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum CowEntry {
     File {
-        data: Vec<u8>,
+        data: CowFile,
         mode: u32,
         mtime: u64,
     },
@@ -136,13 +143,111 @@ enum CowEntry {
     Whiteout,
 }
 
+impl CowEntry {
+    fn block_count(&self) -> usize {
+        match self {
+            Self::File { data, .. } => data.block_count(),
+            _ => 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CowLayer {
+    #[serde(deserialize_with = "deserialize_cow_entries")]
     entries: BTreeMap<String, CowEntry>,
     opaque_dirs: HashSet<String>,
     /// Incremented on `discard_workspace` so Linux `v9fs` allocates fresh inodes with exact
     /// reverted `i_size` instead of reusing stale cached `struct inode` entries.
     discard_gen: u64,
+}
+
+fn deserialize_cow_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, CowEntry>, D::Error> {
+    struct EntriesVisitor;
+
+    impl<'de> Visitor<'de> for EntriesVisitor {
+        type Value = BTreeMap<String, CowEntry>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("workspace overlay entries")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            let mut remaining = WORKSPACE_BLOCK_LIMIT;
+            while let Some(key) = map.next_key::<String>()? {
+                if (!key.is_empty() && key.split('/').any(|name| validate_component(name).is_err()))
+                    || entries.contains_key(&key)
+                {
+                    return Err(A::Error::custom("invalid or duplicate workspace path"));
+                }
+                let entry = map.next_value::<CowEntry>()?;
+                remaining = remaining
+                    .checked_sub(entry.block_count())
+                    .ok_or_else(|| A::Error::custom("snapshot workspace exceeds its data limit"))?;
+                entries.insert(key, entry);
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_map(EntriesVisitor)
+}
+
+const ARCHIVE_WORKSPACE_BLOCK_LIMIT: usize = 2 * WORKSPACE_BLOCK_LIMIT;
+
+pub(crate) fn serialize_workspace_snapshots<S: serde::Serializer>(
+    workspaces: &[WorkspaceSnapshot],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let blocks: usize = workspaces
+        .iter()
+        .map(|workspace| workspace.layer.block_count())
+        .sum();
+    if blocks > ARCHIVE_WORKSPACE_BLOCK_LIMIT {
+        return Err(serde::ser::Error::custom(
+            "snapshot workspaces exceed their archive budget",
+        ));
+    }
+    workspaces.serialize(serializer)
+}
+
+pub(crate) fn deserialize_workspace_snapshots<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<WorkspaceSnapshot>, D::Error> {
+    struct WorkspacesVisitor;
+
+    impl<'de> Visitor<'de> for WorkspacesVisitor {
+        type Value = Vec<WorkspaceSnapshot>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("workspace snapshots")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut workspaces = Vec::new();
+            let mut remaining = ARCHIVE_WORKSPACE_BLOCK_LIMIT;
+            while let Some(workspace) = seq.next_element::<WorkspaceSnapshot>()? {
+                remaining = remaining
+                    .checked_sub(workspace.layer.block_count())
+                    .ok_or_else(|| {
+                        A::Error::custom("snapshot workspaces exceed their archive budget")
+                    })?;
+                workspaces.push(workspace);
+            }
+            Ok(workspaces)
+        }
+    }
+
+    deserializer.deserialize_seq(WorkspacesVisitor)
 }
 
 struct CowStat {
@@ -232,7 +337,7 @@ impl CowLayer {
                     qtype: QTFILE,
                     fmt: S_IFREG,
                     perm: *mode & 0o7777,
-                    len: data.len() as u64,
+                    len: data.len,
                     nlink: 1,
                     mtime: *mtime,
                     is_dir: false,
@@ -299,11 +404,22 @@ impl CowLayer {
         })
     }
 
-    fn copy_up_file(&mut self, host_root: &Path, rel: &Path) -> std::result::Result<(), u32> {
+    fn block_count(&self) -> usize {
+        self.entries.values().map(CowEntry::block_count).sum()
+    }
+
+    fn edit_file(
+        &mut self,
+        host_root: &Path,
+        rel: &Path,
+        retain: Option<u64>,
+        edit: impl FnOnce(&mut CowFile, &mut u32, &mut u64, usize) -> std::result::Result<(), u32>,
+    ) -> std::result::Result<(), u32> {
         let key = norm_rel_key(rel);
-        if let Some(entry) = self.entries.get(&key) {
+        let budget = WORKSPACE_BLOCK_LIMIT - self.block_count();
+        if let Some(entry) = self.entries.get_mut(&key) {
             return match entry {
-                CowEntry::File { .. } => Ok(()),
+                CowEntry::File { data, mode, mtime } => edit(data, mode, mtime, budget),
                 CowEntry::Dir { .. } => Err(EISDIR),
                 CowEntry::Symlink { .. } => Err(EACCES),
                 CowEntry::Whiteout => Err(ENOENT),
@@ -312,17 +428,15 @@ impl CowLayer {
         if self.is_host_hidden(&key) {
             return Err(ENOENT);
         }
-        let host_path = resolve_confined(host_root, rel, false)?;
-        let (data, meta) = read_cow_file(&host_path)?;
-        let mode = meta_perm(&meta);
-        self.entries.insert(
-            key,
-            CowEntry::File {
-                data,
-                mode,
-                mtime: now_sec(),
-            },
-        );
+        let (file, meta) = open_backing_file(&resolve_confined(host_root, rel, false)?)?;
+        let len = retain.unwrap_or(meta.len()).min(meta.len());
+        let mut data = CowFile::from_backing(&file, len, budget)?;
+        let budget = budget - data.block_count();
+        let mut mode = meta_perm(&meta);
+        let mut mtime = now_sec();
+        edit(&mut data, &mut mode, &mut mtime, budget)?;
+        self.entries
+            .insert(key, CowEntry::File { data, mode, mtime });
         Ok(())
     }
 
@@ -449,20 +563,21 @@ impl CowLayer {
         Ok(())
     }
 
-    fn copy_subtree(
-        &mut self,
+    fn stage_rename(
+        &self,
         host_root: &Path,
         src_rel: &Path,
         dst_rel: &Path,
+        staged: &mut CowLayer,
+        budget: &mut usize,
     ) -> std::result::Result<(), u32> {
         let src_key = norm_rel_key(src_rel);
         let dst_key = norm_rel_key(dst_rel);
         let st = self.stat_entry(host_root, src_rel)?;
         if st.is_dir {
             let children = self.merged_children(host_root, src_rel)?;
-            self.purge_subtree(&dst_key);
-            self.opaque_dirs.insert(dst_key.clone());
-            self.entries.insert(
+            staged.opaque_dirs.insert(dst_key.clone());
+            staged.entries.insert(
                 dst_key,
                 CowEntry::Dir {
                     mode: st.perm,
@@ -472,20 +587,25 @@ impl CowLayer {
             for child in children {
                 let c_src = src_rel.join(&child.name);
                 let c_dst = dst_rel.join(&child.name);
-                self.copy_subtree(host_root, &c_src, &c_dst)?;
+                self.stage_rename(host_root, &c_src, &c_dst, staged, budget)?;
             }
         } else if st.is_file {
-            self.copy_up_file(host_root, src_rel)?;
-            if let Some(CowEntry::File { data, mode, .. }) = self.entries.get(&src_key).cloned() {
-                self.entries.insert(
-                    dst_key,
-                    CowEntry::File {
-                        data,
-                        mode,
-                        mtime: now_sec(),
-                    },
-                );
-            }
+            let data = if let Some(CowEntry::File { data, .. }) = self.entries.get(&src_key) {
+                data.clone()
+            } else {
+                let (file, meta) =
+                    open_backing_file(&resolve_confined(host_root, src_rel, false)?)?;
+                CowFile::from_backing(&file, meta.len(), *budget)?
+            };
+            *budget = budget.checked_sub(data.block_count()).ok_or(ENOSPC)?;
+            staged.entries.insert(
+                dst_key,
+                CowEntry::File {
+                    data,
+                    mode: st.perm,
+                    mtime: now_sec(),
+                },
+            );
         } else {
             let target = if let Some(CowEntry::Symlink { target, .. }) = self.entries.get(&src_key)
             {
@@ -497,7 +617,7 @@ impl CowLayer {
                     .to_string_lossy()
                     .into_owned()
             };
-            self.entries.insert(
+            staged.entries.insert(
                 dst_key,
                 CowEntry::Symlink {
                     target,
@@ -522,17 +642,63 @@ impl CowLayer {
         if from_key.is_empty() {
             return Err(EBUSY);
         }
-        self.copy_subtree(host_root, from_rel, to_rel)?;
+        let from_prefix = format!("{from_key}/");
+        let to_prefix = format!("{to_key}/");
+        if to_key.starts_with(&from_prefix) || from_key.starts_with(&to_prefix) {
+            return Err(EINVAL);
+        }
+        let kept: usize = self
+            .entries
+            .iter()
+            .filter(|(key, _)| {
+                **key != from_key
+                    && **key != to_key
+                    && !key.starts_with(&from_prefix)
+                    && !key.starts_with(&to_prefix)
+            })
+            .map(|(_, entry)| entry.block_count())
+            .sum();
+        let mut budget = WORKSPACE_BLOCK_LIMIT - kept;
+        let mut staged = CowLayer::default();
+        self.stage_rename(host_root, from_rel, to_rel, &mut staged, &mut budget)?;
         self.purge_subtree(&from_key);
+        self.purge_subtree(&to_key);
         self.entries.insert(from_key, CowEntry::Whiteout);
+        self.entries.extend(staged.entries);
+        self.opaque_dirs.extend(staged.opaque_dirs);
         Ok(())
+    }
+
+    fn read_at(
+        &self,
+        host_root: &Path,
+        rel: &Path,
+        offset: u64,
+        dst: &mut [u8],
+    ) -> std::result::Result<usize, u32> {
+        let key = norm_rel_key(rel);
+        if let Some(entry) = self.entries.get(&key) {
+            return match entry {
+                CowEntry::File { data, .. } => Ok(data.read_at(offset, dst)),
+                CowEntry::Whiteout => Err(ENOENT),
+                _ => Err(EISDIR),
+            };
+        }
+        if self.is_host_hidden(&key) {
+            return Err(ENOENT);
+        }
+        let (file, meta) = open_backing_file(&resolve_confined(host_root, rel, false)?)?;
+        if offset >= meta.len() {
+            return Ok(0);
+        }
+        file_read_at(&file, dst, offset).map_err(io_to_errno)
     }
 
     fn read_file(&self, host_root: &Path, rel: &Path) -> std::result::Result<Option<Vec<u8>>, u32> {
         let key = norm_rel_key(rel);
         if let Some(entry) = self.entries.get(&key) {
             return match entry {
-                CowEntry::File { data, .. } => Ok(Some(data.clone())),
+                CowEntry::File { data, .. } => data.read_all().map(Some),
                 CowEntry::Whiteout => Ok(None),
                 _ => Err(EISDIR),
             };
@@ -540,15 +706,25 @@ impl CowLayer {
         if self.is_host_hidden(&key) {
             return Ok(None);
         }
-        match resolve_confined(host_root, rel, false) {
-            Ok(hp) => match read_cow_file(&hp) {
-                Ok((data, _)) => Ok(Some(data)),
-                Err(ENOENT) => Ok(None),
-                Err(e) => Err(e),
-            },
-            Err(ENOENT) => Ok(None),
-            Err(e) => Err(e),
+        let (mut file, meta) = match resolve_confined(host_root, rel, false)
+            .and_then(|path| open_backing_file(&path))
+        {
+            Ok(backing) => backing,
+            Err(ENOENT) => return Ok(None),
+            Err(errno) => return Err(errno),
+        };
+        if meta.len() > WORKSPACE_DATA_LIMIT as u64 {
+            return Err(EFBIG);
         }
+        let mut data = Vec::new();
+        (&mut file)
+            .take(WORKSPACE_DATA_LIMIT as u64)
+            .read_to_end(&mut data)
+            .map_err(io_to_errno)?;
+        if data.len() == WORKSPACE_DATA_LIMIT && file.read(&mut [0]).map_err(io_to_errno)? != 0 {
+            return Err(EFBIG);
+        }
+        Ok(Some(data))
     }
 
     fn diff(&self, host_root: &Path, guest_path: &str) -> WorkspaceDiff {
@@ -576,8 +752,10 @@ impl CowLayer {
                         let same = meta.is_file()
                             && resolve_confined(host_root, &rel, false)
                                 .ok()
-                                .and_then(|hp| read_cow_file(&hp).ok())
-                                .is_some_and(|(host_data, _)| host_data == *data);
+                                .and_then(|hp| open_backing_file(&hp).ok())
+                                .is_some_and(|(file, _)| {
+                                    data.matches_backing(file).unwrap_or(false)
+                                });
                         if !same {
                             modified.push(k.clone());
                         }
@@ -640,11 +818,11 @@ impl CowLayer {
             let path = commit.scratch.path().join(format!("new-{}", staged.len()));
             match entry {
                 CowEntry::File { data, mode, .. } => {
-                    let mut file = OpenOptions::new()
+                    let file = OpenOptions::new()
                         .write(true)
                         .create_new(true)
                         .open(&path)?;
-                    file.write_all(data)?;
+                    data.write_to(&file)?;
                     set_handle_mode(&file, *mode)?;
                 }
                 CowEntry::Symlink { target, .. } => {
@@ -807,6 +985,8 @@ pub struct ExportSpec {
     pub host_root: PathBuf,
     pub read_only: bool,
     cow: Option<Arc<Mutex<CowLayer>>>,
+    #[cfg(unix)]
+    chmod_root: Option<Arc<File>>,
 }
 
 impl std::fmt::Debug for ExportSpec {
@@ -863,6 +1043,18 @@ impl P9Server {
         if !canonical.is_dir() {
             bail!("mount host path {} is not a directory", canonical.display());
         }
+        #[cfg(unix)]
+        let chmod_root = if !read_only && cow_layer.is_none() {
+            use std::os::unix::fs::OpenOptionsExt;
+            Some(Arc::new(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(DIRECTORY_OPEN_FLAGS)
+                    .open(&canonical)?,
+            ))
+        } else {
+            None
+        };
         let mut id = self.next_id.lock().unwrap();
         let name = format!("m{}", *id);
         *id += 1;
@@ -872,6 +1064,8 @@ impl P9Server {
             host_root: canonical,
             read_only: read_only && cow_layer.is_none(),
             cow: cow_layer.map(|l| Arc::new(Mutex::new(l))),
+            #[cfg(unix)]
+            chmod_root,
         });
         self.exports.lock().unwrap().insert(name, spec.clone());
         Ok(spec)
@@ -1420,14 +1614,18 @@ impl P9ConnSession {
                         }
                         let st2 = if write || truncate {
                             let mut g = cow.lock().unwrap();
-                            g.copy_up_file(&exp.host_root, &rel_path)?;
-                            if truncate
-                                && let Some(CowEntry::File { data, mtime, .. }) =
-                                    g.entries.get_mut(&norm_rel_key(&rel_path))
-                            {
-                                data.clear();
-                                *mtime = now_sec();
-                            }
+                            g.edit_file(
+                                &exp.host_root,
+                                &rel_path,
+                                truncate.then_some(0),
+                                |data, _, mtime, _| {
+                                    if truncate {
+                                        data.truncate(0)?;
+                                        *mtime = now_sec();
+                                    }
+                                    Ok(())
+                                },
+                            )?;
                             g.stat_entry(&exp.host_root, &rel_path)?
                         } else {
                             st
@@ -1551,19 +1749,19 @@ impl P9ConnSession {
                                 g.entries.insert(
                                     norm_rel_key(&new_rel),
                                     CowEntry::File {
-                                        data: Vec::new(),
+                                        data: CowFile::default(),
                                         mode: mode & 0o7777,
                                         mtime: now_sec(),
                                     },
                                 );
                             } else {
-                                g.copy_up_file(&exp.host_root, &new_rel)?;
+                                g.edit_file(&exp.host_root, &new_rel, None, |_, _, _, _| Ok(()))?;
                             }
                         } else {
                             g.entries.insert(
                                 norm_rel_key(&new_rel),
                                 CowEntry::File {
-                                    data: Vec::new(),
+                                    data: CowFile::default(),
                                     mode: mode & 0o7777,
                                     mtime: now_sec(),
                                 },
@@ -1665,7 +1863,7 @@ impl P9ConnSession {
                 }
                 let host_path = resolve_confined(&exp.host_root, &new_rel, true)?;
                 fs::create_dir(&host_path).map_err(io_to_errno)?;
-                let _ = set_unix_mode(&host_path, mode & 0o7777);
+                let _ = set_unix_mode(&exp, &host_path, mode & 0o7777);
                 let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
                 self.audit_fs(&exp, "mkdir", &new_rel, None, None, "allow");
                 let mut w = Writer::new(24);
@@ -1940,29 +2138,33 @@ impl P9ConnSession {
                 }
                 if let Some(cow) = &exp.cow {
                     let mut g = cow.lock().unwrap();
-                    let key = norm_rel_key(&rel_path);
-                    if (valid & 8) != 0 {
-                        g.copy_up_file(&exp.host_root, &rel_path)?;
-                        if let Some(CowEntry::File { data, mtime, .. }) = g.entries.get_mut(&key) {
-                            data.resize(size as usize, 0);
-                            *mtime = now_sec();
-                        }
-                    }
-                    if (valid & 1) != 0 {
-                        let st = g.stat_entry(&exp.host_root, &rel_path)?;
-                        if st.is_file {
-                            g.copy_up_file(&exp.host_root, &rel_path)?;
-                            if let Some(CowEntry::File { mode: m, mtime, .. }) =
-                                g.entries.get_mut(&key)
-                            {
-                                *m = mode & 0o7777;
-                                *mtime = now_sec();
-                            }
-                        } else if st.is_dir {
+                    let new_size = ((valid & 8) != 0).then_some(size);
+                    let new_mode = ((valid & 1) != 0).then_some(mode & 0o7777);
+                    if new_size.is_some() || new_mode.is_some() {
+                        let stat = g.stat_entry(&exp.host_root, &rel_path)?;
+                        if new_size.is_some() || stat.is_file {
+                            g.edit_file(
+                                &exp.host_root,
+                                &rel_path,
+                                new_size,
+                                |data, mode, mtime, _| {
+                                    if let Some(size) = new_size {
+                                        data.truncate(size)?;
+                                    }
+                                    if let Some(new_mode) = new_mode {
+                                        *mode = new_mode;
+                                    }
+                                    *mtime = now_sec();
+                                    Ok(())
+                                },
+                            )?;
+                        } else if stat.is_dir
+                            && let Some(mode) = new_mode
+                        {
                             g.entries.insert(
-                                key,
+                                norm_rel_key(&rel_path),
                                 CowEntry::Dir {
-                                    mode: mode & 0o7777,
+                                    mode,
                                     mtime: now_sec(),
                                 },
                             );
@@ -1972,7 +2174,7 @@ impl P9ConnSession {
                     let f = self.fids.get(&fid).ok_or(EBADF)?;
                     let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
                     if (valid & 1) != 0 {
-                        set_unix_mode(&host_path, mode & 0o7777)?;
+                        set_unix_mode(&exp, &host_path, mode & 0o7777)?;
                     }
                     if (valid & 8) != 0 {
                         if let Some(file) = &f.file {
@@ -2106,28 +2308,20 @@ impl P9ConnSession {
                 let req_count = r.u32()? as usize;
                 let count = req_count.min((self.msize as usize).saturating_sub(HDR_LEN + 4));
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
-                if let Some(cow) = &exp.cow {
+                let mut buf = vec![0u8; count];
+                let n = if let Some(cow) = &exp.cow {
                     if !f.cow_open {
                         return Err(if f.is_dir { EISDIR } else { EBADF });
                     }
-                    let data = cow
-                        .lock()
+                    cow.lock()
                         .unwrap()
-                        .read_file(&exp.host_root, &f.rel_path)?
-                        .ok_or(ENOENT)?;
-                    let start = (offset as usize).min(data.len());
-                    let end = start.saturating_add(count).min(data.len());
-                    let slice = &data[start..end];
-                    let mut w = Writer::new(HDR_LEN + 4 + slice.len());
-                    w.u32(slice.len() as u32);
-                    w.bytes(slice);
-                    return Ok(w);
-                }
-                let Some(file) = &f.file else {
-                    return Err(if f.is_dir { EISDIR } else { EBADF });
+                        .read_at(&exp.host_root, &f.rel_path, offset, &mut buf)?
+                } else {
+                    let Some(file) = &f.file else {
+                        return Err(if f.is_dir { EISDIR } else { EBADF });
+                    };
+                    file_read_at(file, &mut buf, offset).map_err(io_to_errno)?
                 };
-                let mut buf = vec![0u8; count];
-                let n = file_read_at(file, &mut buf, offset).map_err(io_to_errno)?;
                 let mut w = Writer::new(HDR_LEN + 4 + n);
                 w.u32(n as u32);
                 w.bytes(&buf[..n]);
@@ -2153,23 +2347,16 @@ impl P9ConnSession {
                     if !f.cow_open {
                         return Err(if f.is_dir { EISDIR } else { EBADF });
                     }
-                    let mut g = cow.lock().unwrap();
-                    g.copy_up_file(&exp.host_root, &rel_path)?;
-                    let key = norm_rel_key(&rel_path);
-                    let Some(CowEntry::File {
-                        data: buf, mtime, ..
-                    }) = g.entries.get_mut(&key)
-                    else {
-                        return Err(EISDIR);
-                    };
-                    let start = offset as usize;
-                    let end = start.checked_add(data.len()).ok_or(EINVAL)?;
-                    if end > buf.len() {
-                        buf.resize(end, 0);
-                    }
-                    buf[start..end].copy_from_slice(data);
-                    *mtime = now_sec();
-                    drop(g);
+                    cow.lock().unwrap().edit_file(
+                        &exp.host_root,
+                        &rel_path,
+                        None,
+                        |file, _, mtime, budget| {
+                            file.write_at(offset, data, budget)?;
+                            *mtime = now_sec();
+                            Ok(())
+                        },
+                    )?;
                     self.audit_fs(&exp, "write", &rel_path, None, Some(data.len()), "allow");
                     let mut w = Writer::new(16);
                     w.u32(data.len() as u32);
@@ -2397,14 +2584,15 @@ fn open_cow_path(
     Ok((file, meta))
 }
 
-fn read_cow_file(path: &Path) -> std::result::Result<(Vec<u8>, fs::Metadata), u32> {
-    let (mut file, meta) = open_cow_path(path, OpenOptions::new().read(true), None)?;
+fn open_backing_file(path: &Path) -> std::result::Result<(File, fs::Metadata), u32> {
+    let (file, meta) = open_cow_path(path, OpenOptions::new().read(true), None)?;
     if meta.is_dir() {
         return Err(EISDIR);
     }
-    let mut data = Vec::new();
-    file.read_to_end(&mut data).map_err(io_to_errno)?;
-    Ok((data, meta))
+    if !meta.is_file() {
+        return Err(EINVAL);
+    }
+    Ok((file, meta))
 }
 
 fn set_handle_mode(file: &File, mode: u32) -> io::Result<()> {
@@ -2420,17 +2608,72 @@ fn set_handle_mode(file: &File, mode: u32) -> io::Result<()> {
     }
 }
 
-fn set_unix_mode(host_path: &Path, mode: u32) -> std::result::Result<(), u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(host_path, fs::Permissions::from_mode(mode)).map_err(io_to_errno)
+#[cfg(target_os = "linux")]
+const DIRECTORY_ACCESS: libc::c_int = libc::O_PATH;
+#[cfg(target_os = "macos")]
+const DIRECTORY_ACCESS: libc::c_int = libc::O_SEARCH;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const DIRECTORY_ACCESS: libc::c_int = libc::O_RDONLY;
+#[cfg(unix)]
+const DIRECTORY_OPEN_FLAGS: libc::c_int =
+    DIRECTORY_ACCESS | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+#[cfg(unix)]
+fn set_unix_mode(export: &ExportSpec, host_path: &Path, mode: u32) -> std::result::Result<(), u32> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = export.chmod_root.as_deref().ok_or(EROFS)?;
+    let relative = host_path
+        .strip_prefix(&export.host_root)
+        .map_err(|_| EACCES)?;
+    let mut parent = None;
+    for component in relative.parent().unwrap_or(Path::new("")).components() {
+        let Component::Normal(name) = component else {
+            return Err(EINVAL);
+        };
+        let name = CString::new(name.as_bytes()).map_err(|_| EINVAL)?;
+        let dir = parent.as_ref().unwrap_or(root);
+        // SAFETY: dir and name remain valid for the call. A successful descriptor is owned here.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), DIRECTORY_OPEN_FLAGS) };
+        if fd < 0 {
+            return Err(io_to_errno(io::Error::last_os_error()));
+        }
+        // SAFETY: openat returned a new descriptor.
+        parent = Some(unsafe { File::from_raw_fd(fd) });
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (host_path, mode);
-        Ok(())
+    let name = if let Some(name) = relative.file_name() {
+        CString::new(name.as_bytes()).map_err(|_| EINVAL)?
+    } else {
+        CString::from(c".")
+    };
+    let dir = parent.as_ref().unwrap_or(root);
+    // Unix targets use different widths for mode_t.
+    #[allow(clippy::unnecessary_cast)]
+    let mode = mode as libc::mode_t;
+    // SAFETY: dir and name are valid. The directory walk and chmod both forbid following links.
+    let result = unsafe {
+        libc::fchmodat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            mode,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result < 0 {
+        return Err(io_to_errno(io::Error::last_os_error()));
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(
+    _export: &ExportSpec,
+    _host_path: &Path,
+    _mode: u32,
+) -> std::result::Result<(), u32> {
+    Ok(())
 }
 
 fn create_symlink(target: &str, host_path: &Path) -> std::result::Result<(), u32> {
@@ -2688,6 +2931,28 @@ impl Writer {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn chmod_updates_modes_on_exported_files_and_directories() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let host = tempfile::tempdir()?;
+        let folder = host.path().join("folder");
+        fs::create_dir(&folder)?;
+        let file = folder.join("note");
+        fs::write(&file, b"workspace data")?;
+        let vsock = VsockHost::new(Arc::new(|| {}));
+        let export = P9Server::attach(&vsock, None).add_export(host.path(), "/work", false)?;
+        let folder = export.host_root.join("folder");
+        let file = folder.join("note");
+        for (path, mode) in [(&file, 0), (&file, 0o640), (&folder, 0o750)] {
+            set_unix_mode(&export, path, mode)
+                .map_err(|errno| format_err!("chmod errno {errno}"))?;
+            assert_eq!(fs::metadata(path)?.permissions().mode() & 0o7777, mode);
+        }
+        Ok(())
+    }
+
     #[test]
     fn failed_commit_restores_host_files_and_keeps_staged_edits() -> Result<()> {
         let host = tempfile::tempdir()?;
@@ -2698,7 +2963,11 @@ mod tests {
         layer.entries.insert(
             "occupied/new.txt".into(),
             CowEntry::File {
-                data: b"staged".to_vec(),
+                data: {
+                    let mut data = CowFile::default();
+                    data.write_at(0, b"staged", WORKSPACE_BLOCK_LIMIT).unwrap();
+                    data
+                },
                 mode: 0o644,
                 mtime: 0,
             },

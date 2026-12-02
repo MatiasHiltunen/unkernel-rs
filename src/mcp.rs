@@ -109,7 +109,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "vm_load_snapshot",
-            "description": "Load a portable .uksnap file from disk into the server's named snapshot table so you can call vm_branch_exec on it.",
+            "description": "Load a portable .uksnap file for vm_branch_exec. Branches use the server's configured artifacts and mounts. Each saved workspace needs a corresponding :cow mount.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
