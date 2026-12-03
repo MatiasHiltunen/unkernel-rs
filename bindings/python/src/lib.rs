@@ -42,7 +42,7 @@ fn make_audit_callback(cb: Py<PyAny>) -> unkernel_rs::AuditCallback {
     let cb = Arc::new(cb);
     Arc::new(move |ev: AuditEvent| {
         if let Ok(json_str) = serde_json::to_string(&ev) {
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 if let Ok(dict) = json_str_to_py(py, &json_str) {
                     let _ = cb.call1(py, (dict,));
                 }
@@ -58,7 +58,7 @@ fn make_approval_callback(cb: Py<PyAny>) -> unkernel_rs::ApprovalCallback {
             Ok(s) => s,
             Err(_) => return ApprovalDecision::DenyOnce,
         };
-        Python::with_gil(|py| {
+        Python::attach(|py| {
             let Ok(dict) = json_str_to_py(py, &json_str) else {
                 return ApprovalDecision::DenyOnce;
             };
@@ -180,7 +180,7 @@ fn build_monitor_config(
 }
 
 /// Captured output and exit status from running a command inside a guest VM.
-#[pyclass(name = "ExecResult")]
+#[pyclass(name = "ExecResult", from_py_object)]
 #[derive(Clone)]
 pub struct PyExecResult {
     inner: RsExecResult,
@@ -241,7 +241,7 @@ impl PyExecResult {
 }
 
 /// Summary of staged changes inside a Copy-on-Write (`:cow`) 9P workspace.
-#[pyclass(name = "WorkspaceDiff")]
+#[pyclass(name = "WorkspaceDiff", from_py_object)]
 #[derive(Clone)]
 pub struct PyWorkspaceDiff {
     inner: RsWorkspaceDiff,
@@ -286,7 +286,7 @@ impl PyWorkspaceDiff {
 }
 
 /// Live guest Linux process metadata read directly from Wasm SharedMemory (Level-3 VMI).
-#[pyclass(name = "ProcInfo")]
+#[pyclass(name = "ProcInfo", from_py_object)]
 #[derive(Clone)]
 pub struct PyProcInfo {
     inner: RsProcInfo,
@@ -323,7 +323,7 @@ impl PyProcInfo {
 }
 
 /// Boot and AOT load timing telemetry for a VM.
-#[pyclass(name = "BootTimings")]
+#[pyclass(name = "BootTimings", from_py_object)]
 #[derive(Clone)]
 pub struct PyBootTimings {
     inner: RsBootTimings,
@@ -379,15 +379,14 @@ impl PyVmSnapshot {
     /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk.
     fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
         let snap = self.inner.clone();
-        py.allow_threads(move || snap.save(&path))
-            .map_err(to_py_err)
+        py.detach(move || snap.save(&path)).map_err(to_py_err)
     }
 
     /// Load a portable `.uksnap` file previously created by `VmSnapshot.save()`.
     #[staticmethod]
     fn load(py: Python<'_>, path: String) -> PyResult<Self> {
         let snap = py
-            .allow_threads(move || RsVmSnapshot::load(&path))
+            .detach(move || RsVmSnapshot::load(&path))
             .map_err(to_py_err)?;
         Ok(Self { inner: snap })
     }
@@ -491,7 +490,7 @@ impl PyVmSnapshot {
             None => self.inner.clone(),
         };
         let vm = py
-            .allow_threads(move || snap.boot_branch(net_override, monitor_override))
+            .detach(move || snap.boot_branch(net_override, monitor_override))
             .map_err(to_py_err)?;
         Ok(PyVm {
             inner: Mutex::new(Some(Arc::new(vm))),
@@ -598,7 +597,7 @@ impl PyVmSnapshot {
             None => self.inner.clone(),
         };
         let pool = py
-            .allow_threads(move || snap.warm_pool(size, net_override, monitor_override))
+            .detach(move || snap.warm_pool(size, net_override, monitor_override))
             .map_err(to_py_err)?;
         Ok(PyVmPool {
             inner: Mutex::new(Some(pool)),
@@ -618,7 +617,7 @@ impl PyVmPool {
     fn acquire(&self, py: Python<'_>) -> PyResult<PyVm> {
         // Take a brief lock only to verify the pool is open; acquire() itself may boot a fallback
         // branch if drained, so release the GIL while acquiring.
-        let vm = py.allow_threads(|| {
+        let vm = py.detach(|| {
             let guard = self.inner.lock().unwrap();
             let pool = guard
                 .as_ref()
@@ -626,7 +625,7 @@ impl PyVmPool {
             pool.acquire().map_err(to_py_err)
         })?;
         Ok(PyVm {
-            inner: Mutex::new(Some(vm)),
+            inner: Mutex::new(Some(Arc::new(vm))),
         })
     }
 
@@ -654,7 +653,7 @@ impl PyVmPool {
     fn shutdown(&self, py: Python<'_>) {
         let pool = self.inner.lock().unwrap().take();
         if let Some(p) = pool {
-            py.allow_threads(move || p.shutdown());
+            py.detach(move || p.shutdown());
         }
     }
 
@@ -856,9 +855,7 @@ impl PyVm {
             tcp_console,
         };
 
-        let vm = py
-            .allow_threads(move || RsVm::boot(cfg))
-            .map_err(to_py_err)?;
+        let vm = py.detach(move || RsVm::boot(cfg)).map_err(to_py_err)?;
         Ok(Self {
             inner: Mutex::new(Some(Arc::new(vm))),
         })
@@ -905,7 +902,7 @@ impl PyVm {
         opts.stdin = stdin;
         opts.timeout_ms = timeout_ms;
 
-        let res = py.allow_threads(|| self.with_vm(|vm| vm.exec(&opts).map_err(to_py_err)))?;
+        let res = py.detach(|| self.with_vm(|vm| vm.exec(&opts).map_err(to_py_err)))?;
         Ok(PyExecResult { inner: res })
     }
 
@@ -943,27 +940,25 @@ impl PyVm {
         read_only: bool,
     ) -> PyResult<()> {
         let hp = PathBuf::from(host_path);
-        py.allow_threads(|| {
-            self.with_vm(|vm| vm.mount(&hp, &guest_path, read_only).map_err(to_py_err))
-        })
+        py.detach(|| self.with_vm(|vm| vm.mount(&hp, &guest_path, read_only).map_err(to_py_err)))
     }
 
     /// Mount a host directory into the running guest with Copy-on-Write isolation.
     fn mount_cow(&self, py: Python<'_>, host_path: String, guest_path: String) -> PyResult<()> {
         let hp = PathBuf::from(host_path);
-        py.allow_threads(|| self.with_vm(|vm| vm.mount_cow(&hp, &guest_path).map_err(to_py_err)))
+        py.detach(|| self.with_vm(|vm| vm.mount_cow(&hp, &guest_path).map_err(to_py_err)))
     }
 
     /// Capture a forkable in-memory snapshot of the VM's ext4 disk overlay and `:cow` workspaces.
     fn snapshot(&self, py: Python<'_>) -> PyResult<PyVmSnapshot> {
-        let snap = py.allow_threads(|| self.with_vm(|vm| vm.snapshot().map_err(to_py_err)))?;
+        let snap = py.detach(|| self.with_vm(|vm| vm.snapshot().map_err(to_py_err)))?;
         Ok(PyVmSnapshot { inner: snap })
     }
 
     /// Capture a full live-RAM kernel checkpoint (`wasm_snapshot_point`) preserving `/tmp`,
     /// `tmpfs`, installed packages in RAM, and running processes for fast `kw_resume` restore.
     fn ram_snapshot(&self, py: Python<'_>) -> PyResult<PyRamSnapshot> {
-        let snap = py.allow_threads(|| self.with_vm(|vm| vm.ram_snapshot().map_err(to_py_err)))?;
+        let snap = py.detach(|| self.with_vm(|vm| vm.ram_snapshot().map_err(to_py_err)))?;
         Ok(PyRamSnapshot { inner: snap })
     }
 
@@ -971,7 +966,7 @@ impl PyVm {
     /// `vsock` — works even when the VM is completely air-gapped (`net=False`).
     #[pyo3(signature = (port, *, timeout_ms=5000))]
     fn connect_tcp(&self, py: Python<'_>, port: u16, timeout_ms: u64) -> PyResult<PyVsockStream> {
-        let stream = py.allow_threads(|| {
+        let stream = py.detach(|| {
             self.with_vm(|vm| {
                 vm.connect_guest_tcp(port, Duration::from_millis(timeout_ms))
                     .map_err(to_py_err)
@@ -985,7 +980,7 @@ impl PyVm {
     /// Open a raw host→guest `vsock` stream to `port` (CID 3).
     #[pyo3(signature = (port, *, timeout_ms=5000))]
     fn vsock_connect(&self, py: Python<'_>, port: u32, timeout_ms: u64) -> PyResult<PyVsockStream> {
-        let stream = py.allow_threads(|| {
+        let stream = py.detach(|| {
             self.with_vm(|vm| {
                 vm.vsock_connect(port, Duration::from_millis(timeout_ms))
                     .map_err(to_py_err)
@@ -1031,9 +1026,8 @@ impl PyVm {
 
     /// Commit all staged `:cow` changes back to the host directory.
     fn commit_workspace(&self, py: Python<'_>, guest_path: String) -> PyResult<PyWorkspaceDiff> {
-        let d = py.allow_threads(|| {
-            self.with_vm(|vm| vm.commit_workspace(&guest_path).map_err(to_py_err))
-        })?;
+        let d =
+            py.detach(|| self.with_vm(|vm| vm.commit_workspace(&guest_path).map_err(to_py_err)))?;
         Ok(PyWorkspaceDiff { inner: d })
     }
 
@@ -1113,7 +1107,7 @@ impl PyVm {
     fn shutdown(&self, py: Python<'_>) {
         let vm = self.inner.lock().unwrap().take();
         if let Some(vm) = vm {
-            py.allow_threads(move || {
+            py.detach(move || {
                 vm.shutdown();
             });
         }
@@ -1227,12 +1221,12 @@ fn run_mcp_stdio(
         forward_console: false,
         tcp_console: None,
     };
-    py.allow_threads(move || unkernel_rs::run_mcp_stdio(cfg))
+    py.detach(move || unkernel_rs::run_mcp_stdio(cfg))
         .map_err(to_py_err)
 }
 
 /// Live-RAM kernel checkpoint captured via `wasm_snapshot_point` and restored via `kw_resume`.
-#[pyclass(name = "RamSnapshot")]
+#[pyclass(name = "RamSnapshot", from_py_object)]
 #[derive(Clone)]
 pub struct PyRamSnapshot {
     inner: RsRamSnapshot,
@@ -1252,13 +1246,13 @@ impl PyRamSnapshot {
 
     fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
         let snap = self.inner.clone();
-        py.allow_threads(move || snap.save(path)).map_err(to_py_err)
+        py.detach(move || snap.save(path)).map_err(to_py_err)
     }
 
     #[staticmethod]
     fn load(py: Python<'_>, path: String) -> PyResult<Self> {
         let inner = py
-            .allow_threads(move || RsRamSnapshot::load(path))
+            .detach(move || RsRamSnapshot::load(path))
             .map_err(to_py_err)?;
         Ok(Self { inner })
     }
@@ -1267,10 +1261,10 @@ impl PyRamSnapshot {
     fn restore(&self, py: Python<'_>) -> PyResult<PyVm> {
         let snap = self.inner.clone();
         let vm = py
-            .allow_threads(move || snap.restore(None, None))
+            .detach(move || snap.restore(None, None))
             .map_err(to_py_err)?;
         Ok(PyVm {
-            inner: Mutex::new(Some(vm)),
+            inner: Mutex::new(Some(Arc::new(vm))),
         })
     }
 
@@ -1299,7 +1293,7 @@ impl PyVsockStream {
         timeout_ms: Option<u64>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let dl = timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
-        let data = py.allow_threads(|| {
+        let data = py.detach(|| {
             let guard = self.inner.lock().unwrap();
             let s = guard
                 .as_ref()
@@ -1317,7 +1311,7 @@ impl PyVsockStream {
         let dl = timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
         let owned = data.to_vec();
         let len = owned.len();
-        py.allow_threads(|| {
+        py.detach(|| {
             let guard = self.inner.lock().unwrap();
             let s = guard
                 .as_ref()
