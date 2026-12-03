@@ -69,6 +69,8 @@ const REQ_SEGS: usize = 32;
 const IRQ_CONSOLE_BIT: u32 = 1 << 1;
 const IRQ_NET_BIT: u32 = 1 << 2;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
+const IRQ_SNAPSHOT_BIT: u32 = 1 << 8;
+const IRQ_DROP_CACHES_BIT: u32 = 1 << 11;
 
 /// Specification for mounting a host directory into the guest via 9P2000.L over vsock.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -165,6 +167,9 @@ pub struct VmConfig {
     pub sandbox: bool,
     pub require_sandbox: bool,
     pub forward_console: bool,
+    /// Optional TCP bind address (e.g. `"127.0.0.1:2323"`) bridging raw guest console stdin/stdout
+    /// so external terminals can attach via `socat -,raw,echo=0 TCP:127.0.0.1:2323`.
+    pub tcp_console: Option<String>,
 }
 
 impl Default for VmConfig {
@@ -194,6 +199,7 @@ impl Default for VmConfig {
             sandbox: false,
             require_sandbox: false,
             forward_console: false,
+            tcp_console: None,
         }
     }
 }
@@ -335,6 +341,143 @@ impl VmSnapshot {
     }
 }
 
+const RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM1\0";
+
+#[derive(Serialize, serde::Deserialize)]
+struct PortableRamHeader {
+    kernel_version: String,
+    memory_bytes: usize,
+    monotonic_ns: u64,
+    vsock_init: Option<(u32, u32)>,
+    distro: Option<String>,
+    distro_file: Option<PathBuf>,
+    bundle_file: Option<PathBuf>,
+    run_meta: Vec<(u64, usize)>,
+}
+
+/// Full live-RAM kernel checkpoint captured via `unkernel`'s cooperative `wasm_snapshot_point`
+/// ABI and restored directly via `kw_resume` (skipping Linux kernel boot and `/init`).
+///
+/// Preserves guest `tmpfs`, `/tmp/*`, installed packages in RAM, running processes, and monotonic
+/// clock. Non-free 4 KiB pages are stored in compact contiguous runs (~3–5 MiB compressed).
+#[derive(Clone)]
+pub struct RamSnapshot {
+    base_config: VmConfig,
+    pub memory_bytes: usize,
+    pub monotonic_ns: u64,
+    pub vsock_init: Option<(u32, u32)>,
+    pub pages: Vec<(u64, Vec<u8>)>,
+}
+
+impl std::fmt::Debug for RamSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RamSnapshot")
+            .field("memory_bytes", &self.memory_bytes)
+            .field("saved_bytes", &self.saved_bytes())
+            .field("page_runs", &self.pages.len())
+            .field("monotonic_ns", &self.monotonic_ns)
+            .finish()
+    }
+}
+
+impl RamSnapshot {
+    /// Total uncompressed bytes stored across non-free 4 KiB page runs.
+    pub fn saved_bytes(&self) -> usize {
+        self.pages.iter().map(|(_, b)| b.len()).sum()
+    }
+
+    /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
+    pub fn restore(&self, net: Option<NetConfig>, monitor: Option<MonitorConfig>) -> Result<Vm> {
+        Vm::restore_ram_snapshot(self, net, monitor)
+    }
+
+    /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let header = PortableRamHeader {
+            kernel_version: self.base_config.unkernel_version.clone(),
+            memory_bytes: self.memory_bytes,
+            monotonic_ns: self.monotonic_ns,
+            vsock_init: self.vsock_init,
+            distro: self.base_config.distro.clone(),
+            distro_file: self.base_config.distro_file.clone(),
+            bundle_file: self.base_config.bundle_file.clone(),
+            run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
+        };
+        let header_bytes = serde_json::to_vec(&header)?;
+        let f = std::fs::File::create(path)
+            .with_context(|| format!("create RAM snapshot file {}", path.display()))?;
+        let mut gz = GzEncoder::new(std::io::BufWriter::new(f), Compression::fast());
+        gz.write_all(RAM_SNAPSHOT_MAGIC)?;
+        gz.write_all(&(header_bytes.len() as u32).to_le_bytes())?;
+        gz.write_all(&header_bytes)?;
+        for (_, data) in &self.pages {
+            gz.write_all(data)?;
+        }
+        gz.finish()?.flush()?;
+        Ok(())
+    }
+
+    /// Load a portable `.ukram` live-RAM checkpoint previously written by [`RamSnapshot::save`].
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let path = path.as_ref();
+        let f = std::fs::File::open(path)
+            .with_context(|| format!("open RAM snapshot file {}", path.display()))?;
+        let mut gz = GzDecoder::new(std::io::BufReader::new(f));
+        let mut magic = [0u8; 6];
+        gz.read_exact(&mut magic)?;
+        if &magic != RAM_SNAPSHOT_MAGIC {
+            bail!(
+                "invalid RAM snapshot file {} (bad magic header)",
+                path.display()
+            );
+        }
+        let mut len_buf = [0u8; 4];
+        gz.read_exact(&mut len_buf)?;
+        let header_len = u32::from_le_bytes(len_buf) as usize;
+        let mut header_bytes = vec![0u8; header_len];
+        gz.read_exact(&mut header_bytes)?;
+        let header: PortableRamHeader = serde_json::from_slice(&header_bytes)?;
+
+        let mut pages = Vec::with_capacity(header.run_meta.len());
+        for (off, len) in header.run_meta {
+            if (off as usize).saturating_add(len) > header.memory_bytes {
+                bail!("corrupt RAM snapshot: page run out of bounds");
+            }
+            let mut buf = vec![0u8; len];
+            gz.read_exact(&mut buf)?;
+            pages.push((off, buf));
+        }
+
+        let base_config = VmConfig {
+            memory_mib: (header.memory_bytes / (1024 * 1024)) as u32,
+            distro: header.distro,
+            distro_file: header.distro_file,
+            bundle_file: header.bundle_file,
+            unkernel_version: header.kernel_version,
+            ..VmConfig::default()
+        };
+        Ok(Self {
+            base_config,
+            memory_bytes: header.memory_bytes,
+            monotonic_ns: header.monotonic_ns,
+            vsock_init: header.vsock_init,
+            pages,
+        })
+    }
+}
+
 /// Boot and load timing telemetry.
 #[derive(Debug, Clone, Serialize)]
 pub struct BootTimings {
@@ -434,6 +577,12 @@ struct OpenFile {
     pos: usize,
 }
 
+struct CapturedRam {
+    memory_bytes: usize,
+    monotonic_ns: u64,
+    pages: Vec<(u64, Vec<u8>)>,
+}
+
 struct VmState {
     engine: Engine,
     module: Module,
@@ -441,13 +590,16 @@ struct VmState {
     memory: SharedMemory,
     memory_bytes: usize,
     boot_instant: Instant,
+    monotonic_base_ns: u64,
     args: Vec<Vec<u8>>,
     initrd: Arc<Vec<u8>>,
     disks: Vec<BlockDevice>,
     forward_console: bool,
+    console_clients: Mutex<Vec<std::net::TcpStream>>,
     time_warp: bool,
     virtual_offset_ns: AtomicU64,
     vm_deadline: Option<Instant>,
+    pending_snapshot: Mutex<Option<mpsc::SyncSender<Result<CapturedRam>>>>,
 
     // Exported linear-memory address of `wasm_host_irqs` (0 until boot instance attaches)
     irq_addr: AtomicUsize,
@@ -541,7 +693,9 @@ impl VmState {
     fn monotonic_ns(&self) -> u64 {
         let paused = self.pause.paused_ns();
         let warp = self.virtual_offset_ns.load(Ordering::Relaxed);
-        let raw = (self.boot_instant.elapsed().as_nanos() as u64)
+        let raw = self
+            .monotonic_base_ns
+            .saturating_add(self.boot_instant.elapsed().as_nanos() as u64)
             .saturating_sub(paused)
             .saturating_add(warp);
         let prev = self.last_monotonic_ns.fetch_max(raw, Ordering::Relaxed);
@@ -572,6 +726,31 @@ impl VmState {
         // Hold wake_mu briefly so poll_oneoff never misses a wakeup
         let _g = self.wake_mu.lock().unwrap();
         self.wake_cv.notify_all();
+    }
+
+    fn clear_irqs(&self) {
+        let addr = self.irq_addr.load(Ordering::Acquire);
+        if addr == 0 {
+            return;
+        }
+        let data = self.memory.data();
+        if addr + 4 <= data.len() && (addr & 3) == 0 {
+            unsafe {
+                let ptr = data[addr].get() as *mut u32;
+                AtomicU32::from_ptr(ptr).store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn push_console_input(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        {
+            let mut q = self.wake_mu.lock().unwrap();
+            q.extend(bytes.iter().copied());
+        }
+        self.set_irq_bits(IRQ_CONSOLE_BIT);
     }
 
     fn pending_irqs(&self) -> u32 {
@@ -753,7 +932,78 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "unkernel",
         "wasm_snapshot_point",
-        |_: i32, _: i64, _: i64, _: i64| -> i32 { 0 },
+        |caller: Caller<'_, TaskStore>,
+         result: i32,
+         blocker: i64,
+         free_map: i64,
+         free_bits: i64|
+         -> i32 {
+            let vm = &caller.data().vm;
+            let tx = vm.pending_snapshot.lock().unwrap().take();
+            let Some(tx) = tx else {
+                return 0;
+            };
+            if result != 0 {
+                let mut blocker_name = String::new();
+                if blocker != 0 {
+                    let mut buf = [0u8; 64];
+                    vm.mem_read(blocker as usize, &mut buf);
+                    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    blocker_name = String::from_utf8_lossy(&buf[..nul]).into_owned();
+                }
+                let _ = tx.send(Err(format_err!(
+                    "snapshot park failed (errno={}, blocker={blocker_name:?})",
+                    -result
+                )));
+                return 0;
+            }
+
+            const PAGE_SIZE: usize = 4096;
+            let total_pages = vm.memory_bytes / PAGE_SIZE;
+            let bits = (free_bits.max(0) as usize).min(total_pages);
+            let mut bitmap = vec![0u8; bits.div_ceil(8)];
+            if !bitmap.is_empty() && free_map > 0 {
+                vm.mem_read(free_map as usize, &mut bitmap);
+            }
+
+            let is_free = |p: usize| -> bool {
+                if p < bits {
+                    (bitmap[p / 8] & (1u8 << (p % 8))) != 0
+                } else {
+                    false
+                }
+            };
+
+            let mut pages: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut run_start: Option<usize> = None;
+            for p in 0..total_pages {
+                if is_free(p) {
+                    if let Some(s) = run_start.take() {
+                        let off = s * PAGE_SIZE;
+                        let len = (p - s) * PAGE_SIZE;
+                        let mut data = vec![0u8; len];
+                        vm.mem_read(off, &mut data);
+                        pages.push((off as u64, data));
+                    }
+                } else if run_start.is_none() {
+                    run_start = Some(p);
+                }
+            }
+            if let Some(s) = run_start {
+                let off = s * PAGE_SIZE;
+                let len = (total_pages - s) * PAGE_SIZE;
+                let mut data = vec![0u8; len];
+                vm.mem_read(off, &mut data);
+                pages.push((off as u64, data));
+            }
+
+            let _ = tx.send(Ok(CapturedRam {
+                memory_bytes: vm.memory_bytes,
+                monotonic_ns: vm.monotonic_ns(),
+                pages,
+            }));
+            0
+        },
     )?;
     linker.func_wrap(
         "unkernel",
@@ -1282,12 +1532,19 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 if len == 0 {
                     continue;
                 }
-                if vm.forward_console {
+                let has_tcp_console = !vm.console_clients.lock().unwrap().is_empty();
+                if vm.forward_console || has_tcp_console {
                     chunk.resize(len, 0);
                     vm.mem_read(ptr, &mut chunk);
-                    let mut err = std::io::stderr().lock();
-                    let _ = err.write_all(&chunk);
-                    let _ = err.flush();
+                    if vm.forward_console {
+                        let mut err = std::io::stderr().lock();
+                        let _ = err.write_all(&chunk);
+                        let _ = err.flush();
+                    }
+                    if has_tcp_console {
+                        let mut clients = vm.console_clients.lock().unwrap();
+                        clients.retain_mut(|stream| stream.write_all(&chunk).is_ok());
+                    }
                 }
                 total += len as u32;
             }
@@ -1799,7 +2056,28 @@ pub struct Vm {
 impl Vm {
     /// Boot an air-gapped Linux VM with the given [`VmConfig`], waiting until `kwtty` is ready
     /// and mounting any configured host directories over 9P2000.L.
-    pub fn boot(mut cfg: VmConfig) -> Result<Self> {
+    pub fn boot(cfg: VmConfig) -> Result<Self> {
+        Self::boot_internal(cfg, None)
+    }
+
+    /// Restore a live Linux VM from a [`RamSnapshot`] via `kw_resume`, skipping Linux kernel boot
+    /// and `/init` while preserving `tmpfs`, `/tmp/*`, installed packages in RAM, and running tasks.
+    pub fn restore_ram_snapshot(
+        snap: &RamSnapshot,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<Self> {
+        let mut cfg = snap.base_config.clone();
+        if let Some(n) = net {
+            cfg.net = n;
+        }
+        if let Some(m) = monitor {
+            cfg.monitor = m;
+        }
+        Self::boot_internal(cfg, Some(snap))
+    }
+
+    fn boot_internal(mut cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
         let t_total = Instant::now();
         if cfg.memory_mib < 48 || cfg.memory_mib > 2048 {
             bail!(
@@ -1922,6 +2200,14 @@ impl Vm {
 
         let pages = cfg.memory_mib * 16; // 64 KiB Wasm pages
         let memory_bytes = (pages as usize) * 65536;
+        if let Some(snap) = ram_restore
+            && snap.memory_bytes != memory_bytes
+        {
+            bail!(
+                "RAM snapshot memory size ({} bytes) does not match VM config ({memory_bytes} bytes)",
+                snap.memory_bytes
+            );
+        }
         let memory = SharedMemory::new(&engine, MemoryType::shared(pages, pages))?;
 
         let pause = PauseController::new(engine.clone());
@@ -1937,6 +2223,7 @@ impl Vm {
             memory,
             memory_bytes,
             boot_instant: Instant::now(),
+            monotonic_base_ns: ram_restore.map(|s| s.monotonic_ns).unwrap_or(0),
             args: vec![
                 b"vmlinux\0".to_vec(),
                 format!("{}\0", artifacts.cmdline).into_bytes(),
@@ -1944,9 +2231,11 @@ impl Vm {
             initrd: artifacts.initrd,
             disks,
             forward_console: cfg.forward_console,
+            console_clients: Mutex::new(Vec::new()),
             time_warp: cfg.time_warp,
             virtual_offset_ns: AtomicU64::new(0),
             vm_deadline,
+            pending_snapshot: Mutex::new(None),
             irq_addr: AtomicUsize::new(0),
             resumers: Mutex::new(HashMap::new()),
             switches: AtomicI32::new(0),
@@ -1959,12 +2248,69 @@ impl Vm {
             pause,
             monitor: monitor.clone(),
             vmi: vmi.clone(),
-            last_monotonic_ns: AtomicU64::new(0),
+            last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
             active_kthreads: AtomicUsize::new(0),
             exited: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
         });
+
+        // Restore non-free 4 KiB page runs into SharedMemory before starting kw_resume
+        if let Some(snap) = ram_restore {
+            for (off, data) in &snap.pages {
+                state.mem_write(*off as usize, data);
+            }
+        }
+
+        // Optional TCP console bridge (`--tcp-console 127.0.0.1:2323`)
+        if let Some(bind_addr) = &cfg.tcp_console {
+            let listener = std::net::TcpListener::bind(bind_addr)
+                .with_context(|| format!("bind tcp_console on {bind_addr}"))?;
+            listener.set_nonblocking(true)?;
+            let st_con = Arc::downgrade(&state);
+            std::thread::Builder::new()
+                .name("unkernel-tcp-console".into())
+                .spawn(move || {
+                    use std::io::Read;
+                    while let Some(st) = st_con.upgrade() {
+                        if st.exited.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                if let Ok(writer) = stream.try_clone() {
+                                    st.console_clients.lock().unwrap().push(writer);
+                                }
+                                let st_rx = Arc::downgrade(&st);
+                                std::thread::Builder::new()
+                                    .name("unkernel-tcp-console-rx".into())
+                                    .spawn(move || {
+                                        let mut buf = [0u8; 1024];
+                                        while let Ok(n) = stream.read(&mut buf) {
+                                            if n == 0 {
+                                                break;
+                                            }
+                                            let Some(st_live) = st_rx.upgrade() else {
+                                                break;
+                                            };
+                                            if st_live.exited.load(Ordering::SeqCst) {
+                                                break;
+                                            }
+                                            st_live.push_console_input(&buf[..n]);
+                                        }
+                                    })
+                                    .ok();
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
 
         // Use Weak<VmState> inside vsock/net IRQ callbacks to avoid Arc reference cycles
         // that would otherwise pin the entire SharedMemory allocation after Vm::drop().
@@ -1974,6 +2320,11 @@ impl Vm {
                 st.set_irq_bits(IRQ_VSOCK_BIT);
             }
         }));
+        if let Some(snap) = ram_restore
+            && let Some((cid, rx_max)) = snap.vsock_init
+        {
+            vsock.driver_init(cid, rx_max);
+        }
         *state.vsock.lock().unwrap() = Some(vsock.clone());
 
         let mitm_ca = if cfg.net.mitm_tls || cfg.net.sinkhole {
@@ -2079,6 +2430,13 @@ impl Vm {
                 .ok();
         }
 
+        let is_ram_restore = ram_restore.is_some();
+        let entry_name = if is_ram_restore {
+            "kw_resume"
+        } else {
+            "_start"
+        };
+        let (init_tx, init_rx) = mpsc::sync_channel::<()>(1);
         let t_boot = Instant::now();
         let st_boot = state.clone();
         let boot_thread = std::thread::Builder::new()
@@ -2086,7 +2444,11 @@ impl Vm {
             .stack_size(4 * 1024 * 1024)
             .spawn(move || match instantiate_for_task(&st_boot) {
                 Ok((mut store, instance, _)) => {
-                    match instance.get_typed_func::<(), ()>(&mut store, "_start") {
+                    if is_ram_restore {
+                        st_boot.clear_irqs();
+                    }
+                    let _ = init_tx.send(());
+                    match instance.get_typed_func::<(), ()>(&mut store, entry_name) {
                         Ok(start_fn) => {
                             if let Err(e) = start_fn.call(&mut store, ()) {
                                 let msg = format!("{e:#}");
@@ -2101,29 +2463,38 @@ impl Vm {
                             }
                         }
                         Err(e) => {
-                            eprintln!("[unkernel-rs] missing _start: {e:#}");
+                            eprintln!("[unkernel-rs] missing {entry_name}: {e:#}");
                             st_boot.trigger_exit(254);
                         }
                     }
                 }
                 Err(e) => {
+                    let _ = init_tx.send(());
                     eprintln!("[unkernel-rs] boot instantiate failed: {e:#}");
                     st_boot.trigger_exit(254);
                 }
             })
             .context("spawn boot thread")?;
 
-        // Wait for guest kwtty readiness by running `true`
-        let mut ready_probe = ExecOptions::new("true", Vec::<String>::new());
-        ready_probe.timeout_ms = Some(
-            cfg.vm_timeout
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(30_000),
-        );
-        let probe_res = exec_subprocess(&vsock, &ready_probe);
-        if let Err(e) = probe_res {
-            state.trigger_exit(1);
-            return Err(e.context("guest failed to reach kwtty readiness"));
+        // Wait until the boot instance has attached `irq_addr` (and cleared stale IRQs on restore)
+        // before sending the first vsock probe so `clear_irqs()` can never race with `IRQ_VSOCK_BIT`.
+        let _ = init_rx.recv_timeout(Duration::from_secs(5));
+
+        // Wait for guest kwtty readiness by running `true` (skip for non-Linux kernels like FreeBSD
+        // that boot directly to serial/TCP console without kwbox/kwtty).
+        let is_freebsd = cfg.distro.as_deref() == Some("freebsd");
+        if !is_freebsd {
+            let mut ready_probe = ExecOptions::new("true", Vec::<String>::new());
+            ready_probe.timeout_ms = Some(
+                cfg.vm_timeout
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(30_000),
+            );
+            let probe_res = exec_subprocess(&vsock, &ready_probe);
+            if let Err(e) = probe_res {
+                state.trigger_exit(1);
+                return Err(e.context("guest failed to reach kwtty readiness"));
+            }
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
 
@@ -2260,6 +2631,85 @@ impl Vm {
             None,
             15_000,
         )
+    }
+
+    /// Capture a full live-RAM kernel checkpoint via `unkernel`'s cooperative `wasm_snapshot_point`
+    /// ABI (`IRQ_SNAPSHOT_BIT | IRQ_DROP_CACHES_BIT`).
+    ///
+    /// Preserves guest `tmpfs`, `/tmp/*`, installed packages in RAM, running processes, and
+    /// monotonic clock. Only non-free 4 KiB pages are copied (~3–5 MiB compressed).
+    pub fn ram_snapshot(&self) -> Result<RamSnapshot> {
+        if self.state.exited.load(Ordering::SeqCst) {
+            bail!("cannot take RAM snapshot: VM has already exited");
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last_err = format_err!("timed out waiting for kernel wasm_snapshot_point");
+        while Instant::now() < deadline {
+            if self.state.exited.load(Ordering::SeqCst) {
+                bail!("VM exited while taking RAM snapshot");
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            {
+                let mut slot = self.state.pending_snapshot.lock().unwrap();
+                if slot.is_some() {
+                    bail!("another RAM snapshot is already in progress");
+                }
+                *slot = Some(tx);
+            }
+            self.state
+                .set_irq_bits(IRQ_SNAPSHOT_BIT | IRQ_DROP_CACHES_BIT);
+
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(5));
+            match rx.recv_timeout(wait) {
+                Ok(Ok(captured)) => {
+                    return Ok(RamSnapshot {
+                        base_config: self.boot_config.clone(),
+                        memory_bytes: captured.memory_bytes,
+                        monotonic_ns: captured.monotonic_ns,
+                        vsock_init: self.vsock.driver_params(),
+                        pages: captured.pages,
+                    });
+                }
+                Ok(Err(e)) => {
+                    last_err = e;
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+                Err(_) => {
+                    self.state.pending_snapshot.lock().unwrap().take();
+                    last_err = format_err!("timed out waiting for kernel wasm_snapshot_point");
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Connect directly to a TCP port listening on guest `127.0.0.1:guest_port` through `kwtty`
+    /// over `vsock` — works even when the VM is completely air-gapped (`--net` off).
+    pub fn connect_guest_tcp(
+        &self,
+        guest_port: u16,
+        timeout: Duration,
+    ) -> Result<crate::vsock::VsockStream> {
+        crate::kwtty::connect_guest_tcp(&self.vsock, guest_port, timeout)
+    }
+
+    /// Open a raw host→guest `vsock` stream to `guest_port` (CID 3).
+    pub fn vsock_connect(
+        &self,
+        guest_port: u32,
+        timeout: Duration,
+    ) -> Result<crate::vsock::VsockStream> {
+        self.vsock
+            .connect(guest_port, timeout)
+            .map_err(|e| format_err!("vsock connect(port={guest_port}): {e}"))
+    }
+
+    /// Listen on host `vsock` `port` (CID 2) for incoming connections from guest programs
+    /// (e.g. `kwbox vsock connect <port>`).
+    pub fn vsock_listen(&self, port: u32) -> crate::vsock::VsockListener {
+        crate::vsock::VsockListener::bind(&self.vsock, port)
     }
 
     /// Capture a forkable Tier-A [`VmSnapshot`] of the persistent ext4 data disk (if attached)
@@ -2507,6 +2957,7 @@ impl Vm {
         }
         self.state.open_files.lock().unwrap().clear();
         self.state.resumers.lock().unwrap().clear();
+        self.state.console_clients.lock().unwrap().clear();
         for d in &self.state.disks {
             let _ = d.flush();
         }

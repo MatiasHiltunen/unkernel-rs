@@ -2139,3 +2139,176 @@ fn vm_pool_acquires_warm_branch_in_under_50ms() {
     assert_eq!(r1.stdout_lossy().trim(), "pool-branch-1");
     assert_eq!(r2.stdout_lossy().trim(), "pool-branch-2");
 }
+
+#[test]
+fn ram_snapshot_and_kw_resume_restores_tmpfs_state_and_file_roundtrip() {
+    let vm = Vm::boot(test_vm_config()).expect("boot VM for live RAM snapshot");
+    let w = vm
+        .exec(&ExecOptions::shell("echo live-ram-42 > /tmp/ram_state.txt"))
+        .expect("write tmpfs file");
+    assert_eq!(w.exit_code, Some(0));
+
+    let t_snap = std::time::Instant::now();
+    let snap = vm.ram_snapshot().expect("capture live RAM snapshot");
+    let snap_ms = t_snap.elapsed().as_millis();
+    assert!(
+        snap.saved_bytes() > 0 && snap.saved_bytes() < snap.memory_bytes,
+        "expected sparse non-free RAM pages ({} / {} bytes)",
+        snap.saved_bytes(),
+        snap.memory_bytes
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unkernel-ram-snap-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let snap_path = tmp_dir.join("state.ukram");
+    snap.save(&snap_path).expect("save .ukram");
+    let file_size = std::fs::metadata(&snap_path).unwrap().len();
+    vm.shutdown();
+
+    let loaded = unkernel_rs::RamSnapshot::load(&snap_path).expect("load .ukram");
+    let t_res = std::time::Instant::now();
+    let restored = loaded
+        .restore(None, None)
+        .expect("restore VM via kw_resume");
+    let restore_ms = t_res.elapsed().as_millis();
+    let r = restored
+        .exec(&ExecOptions::shell("cat /tmp/ram_state.txt"))
+        .expect("exec on kw_resume restored VM");
+    restored.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    eprintln!(
+        "[ram_snapshot] snap={}ms, file={} KiB, saved={} MiB / {} MiB, kw_resume={}ms",
+        snap_ms,
+        file_size / 1024,
+        snap.saved_bytes() / (1024 * 1024),
+        snap.memory_bytes / (1024 * 1024),
+        restore_ms
+    );
+    assert_eq!(r.exit_code, Some(0));
+    assert_eq!(r.stdout_lossy().trim(), "live-ram-42");
+}
+
+#[test]
+fn airgapped_kwtty_connect_guest_tcp_reaches_guest_http_without_net() {
+    use std::io::Write;
+    let cfg = test_vm_config(); // completely air-gapped (net.enabled = false)
+    assert!(!cfg.net.enabled);
+    let vm = Vm::boot(cfg).expect("boot air-gapped VM");
+
+    // Start a one-shot HTTP responder on guest loopback 127.0.0.1:8080
+    let mut srv_cmd = ExecOptions::shell(
+        "(printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 14\\r\\n\\r\\nAIRGAP_TCP_OK\\n' | nc -l -p 8080 >/dev/null 2>&1) & sleep 0.2",
+    );
+    srv_cmd.user = Some("root".to_string());
+    let sres = vm.exec(&srv_cmd).expect("start guest loopback nc server");
+    assert_eq!(sres.exit_code, Some(0));
+
+    let mut stream = vm
+        .connect_guest_tcp(8080, Duration::from_secs(5))
+        .expect("connect to guest 127.0.0.1:8080 over kwtty vsock");
+    stream
+        .write_all(b"GET / HTTP/1.0\r\n\r\n")
+        .expect("write HTTP request");
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 256];
+    let dl = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < dl {
+        match stream.read_deadline(&mut buf, Some(dl)) {
+            Ok(0) => break,
+            Ok(n) => {
+                resp.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&resp).contains("AIRGAP_TCP_OK") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    stream.close();
+    vm.shutdown();
+
+    let text = String::from_utf8_lossy(&resp);
+    assert!(
+        text.contains("AIRGAP_TCP_OK"),
+        "expected AIRGAP_TCP_OK over network-less kwtty connect, got: {text:?}"
+    );
+}
+
+#[test]
+fn vsock_listen_accepts_guest_connection() {
+    let vm = Vm::boot(test_vm_config()).expect("boot VM for vsock_listen");
+    let listener = vm.vsock_listen(5050);
+
+    let mut cmd = ExecOptions::shell("printf 'HELLO_VSOCK' | kwbox vsock connect 5050");
+    cmd.timeout_ms = Some(5_000);
+    let handle = std::thread::spawn(move || {
+        let stream = listener
+            .accept(Duration::from_secs(5))
+            .expect("accept guest vsock connection on port 5050");
+        let mut buf = [0u8; 64];
+        let n = stream
+            .read_deadline(
+                &mut buf,
+                Some(std::time::Instant::now() + Duration::from_secs(3)),
+            )
+            .expect("read guest vsock payload");
+        stream.close();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    });
+
+    let res = vm.exec(&cmd).expect("run kwbox vsock connect");
+    let payload = handle.join().expect("join vsock listener thread");
+    vm.shutdown();
+
+    assert_eq!(res.exit_code, Some(0), "stderr={}", res.stderr_lossy());
+    assert_eq!(payload, "HELLO_VSOCK");
+}
+
+#[test]
+fn tcp_console_bridges_guest_console_io() {
+    use std::io::Read;
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut cfg = test_vm_config();
+    cfg.tcp_console = Some(format!("127.0.0.1:{port}"));
+    let vm = Vm::boot(cfg).expect("boot VM with tcp_console");
+
+    let mut client =
+        std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect to tcp_console");
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    // Give the accept loop a brief moment to register the writer
+    std::thread::sleep(Duration::from_millis(80));
+
+    let mut cmd = ExecOptions::shell("echo TCP_CON_OK > /dev/console");
+    cmd.user = Some("root".to_string());
+    let res = vm.exec(&cmd).expect("write to /dev/console");
+    assert_eq!(res.exit_code, Some(0));
+
+    let mut buf = [0u8; 512];
+    let mut got = String::new();
+    let dl = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < dl && !got.contains("TCP_CON_OK") {
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
+            Err(_) => break,
+        }
+    }
+    drop(client);
+    vm.shutdown();
+
+    assert!(
+        got.contains("TCP_CON_OK"),
+        "expected TCP_CON_OK on tcp_console, got: {got:?}"
+    );
+}

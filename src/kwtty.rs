@@ -24,6 +24,9 @@ const FRAME_SIGNAL: u8 = 6;
 const FRAME_STDIN_EOF: u8 = 7;
 const FRAME_STDERR: u8 = 8;
 
+const OPT_CONNECT: u8 = 134;
+const FEATURE_CONNECT: u32 = 2;
+
 /// Options for executing a command inside the guest Linux VM via `kwtty`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecOptions {
@@ -236,6 +239,71 @@ fn read_opened(stream: &VsockStream, deadline: Option<Instant>) -> Result<u32> {
             _ => {
                 if ftype == FRAME_DATA || ftype == FRAME_EXIT || (flags & 1) != 0 {
                     bail!("kwtty unexpected frame {ftype} before OPENED");
+                }
+            }
+        }
+    }
+}
+
+/// Connect directly to a TCP port listening on the guest's loopback (`127.0.0.1:guest_port`)
+/// through `kwtty` over `vsock` — requires **zero** guest networking (`--net` can stay off).
+///
+/// Once the handshake completes, the returned [`VsockStream`] carries the guest TCP stream
+/// byte-for-byte (supports `std::io::Read` and `std::io::Write`).
+pub fn connect_guest_tcp(
+    vsock: &Arc<VsockHost>,
+    guest_port: u16,
+    timeout: Duration,
+) -> Result<VsockStream> {
+    if guest_port == 0 {
+        bail!("kwtty connect_guest_tcp: guest_port must be 1..=65535");
+    }
+    let deadline = Instant::now() + timeout;
+    let stream = connect_kwtty_retry(vsock, deadline)?;
+
+    let mut payload = Vec::with_capacity(16);
+    payload.extend_from_slice(&TTY_VERSION.to_le_bytes());
+    payload.extend_from_slice(&0u16.to_le_bytes()); // rows
+    payload.extend_from_slice(&0u16.to_le_bytes()); // cols
+    payload.extend_from_slice(&0u16.to_le_bytes()); // xpixel
+    payload.extend_from_slice(&0u16.to_le_bytes()); // ypixel
+    push_opt(&mut payload, OPT_CONNECT, &guest_port.to_le_bytes())?;
+
+    let frame = encode_frame(FRAME_OPEN, 0, &payload)?;
+    stream
+        .write_all_deadline(&frame, Some(deadline))
+        .map_err(|e| format_err!("kwtty connect send OPEN failed: {e}"))?;
+
+    loop {
+        let (ftype, flags, reply) = read_frame(&stream, Some(deadline))
+            .map_err(|e| format_err!("kwtty connect failed reading OPENED: {e}"))?;
+        match ftype {
+            FRAME_OPEN => {
+                if reply.len() < OPENED_SIZE {
+                    stream.close();
+                    bail!("kwtty short OPENED frame ({} bytes)", reply.len());
+                }
+                let ver = u16::from_le_bytes([reply[0], reply[1]]);
+                let features = u32::from_le_bytes([reply[2], reply[3], reply[4], reply[5]]);
+                if ver != TTY_VERSION || (features & FEATURE_CONNECT) == 0 {
+                    stream.close();
+                    bail!(
+                        "kwtty guest does not support O_CONNECT (ver={ver}, features={features:#x})"
+                    );
+                }
+                return Ok(stream);
+            }
+            FRAME_ERROR => {
+                stream.close();
+                bail!(
+                    "kwtty connect(127.0.0.1:{guest_port}): {}",
+                    String::from_utf8_lossy(&reply)
+                );
+            }
+            _ => {
+                if ftype == FRAME_DATA || ftype == FRAME_EXIT || (flags & 1) != 0 {
+                    stream.close();
+                    bail!("kwtty unexpected frame {ftype} before connect OPENED");
                 }
             }
         }

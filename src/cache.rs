@@ -364,6 +364,110 @@ pub fn resolve_distro_path(
     Ok(Some(dest))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct FreebsdBuildJson {
+    files: FreebsdBuildFiles,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FreebsdBuildFiles {
+    kernel: String,
+    root: String,
+}
+
+fn prepare_freebsd_artifacts(
+    engine: &Engine,
+    cache_root: &Path,
+    offline: bool,
+    epoch_enabled: bool,
+    rebuild_cache: bool,
+) -> Result<ResolvedArtifacts> {
+    const FREEBSD_BASE: &str = "https://freebsd.deglitch.com/";
+    let fb_dir = cache_root.join("freebsd");
+    fs::create_dir_all(&fb_dir).with_context(|| format!("mkdir {}", fb_dir.display()))?;
+    let kernel_path = fb_dir.join("freebsd.wasm");
+    let root_path = fb_dir.join("freebsd-minimal.uzip");
+
+    if !kernel_path.exists() || !root_path.exists() {
+        if offline {
+            bail!(
+                "FreeBSD artifacts not cached at {} and --offline is set",
+                fb_dir.display()
+            );
+        }
+        let resp = ureq::get(&format!("{FREEBSD_BASE}build.json"))
+            .set("User-Agent", "unkernel-rs")
+            .call()
+            .context("fetch freebsd.deglitch.com/build.json")?;
+        let build: FreebsdBuildJson = serde_json::from_reader(resp.into_reader())
+            .context("parse freebsd.deglitch.com/build.json")?;
+        if !kernel_path.exists() {
+            download_to_file(
+                &[format!("{FREEBSD_BASE}{}", build.files.kernel)],
+                &kernel_path,
+                None,
+            )?;
+        }
+        if !root_path.exists() {
+            download_to_file(
+                &[format!("{FREEBSD_BASE}{}", build.files.root)],
+                &root_path,
+                None,
+            )?;
+        }
+    }
+
+    let t0 = Instant::now();
+    let kernel_sha = sha256_file(&kernel_path)?;
+    let cwasm_name = format!(
+        "freebsd-{}-wt48-mg1-{}-ep{}.cwasm",
+        &kernel_sha[..12],
+        std::env::consts::ARCH,
+        if epoch_enabled { 1 } else { 0 }
+    );
+    let cwasm_path = fb_dir.join(cwasm_name);
+    let (module, from_cwasm_cache) = if !rebuild_cache && cwasm_path.exists() {
+        match unsafe { Module::deserialize_file(engine, &cwasm_path) } {
+            Ok(m) => (m, true),
+            Err(_) => {
+                let raw = fs::read(&kernel_path)?;
+                let patched = crate::kwpatch::ensure_mutable_globals_exported(&raw)?;
+                let m = Module::new(engine, &patched)?;
+                if let Ok(serialized) = m.serialize() {
+                    let tmp = cwasm_path.with_extension("tmp");
+                    if fs::write(&tmp, serialized).is_ok() {
+                        let _ = replace_file(&tmp, &cwasm_path);
+                    }
+                }
+                (m, false)
+            }
+        }
+    } else {
+        let raw = fs::read(&kernel_path)?;
+        let patched = crate::kwpatch::ensure_mutable_globals_exported(&raw)?;
+        let m = Module::new(engine, &patched)?;
+        if let Ok(serialized) = m.serialize() {
+            let tmp = cwasm_path.with_extension("tmp");
+            if fs::write(&tmp, serialized).is_ok() {
+                let _ = replace_file(&tmp, &cwasm_path);
+            }
+        }
+        (m, false)
+    };
+
+    Ok(ResolvedArtifacts {
+        module,
+        from_cwasm_cache,
+        load_ms: t0.elapsed().as_millis() as u64,
+        initrd: Vec::new(),
+        datadisk_template: Vec::new(),
+        cmdline: "vfs.root.mountfrom=ufs:/dev/kwblk0.uzip".to_string(),
+        distro_path: Some(root_path),
+        cache_dir: fb_dir,
+        cwasm_path,
+    })
+}
+
 /// Load (or unpack + Cranelift-compile + cache) the SMP Wasm module, initrd, cmdline, and distro.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_artifacts(
@@ -377,6 +481,16 @@ pub fn prepare_artifacts(
     epoch_enabled: bool,
     rebuild_cache: bool,
 ) -> Result<ResolvedArtifacts> {
+    if bundle_override.is_none() && distro_file_override.is_none() && distro_name == Some("freebsd")
+    {
+        return prepare_freebsd_artifacts(
+            engine,
+            cache_root,
+            offline,
+            epoch_enabled,
+            rebuild_cache,
+        );
+    }
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
 

@@ -163,6 +163,10 @@ struct CommonVmArgs {
     /// Freeze the entire guest Linux VM (epoch interruption + paused guest clock) while awaiting approval
     #[arg(long)]
     freeze_on_ask: bool,
+
+    /// Bind a host TCP port (e.g. 127.0.0.1:2323) forwarding raw guest console stdin/stdout
+    #[arg(long)]
+    tcp_console: Option<String>,
 }
 
 impl CommonVmArgs {
@@ -300,6 +304,7 @@ impl CommonVmArgs {
             sandbox: self.sandbox,
             require_sandbox: self.require_sandbox,
             forward_console: self.console,
+            tcp_console: self.tcp_console.clone(),
         })
     }
 }

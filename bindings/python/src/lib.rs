@@ -11,9 +11,9 @@ use std::time::Duration;
 use unkernel_rs::{
     ApprovalDecision, ApprovalRequest, AuditEvent, BootTimings as RsBootTimings,
     DEFAULT_UNKERNEL_VERSION, ExecOptions, ExecResult as RsExecResult, MonitorConfig, MountSpec,
-    NetConfig, PortForward, ProcInfo as RsProcInfo, Vm as RsVm, VmConfig, VmPool as RsVmPool,
-    VmSnapshot as RsVmSnapshot, WorkspaceDiff as RsWorkspaceDiff,
-    default_cache_dir as rs_default_cache_dir, open_audit_file,
+    NetConfig, PortForward, ProcInfo as RsProcInfo, RamSnapshot as RsRamSnapshot, Vm as RsVm,
+    VmConfig, VmPool as RsVmPool, VmSnapshot as RsVmSnapshot, VsockStream as RsVsockStream,
+    WorkspaceDiff as RsWorkspaceDiff, default_cache_dir as rs_default_cache_dir, open_audit_file,
 };
 
 fn to_py_err(e: impl std::fmt::Display) -> PyErr {
@@ -747,6 +747,7 @@ impl PyVm {
         sandbox=false,
         require_sandbox=false,
         forward_console=false,
+        tcp_console=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -787,6 +788,7 @@ impl PyVm {
         sandbox: bool,
         require_sandbox: bool,
         forward_console: bool,
+        tcp_console: Option<String>,
     ) -> PyResult<Self> {
         let mut parsed_mounts = Vec::new();
         if let Some(specs) = mounts {
@@ -848,6 +850,7 @@ impl PyVm {
             sandbox,
             require_sandbox,
             forward_console,
+            tcp_console,
         };
 
         let vm = py
@@ -952,6 +955,42 @@ impl PyVm {
     fn snapshot(&self, py: Python<'_>) -> PyResult<PyVmSnapshot> {
         let snap = py.allow_threads(|| self.with_vm(|vm| vm.snapshot().map_err(to_py_err)))?;
         Ok(PyVmSnapshot { inner: snap })
+    }
+
+    /// Capture a full live-RAM kernel checkpoint (`wasm_snapshot_point`) preserving `/tmp`,
+    /// `tmpfs`, installed packages in RAM, and running processes for fast `kw_resume` restore.
+    fn ram_snapshot(&self, py: Python<'_>) -> PyResult<PyRamSnapshot> {
+        let snap = py.allow_threads(|| self.with_vm(|vm| vm.ram_snapshot().map_err(to_py_err)))?;
+        Ok(PyRamSnapshot { inner: snap })
+    }
+
+    /// Connect directly to a guest loopback TCP port (`127.0.0.1:port`) through `kwtty` over
+    /// `vsock` — works even when the VM is completely air-gapped (`net=False`).
+    #[pyo3(signature = (port, *, timeout_ms=5000))]
+    fn connect_tcp(&self, py: Python<'_>, port: u16, timeout_ms: u64) -> PyResult<PyVsockStream> {
+        let stream = py.allow_threads(|| {
+            self.with_vm(|vm| {
+                vm.connect_guest_tcp(port, Duration::from_millis(timeout_ms))
+                    .map_err(to_py_err)
+            })
+        })?;
+        Ok(PyVsockStream {
+            inner: Mutex::new(Some(stream)),
+        })
+    }
+
+    /// Open a raw host→guest `vsock` stream to `port` (CID 3).
+    #[pyo3(signature = (port, *, timeout_ms=5000))]
+    fn vsock_connect(&self, py: Python<'_>, port: u32, timeout_ms: u64) -> PyResult<PyVsockStream> {
+        let stream = py.allow_threads(|| {
+            self.with_vm(|vm| {
+                vm.vsock_connect(port, Duration::from_millis(timeout_ms))
+                    .map_err(to_py_err)
+            })
+        })?;
+        Ok(PyVsockStream {
+            inner: Mutex::new(Some(stream)),
+        })
     }
 
     /// Inspect staged changes on a `:cow` mounted workspace.
@@ -1183,9 +1222,133 @@ fn run_mcp_stdio(
         sandbox,
         require_sandbox,
         forward_console: false,
+        tcp_console: None,
     };
     py.allow_threads(move || unkernel_rs::run_mcp_stdio(cfg))
         .map_err(to_py_err)
+}
+
+/// Live-RAM kernel checkpoint captured via `wasm_snapshot_point` and restored via `kw_resume`.
+#[pyclass(name = "RamSnapshot")]
+#[derive(Clone)]
+pub struct PyRamSnapshot {
+    inner: RsRamSnapshot,
+}
+
+#[pymethods]
+impl PyRamSnapshot {
+    #[getter]
+    fn memory_bytes(&self) -> usize {
+        self.inner.memory_bytes
+    }
+
+    #[getter]
+    fn saved_bytes(&self) -> usize {
+        self.inner.saved_bytes()
+    }
+
+    fn save(&self, py: Python<'_>, path: String) -> PyResult<()> {
+        let snap = self.inner.clone();
+        py.allow_threads(move || snap.save(path)).map_err(to_py_err)
+    }
+
+    #[staticmethod]
+    fn load(py: Python<'_>, path: String) -> PyResult<Self> {
+        let inner = py
+            .allow_threads(move || RsRamSnapshot::load(path))
+            .map_err(to_py_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Restore a live Linux VM from this RAM checkpoint via `kw_resume` (skips kernel boot).
+    fn restore(&self, py: Python<'_>) -> PyResult<PyVm> {
+        let snap = self.inner.clone();
+        let vm = py
+            .allow_threads(move || snap.restore(None, None))
+            .map_err(to_py_err)?;
+        Ok(PyVm {
+            inner: Mutex::new(Some(vm)),
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "RamSnapshot(memory_bytes={}, saved_bytes={})",
+            self.inner.memory_bytes,
+            self.inner.saved_bytes()
+        )
+    }
+}
+
+/// Bidirectional host↔guest `vsock` (or network-less `kwtty` TCP) byte stream.
+#[pyclass(name = "VsockStream")]
+pub struct PyVsockStream {
+    inner: Mutex<Option<RsVsockStream>>,
+}
+
+#[pymethods]
+impl PyVsockStream {
+    #[pyo3(signature = (max_bytes=4096, *, timeout_ms=None))]
+    fn read<'py>(
+        &self,
+        py: Python<'py>,
+        max_bytes: usize,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let dl = timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
+        let data = py.allow_threads(|| {
+            let guard = self.inner.lock().unwrap();
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("VsockStream is closed"))?;
+            let mut buf = vec![0u8; max_bytes.max(1)];
+            let n = s.read_deadline(&mut buf, dl).map_err(to_py_err)?;
+            buf.truncate(n);
+            Ok::<Vec<u8>, PyErr>(buf)
+        })?;
+        Ok(PyBytes::new(py, &data))
+    }
+
+    #[pyo3(signature = (data, *, timeout_ms=None))]
+    fn write(&self, py: Python<'_>, data: &[u8], timeout_ms: Option<u64>) -> PyResult<usize> {
+        let dl = timeout_ms.map(|ms| std::time::Instant::now() + Duration::from_millis(ms));
+        let owned = data.to_vec();
+        let len = owned.len();
+        py.allow_threads(|| {
+            let guard = self.inner.lock().unwrap();
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| PyRuntimeError::new_err("VsockStream is closed"))?;
+            s.write_all_deadline(&owned, dl).map_err(to_py_err)
+        })?;
+        Ok(len)
+    }
+
+    fn shutdown_write(&self) {
+        if let Some(s) = self.inner.lock().unwrap().as_ref() {
+            s.shutdown_write();
+        }
+    }
+
+    fn close(&self) {
+        if let Some(s) = self.inner.lock().unwrap().take() {
+            s.close();
+        }
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) {
+        self.close();
+    }
 }
 
 #[pymodule]
@@ -1196,6 +1359,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyVm>()?;
     m.add_class::<PyVmPool>()?;
     m.add_class::<PyVmSnapshot>()?;
+    m.add_class::<PyRamSnapshot>()?;
+    m.add_class::<PyVsockStream>()?;
     m.add_class::<PyExecResult>()?;
     m.add_class::<PyWorkspaceDiff>()?;
     m.add_class::<PyProcInfo>()?;
