@@ -25,11 +25,11 @@ cargo add unkernel-rs
 ## Why `unkernel-rs`?
 
 - **Draft-mode workspaces (`:cow`):** Mount host folders in an in-memory Copy-on-Write overlay — review diffs, commit the good edits, or discard everything.
-- **Zero-daemon Docker / OCI images (`--image`):** Pull and run `alpine:3.21` or other `linux/arm64` images over HTTPS with no Docker daemon installed.
+- **Run Docker Hub & OCI images without Docker (`--image`):** Pull and run any `linux/arm64` image (`alpine:3.21`, `ubuntu:24.04`, `python:3.13-alpine`, `node:22-alpine`) over HTTPS with zero Docker daemon — plus native `--distro alpine`, `debian`, and `freebsd`.
+- **Live-RAM checkpoints (`ram_snapshot`) & `< 1 ms` warm pools (`VmPool`):** Save a running VM's memory & `/tmp` state to a ~5 MB file and resume in ~40 ms, or keep pre-warmed branches ready for `< 1 ms` acquire.
 - **Sandbox untrusted MCP servers (`wrap-mcp`):** Lock third-party `npx` / `uvx` stdio MCP servers inside an air-gapped or domain-allowlisted micro-VM.
-- **Freeze-on-Ask & native `--sinkhole`:** Pause the entire guest kernel + clock mid-syscall for approval, or trap all HTTP/HTTPS locally with `200 OK` and zero egress.
-- **Zero-MITM HTTPS & Process VMI (`--vmi-tls`):** Inspect live guest PIDs and decrypt TLS 1.3 straight from `SharedMemory` — invisible to guest `root`, no CA needed.
-- **Sub-ms warm pools (`VmPool`):** Snapshot once, then acquire pre-warmed independent branches in `< 1 ms`.
+- **Freeze-on-Ask & native `--sinkhole`:** Pause the entire guest OS mid-command for approval, or trap all HTTP/HTTPS locally with `200 OK` and zero egress.
+- **Air-gapped guest TCP & `vsock` (`connect_tcp`) + zero-MITM HTTPS (`--vmi-tls`):** Reach web servers inside an air-gapped VM with zero network stack, or inspect live HTTPS & guest PIDs from the host.
 
 ---
 
@@ -45,14 +45,14 @@ with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
     res = vm.shell("uname -a && echo hi > /work/out.txt")
     print(res.stdout_text, vm.workspace_diff("/work"))  # ./repo untouched until commit!
 
-# 2. Zero-daemon OCI image + sub-ms warm pool + local 200-OK sinkhole
-with unkernel_rs.Vm(image="alpine:3.21") as base:
-    snap = base.snapshot()
+# 2. Run a Docker Hub image without Docker, or save/restore live RAM in ~40 ms
+with unkernel_rs.Vm(image="alpine:3.21") as vm:
+    vm.shell("echo ready > /tmp/state.txt")
+    ram = vm.ram_snapshot()
+    ram.save("warm.ukram")  # ~5 MB compressed
 
-events = []
-with snap.warm_pool(size=2, sinkhole=True, time_warp=True, on_audit=events.append) as pool:
-    with pool.acquire() as vm:  # < 1 ms from warm pool, replenished in background
-        vm.shell("cat /etc/os-release")
+with unkernel_rs.RamSnapshot.load("warm.ukram").restore() as restored:
+    print(restored.shell("cat /tmp/state.txt").stdout_text)  # -> ready (~40 ms restore!)
 ```
 
 See [`bindings/python/README.md`](bindings/python/README.md) for SSH/VNC port forwarding, portable `.uksnap` snapshots, zero-MITM `--vmi-tls`, and Freeze-on-Ask callbacks.
@@ -197,8 +197,9 @@ unkernel-rs exec --sandbox --net --allow-host alpinelinux.org \
   --disk ./state.ext4 -u root -- apk add --no-cache jq
 unkernel-rs exec --sandbox --offline --disk ./state.ext4 --disk-snapshot -- jq --version
 
-# Boot Debian 13 or any OCI/Docker image (--image)
+# Boot Debian 13, FreeBSD 16, or any Docker Hub / OCI image (--image)
 unkernel-rs exec --distro debian --mem 384 -- uname -a
+unkernel-rs exec --distro freebsd --tcp-console 127.0.0.1:2323 -- true
 unkernel-rs exec --image alpine:3.21 -- cat /etc/os-release
 
 # Hard epoch timeout, interactive PTY shell, or multi-VM virtual L2 switch lab (--pcap)
