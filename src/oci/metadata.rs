@@ -17,6 +17,10 @@ impl ImageMetadata {
         Self { root }
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn lock(&self) -> io::Result<fs::File> {
         let file = fs::File::options()
             .create(true)
