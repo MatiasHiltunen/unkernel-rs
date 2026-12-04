@@ -2248,7 +2248,7 @@ impl NetStack {
 
 /// Returns true if `ip` is loopback, RFC1918 private, link-local, CGNAT, broadcast, or reserved.
 pub fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -2257,6 +2257,8 @@ pub fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_unspecified()
         || ip.is_multicast()
         || (a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+        || a == 0 || (a == 198 && (18..=19).contains(&b))
+        || (a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
         || a >= 240 // reserved
 }
 
@@ -2567,6 +2569,20 @@ pub(crate) fn build_switch_dhcp_reply(frame: &[u8], assigned_ip: u32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_and_registry_egress_share_special_address_policy() {
+        for ip in [
+            "0.1.2.3",
+            "192.0.0.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.254",
+        ] {
+            assert!(is_non_public_ipv4(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(!is_non_public_ipv4("1.1.1.1".parse().unwrap()));
+    }
 
     #[test]
     fn non_public_ipv4_blocks_homelab_and_loopback() {

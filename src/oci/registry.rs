@@ -22,13 +22,7 @@ pub(super) fn sha256(digest: &str) -> Result<&str> {
 
 fn public_address(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !crate::net::is_non_public_ipv4(ip)
-                && a != 0
-                && !(a == 198 && (18..=19).contains(&b))
-                && !(a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99)))
-        }
+        IpAddr::V4(ip) => !crate::net::is_non_public_ipv4(ip),
         IpAddr::V6(ip) => {
             let [a, b, ..] = ip.segments();
             (a & 0xe000) == 0x2000
