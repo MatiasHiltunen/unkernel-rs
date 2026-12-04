@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::cache::{
-    DEFAULT_UNKERNEL_VERSION, default_cache_dir, list_cached_distro_images,
+    DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, list_cached_distro_images,
     prepare_artifacts_for_cpus,
 };
 use unkernel_rs::{
@@ -47,6 +47,10 @@ struct CommonVmArgs {
     #[arg(long)]
     distro_file: Option<PathBuf>,
 
+    /// Pull & run an OCI/Docker image (e.g. alpine:3.21, python:3.13-alpine) over HTTPS without Docker
+    #[arg(long)]
+    image: Option<String>,
+
     /// Explicit path to a local unkernel.wasm bundle
     #[arg(long)]
     bundle: Option<PathBuf>,
@@ -66,6 +70,10 @@ struct CommonVmArgs {
     /// Force recompilation of the guest kernel
     #[arg(long)]
     rebuild_cache: bool,
+
+    /// Compile the kernel from Wasm without reading or writing compiled code on disk
+    #[arg(long)]
+    no_disk_cache: bool,
 
     /// Disable Cranelift guest aarch64 JIT (run kwemu interpreter-only)
     #[arg(long)]
@@ -119,9 +127,17 @@ struct CommonVmArgs {
     #[arg(long)]
     mitm_insecure_upstream: bool,
 
+    /// Zero-egress fake-internet 200-OK sinkhole: resolve all DNS locally and answer HTTP/HTTPS with 200 OK while auditing payloads
+    #[arg(long)]
+    sinkhole: bool,
+
     /// Hard VM wall-clock timeout in milliseconds (enforced via Wasmtime epoch interruption)
     #[arg(long)]
     vm_timeout_ms: Option<u64>,
+
+    /// Fast-forward idle guest clock sleeps (sleep()/nanosleep()) to defeat malware time-bombs
+    #[arg(long)]
+    time_warp: bool,
 
     /// Enable outer Linux Landlock + PR_SET_NO_NEW_PRIVS self-sandboxing
     #[arg(long)]
@@ -158,6 +174,10 @@ struct CommonVmArgs {
     /// Freeze the entire guest Linux VM (epoch interruption + paused guest clock) while awaiting approval
     #[arg(long)]
     freeze_on_ask: bool,
+
+    /// Bind a host TCP port (e.g. 127.0.0.1:2323) forwarding raw guest console stdin/stdout
+    #[arg(long)]
+    tcp_console: Option<String>,
 }
 
 impl CommonVmArgs {
@@ -249,11 +269,13 @@ impl CommonVmArgs {
                 Some(self.distro.clone())
             },
             distro_file: self.distro_file.clone(),
+            image: self.image.clone(),
             bundle_file: self.bundle.clone(),
             cache_dir: self.cache_dir.clone(),
             unkernel_version: self.unkernel_version.clone(),
             offline: self.offline,
             rebuild_cache: self.rebuild_cache,
+            no_disk_cache: self.no_disk_cache,
             jit: !self.no_jit,
             mounts,
             data_disk: self.data_disk.clone(),
@@ -263,6 +285,7 @@ impl CommonVmArgs {
             workspace_snapshots: Vec::new(),
             net: NetConfig {
                 enabled: self.net
+                    || self.sinkhole
                     || !self.allow_hosts.is_empty()
                     || !port_forwards.is_empty()
                     || vmi_tls
@@ -270,6 +293,8 @@ impl CommonVmArgs {
                     || self.ask_net,
                 allow_lan: self.allow_lan,
                 allow_hosts: self.allow_hosts.clone(),
+                deny_all_egress: false,
+                sinkhole: self.sinkhole,
                 port_forwards,
                 vmi_tls,
                 tls_keylog_file,
@@ -288,9 +313,11 @@ impl CommonVmArgs {
                 approval_callback,
             },
             vm_timeout: self.vm_timeout_ms.map(Duration::from_millis),
+            time_warp: self.time_warp,
             sandbox: self.sandbox,
             require_sandbox: self.require_sandbox,
             forward_console: self.console,
+            tcp_console: self.tcp_console.clone(),
         })
     }
 }
@@ -376,6 +403,32 @@ enum Commands {
     Mcp {
         #[command(flatten)]
         vm: CommonVmArgs,
+    },
+
+    /// Sandbox any third-party stdio MCP server (npx/uvx/python/node) inside an isolated VM
+    WrapMcp {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+
+        /// Optional setup shell command run as root before launching the MCP server (stderr only)
+        #[arg(long)]
+        setup: Option<String>,
+
+        /// Guest user to run the MCP server as
+        #[arg(short = 'u', long)]
+        user: Option<String>,
+
+        /// Guest working directory
+        #[arg(short = 'w', long)]
+        cwd: Option<String>,
+
+        /// Environment variable KEY=VALUE (repeatable)
+        #[arg(short = 'e', long = "env")]
+        env: Vec<String>,
+
+        /// MCP server command and arguments (after --)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
     },
 
     /// Detonate and audit a package install or script inside a disposable VM with VMI + zero-MITM TLS
@@ -533,6 +586,14 @@ fn run() -> Result<i32> {
             unkernel_rs::run_mcp_stdio(cfg)?;
             Ok(0)
         }
+        Commands::WrapMcp {
+            vm,
+            setup,
+            user,
+            cwd,
+            env,
+            cmd,
+        } => cmd_wrap_mcp(vm, setup, user, cwd, env, cmd),
         Commands::AuditPkg {
             vm,
             ecosystem,
@@ -575,7 +636,7 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
         &args.unkernel_version,
         args.offline,
         true,
-        args.rebuild_cache,
+        KernelCacheMode::from_options(args.rebuild_cache, args.no_disk_cache),
         args.cpus,
     )?;
 
@@ -588,7 +649,11 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
         },
         art.load_ms,
         art.cache_dir.display(),
-        art.cwasm_path.display(),
+        if args.no_disk_cache {
+            "disabled".into()
+        } else {
+            art.cwasm_path.display().to_string()
+        },
         art.distro_path
             .as_ref()
             .map(|p| p.display().to_string())
@@ -867,6 +932,53 @@ fn terminal_size() -> (u16, u16) {
 #[cfg(not(unix))]
 fn terminal_size() -> (u16, u16) {
     (80, 24)
+}
+
+fn cmd_wrap_mcp(
+    vm_args: CommonVmArgs,
+    setup: Option<String>,
+    user: Option<String>,
+    cwd: Option<String>,
+    env: Vec<String>,
+    cmd: Vec<String>,
+) -> Result<i32> {
+    let cfg = vm_args.to_vm_config()?;
+    let vm = Vm::boot(cfg)?;
+
+    if let Some(setup_cmd) = setup {
+        let mut s_opts = ExecOptions::shell(setup_cmd);
+        s_opts.user = Some("root".to_string());
+        s_opts.timeout_ms = Some(180_000);
+        let res = vm.exec(&s_opts)?;
+        // Never pollute stdout (reserved strictly for JSON-RPC 2.0 MCP frames)
+        if !res.stdout.is_empty() {
+            let _ = io::stderr().write_all(&res.stdout);
+        }
+        if !res.stderr.is_empty() {
+            let _ = io::stderr().write_all(&res.stderr);
+        }
+        if res.exit_code != Some(0) {
+            vm.shutdown();
+            wasmtime::bail!(
+                "wrap-mcp --setup command failed with exit={:?}",
+                res.exit_code
+            );
+        }
+    }
+
+    let mut opts = ExecOptions::new(&cmd[0], &cmd[1..]);
+    opts.user = user;
+    opts.cwd = cwd;
+    opts.timeout_ms = None;
+    for pair in env {
+        if let Some((k, v)) = pair.split_once('=') {
+            opts.env.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    let code = vm.run_stdio_pipes(&opts)?;
+    vm.shutdown();
+    Ok(code)
 }
 
 fn cmd_shell(vm_args: CommonVmArgs, user: Option<String>, cwd: Option<String>) -> Result<i32> {
@@ -1374,27 +1486,7 @@ fn cmd_lab(
 
     // Compile once so the parallel node boots can use the process-local cache.
     let base_cfg = vm_args.to_vm_config()?;
-    {
-        let mut wt_cfg = Config::new();
-        wt_cfg.wasm_threads(true);
-        wt_cfg.shared_memory(true);
-        wt_cfg.wasm_simd(true);
-        wt_cfg.epoch_interruption(true);
-        let engine = Engine::new(&wt_cfg)?;
-        let cache_root = base_cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
-        let _ = prepare_artifacts_for_cpus(
-            &engine,
-            base_cfg.bundle_file.as_deref(),
-            base_cfg.distro.as_deref(),
-            base_cfg.distro_file.as_deref(),
-            &cache_root,
-            &base_cfg.unkernel_version,
-            base_cfg.offline,
-            true,
-            base_cfg.rebuild_cache,
-            base_cfg.cpus,
-        )?;
-    }
+    Vm::preload(&base_cfg)?;
 
     // Build shared /etc/hosts block for all lab nodes
     let mut identities: Vec<(String, [u8; 6], [u8; 4])> = Vec::with_capacity(names.len());

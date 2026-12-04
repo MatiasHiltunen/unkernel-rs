@@ -13,6 +13,7 @@ def run_mcp_stdio(
     cache_dir: Optional[str] = None,
     unkernel_version: Optional[str] = None,
     offline: bool = False,
+    no_disk_cache: bool = False,
     jit: bool = True,
     mounts: Optional[Sequence[str]] = None,
     data_disk: Optional[str] = None,
@@ -102,6 +103,7 @@ class VmSnapshot:
         tls_keylog: Optional[str] = None,
         mitm_tls: bool = False,
         mitm_insecure_upstream: bool = False,
+        sinkhole: bool = False,
         audit: bool = False,
         audit_file: Optional[str] = None,
         on_audit: Optional[AuditCallback] = None,
@@ -110,7 +112,59 @@ class VmSnapshot:
         ask_sensitive_read: bool = False,
         freeze_on_ask: bool = False,
         on_approval: Optional[ApprovalCallback] = None,
+        time_warp: Optional[bool] = None,
     ) -> "Vm": ...
+    def warm_pool(
+        self,
+        size: int = 2,
+        *,
+        net: Optional[bool] = None,
+        allow_lan: bool = False,
+        allow_hosts: Optional[Sequence[str]] = None,
+        port_forwards: Optional[Sequence[str]] = None,
+        vmi_tls: bool = False,
+        tls_keylog: Optional[str] = None,
+        mitm_tls: bool = False,
+        mitm_insecure_upstream: bool = False,
+        sinkhole: bool = False,
+        audit: bool = False,
+        audit_file: Optional[str] = None,
+        on_audit: Optional[AuditCallback] = None,
+        ask_net: bool = False,
+        ask_fs_write: bool = False,
+        ask_sensitive_read: bool = False,
+        freeze_on_ask: bool = False,
+        on_approval: Optional[ApprovalCallback] = None,
+        time_warp: Optional[bool] = None,
+    ) -> "VmPool": ...
+
+class VmPool:
+    def acquire(self) -> "Vm": ...
+    @property
+    def available(self) -> int: ...
+    @property
+    def target_size(self) -> int: ...
+    def shutdown(self) -> None: ...
+    def __enter__(self) -> "VmPool": ...
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None: ...
+
+class RamSnapshot:
+    @property
+    def memory_bytes(self) -> int: ...
+    @property
+    def saved_bytes(self) -> int: ...
+    def save(self, path: str) -> None: ...
+    @staticmethod
+    def load(path: str) -> "RamSnapshot": ...
+    def restore(self) -> "Vm": ...
+
+class VsockStream:
+    def read(self, max_bytes: int = 4096, *, timeout_ms: Optional[int] = None) -> bytes: ...
+    def write(self, data: bytes, *, timeout_ms: Optional[int] = None) -> int: ...
+    def shutdown_write(self) -> None: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> "VsockStream": ...
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None: ...
 
 class Vm:
     def __init__(
@@ -120,11 +174,13 @@ class Vm:
         cpus: int = 1,
         distro: Optional[str] = "alpine",
         distro_file: Optional[str] = None,
+        image: Optional[str] = None,
         bundle_file: Optional[str] = None,
         cache_dir: Optional[str] = None,
         unkernel_version: Optional[str] = None,
         offline: bool = False,
         rebuild_cache: bool = False,
+        no_disk_cache: bool = False,
         jit: bool = True,
         mounts: Optional[Sequence[str]] = None,
         data_disk: Optional[str] = None,
@@ -138,6 +194,7 @@ class Vm:
         tls_keylog: Optional[str] = None,
         mitm_tls: bool = False,
         mitm_insecure_upstream: bool = False,
+        sinkhole: bool = False,
         audit: bool = False,
         audit_file: Optional[str] = None,
         on_audit: Optional[AuditCallback] = None,
@@ -147,9 +204,11 @@ class Vm:
         freeze_on_ask: bool = False,
         on_approval: Optional[ApprovalCallback] = None,
         vm_timeout_ms: Optional[int] = None,
+        time_warp: bool = False,
         sandbox: bool = False,
         require_sandbox: bool = False,
         forward_console: bool = False,
+        tcp_console: Optional[str] = None,
     ) -> None: ...
     def __enter__(self) -> "Vm": ...
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None: ...
@@ -176,6 +235,9 @@ class Vm:
     def mount(self, host_path: str, guest_path: str, *, read_only: bool = False) -> None: ...
     def mount_cow(self, host_path: str, guest_path: str) -> None: ...
     def snapshot(self) -> VmSnapshot: ...
+    def ram_snapshot(self) -> RamSnapshot: ...
+    def connect_tcp(self, port: int, *, timeout_ms: int = 5000) -> VsockStream: ...
+    def vsock_connect(self, port: int, *, timeout_ms: int = 5000) -> VsockStream: ...
     def workspace_diff(self, guest_path: str) -> WorkspaceDiff: ...
     def diff_all_workspaces(self) -> list[WorkspaceDiff]: ...
     def read_workspace_file(self, guest_path: str, rel_path: str) -> Optional[bytes]: ...

@@ -564,57 +564,76 @@ fn apply_kernel_patch(base: &[u8], patch: &[u8], verify: bool) -> Result<Vec<u8>
 /// Unpack the SMP Wasm kernel (`unkernel.kernel.smp.kwpatch`), initrd, and cmdline directly
 /// from an unmodified `unkernel.wasm` bundle.
 pub fn unpack_smp_bundle(bundle: &[u8]) -> Result<UnpackedBundle> {
-    let sections = parse_sections(bundle)?;
-    let mut base_kernel = Vec::with_capacity(bundle.len());
-    base_kernel.extend_from_slice(&bundle[0..8]);
-
-    let mut extra_sections: Vec<&[u8]> = Vec::new();
-    let mut smp_patch: Option<&[u8]> = None;
-    let mut initrd = Vec::new();
-    let mut datadisk = Vec::new();
-    let mut cmdline = "console=hvc0 rdinit=/init".to_string();
-
-    for s in sections {
-        if s.id == 0 {
-            let (name, data) = parse_custom_name(bundle, s.payload, s.end)?;
-            if name == "unkernel.kernel.smp.kwpatch" {
-                smp_patch = Some(&bundle[data..s.end]);
-                continue;
-            }
-            if name == "unkernel.initrd" {
-                initrd = bundle[data..s.end].to_vec();
-            } else if name == "unkernel.datadisk" {
-                datadisk = bundle[data..s.end].to_vec();
-            } else if name == "unkernel.cmdline"
-                && let Ok(text) = std::str::from_utf8(&bundle[data..s.end])
-            {
-                cmdline = text.to_string();
-            }
-            if name.starts_with(BUNDLE_PREFIX) {
-                extra_sections.push(&bundle[s.start..s.end]);
-                continue;
-            }
-        }
-        base_kernel.extend_from_slice(&bundle[s.start..s.end]);
-    }
-
-    let mut smp_wasm = if let Some(patch) = smp_patch {
-        apply_kernel_patch(&base_kernel, patch, true)?
-    } else {
-        // Standalone pre-built SMP kernel (e.g., freebsd-mp.wasm, openbsd-mp.wasm,
-        // netbsd-mp.wasm) that does not wrap an unkernel.kernel.smp.kwpatch delta.
-        base_kernel
-    };
-    for sec in extra_sections {
-        smp_wasm.extend_from_slice(sec);
-    }
-
+    let parts = BundleParts::parse(bundle)?;
     Ok(UnpackedBundle {
-        smp_wasm,
-        initrd,
-        cmdline,
-        datadisk,
+        smp_wasm: parts.smp_kernel()?,
+        initrd: parts.initrd.to_vec(),
+        cmdline: parts.cmdline.to_owned(),
+        datadisk: parts.datadisk.to_vec(),
     })
+}
+
+/// Boot payloads can be read directly from the verified bundle on an AOT cache hit.
+pub(crate) struct BundleParts<'a> {
+    core: Vec<&'a [u8]>,
+    extra: Vec<&'a [u8]>,
+    smp_patch: Option<&'a [u8]>,
+    pub initrd: &'a [u8],
+    pub cmdline: &'a str,
+    pub datadisk: &'a [u8],
+}
+
+impl<'a> BundleParts<'a> {
+    pub fn parse(bundle: &'a [u8]) -> Result<Self> {
+        let sections = parse_sections(bundle)?;
+        let mut parts = Self {
+            core: vec![&bundle[..8]],
+            extra: Vec::new(),
+            smp_patch: None,
+            initrd: &[],
+            cmdline: "console=hvc0 rdinit=/init",
+            datadisk: &[],
+        };
+        for s in sections {
+            let section = &bundle[s.start..s.end];
+            if s.id == 0 {
+                let (name, data) = parse_custom_name(bundle, s.payload, s.end)?;
+                let contents = &bundle[data..s.end];
+                match name {
+                    "unkernel.kernel.smp.kwpatch" => {
+                        parts.smp_patch = Some(contents);
+                        continue;
+                    }
+                    "unkernel.initrd" => parts.initrd = contents,
+                    "unkernel.datadisk" => parts.datadisk = contents,
+                    "unkernel.cmdline" => {
+                        if let Ok(text) = std::str::from_utf8(contents) {
+                            parts.cmdline = text;
+                        }
+                    }
+                    _ => {}
+                }
+                if name.starts_with(BUNDLE_PREFIX) {
+                    parts.extra.push(section);
+                    continue;
+                }
+            }
+            parts.core.push(section);
+        }
+        Ok(parts)
+    }
+
+    pub fn smp_kernel(&self) -> Result<Vec<u8>> {
+        let base = self.core.concat();
+        let mut smp = match self.smp_patch {
+            Some(patch) => apply_kernel_patch(&base, patch, true)?,
+            None => base,
+        };
+        for section in &self.extra {
+            smp.extend_from_slice(section);
+        }
+        Ok(smp)
+    }
 }
 
 /// Ensure every mutable global in a Wasm module is exported so the multi-instance

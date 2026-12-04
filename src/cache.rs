@@ -1,13 +1,12 @@
 //! Artifact resolution, pinned HTTPS download with SHA-256 verification, native `kwpatch`
-//! unpacking, and process-local AOT compilation reuse.
+//! unpacking, and on-disk AOT compilation caching.
 
-use crate::kwpatch::unpack_smp_bundle;
+use crate::kwpatch::BundleParts;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wasmtime::error::Context;
 use wasmtime::{Engine, Module, Result, bail, format_err};
@@ -33,17 +32,23 @@ pub const DEFAULT_DEBIAN_SHA256: &str =
 
 const RELEASE_REPO: &str = "pithings/unkernel";
 
-struct CompiledBundle {
-    bundle_sha: String,
-    smp_sha: String,
-    serialized: Vec<u8>,
-    initrd: Vec<u8>,
-    datadisk: Vec<u8>,
-    cmdline: String,
+/// Reuse native code on disk, refresh it, or compile solely from Wasm.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KernelCacheMode {
+    Reuse,
+    Rebuild,
+    MemoryOnly,
 }
 
-// The two modes have different host imports and AOT cache keys.
-static COMPILED_BUNDLES: [Mutex<Option<Arc<CompiledBundle>>>; 2] = [const { Mutex::new(None) }; 2];
+impl KernelCacheMode {
+    pub fn from_options(rebuild: bool, no_disk_cache: bool) -> Self {
+        match (no_disk_cache, rebuild) {
+            (true, _) => Self::MemoryOnly,
+            (false, true) => Self::Rebuild,
+            (false, false) => Self::Reuse,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct DistroIndex {
@@ -447,8 +452,90 @@ fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
     Ok(entry)
 }
 
-/// Prepare the SMP module, initrd, cmdline, and distro. Reuse compiled bytes
-/// produced by this process and export compiled code to the artifact directory.
+#[derive(Debug, Clone, Deserialize)]
+struct FreebsdBuildJson {
+    files: FreebsdBuildFiles,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FreebsdBuildFiles {
+    kernel: String,
+    root: String,
+}
+
+fn prepare_freebsd_artifacts(
+    engine: &Engine,
+    cache_root: &Path,
+    offline: bool,
+    epoch_enabled: bool,
+    cache_mode: KernelCacheMode,
+) -> Result<ResolvedArtifacts> {
+    const FREEBSD_BASE: &str = "https://freebsd.deglitch.com/";
+    let fb_dir = cache_root.join("freebsd");
+    fs::create_dir_all(&fb_dir).with_context(|| format!("mkdir {}", fb_dir.display()))?;
+    let kernel_path = fb_dir.join("freebsd.wasm");
+    let root_path = fb_dir.join("freebsd-minimal.uzip");
+
+    if !kernel_path.exists() || !root_path.exists() {
+        if offline {
+            bail!(
+                "FreeBSD artifacts not cached at {} and --offline is set",
+                fb_dir.display()
+            );
+        }
+        let resp = ureq::get(&format!("{FREEBSD_BASE}build.json"))
+            .set("User-Agent", "unkernel-rs")
+            .call()
+            .context("fetch freebsd.deglitch.com/build.json")?;
+        let build: FreebsdBuildJson = serde_json::from_reader(resp.into_reader())
+            .context("parse freebsd.deglitch.com/build.json")?;
+        if !kernel_path.exists() {
+            download_to_file(
+                &[format!("{FREEBSD_BASE}{}", build.files.kernel)],
+                &kernel_path,
+                None,
+                None,
+            )?;
+        }
+        if !root_path.exists() {
+            download_to_file(
+                &[format!("{FREEBSD_BASE}{}", build.files.root)],
+                &root_path,
+                None,
+                None,
+            )?;
+        }
+    }
+
+    let t0 = Instant::now();
+    let kernel_sha = sha256_file(&kernel_path)?;
+    let cwasm_name = format!(
+        "freebsd-{}-wt48-mg1-{}-ep{}.cwasm",
+        &kernel_sha[..12],
+        std::env::consts::ARCH,
+        if epoch_enabled { 1 } else { 0 }
+    );
+    let cwasm_path = fb_dir.join(cwasm_name);
+    let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
+        let raw = fs::read(&kernel_path)?;
+        let patched = crate::kwpatch::ensure_mutable_globals_exported(&raw)?;
+        Module::new(engine, patched)
+    })?;
+
+    Ok(ResolvedArtifacts {
+        module,
+        from_cwasm_cache,
+        load_ms: t0.elapsed().as_millis() as u64,
+        initrd: Vec::new(),
+        datadisk_template: Vec::new(),
+        cmdline: "vfs.root.mountfrom=ufs:/dev/kwblk0.uzip".to_string(),
+        distro_path: Some(root_path),
+        cache_dir: fb_dir,
+        cwasm_path,
+    })
+}
+
+/// Load (or unpack + Cranelift-compile + cache) the SMP Wasm module, initrd, cmdline, and distro.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_artifacts(
     engine: &Engine,
@@ -470,7 +557,7 @@ pub fn prepare_artifacts(
         version,
         offline,
         epoch_enabled,
-        rebuild_cache,
+        KernelCacheMode::from_options(rebuild_cache, false),
         1,
     )
 }
@@ -487,9 +574,19 @@ pub fn prepare_artifacts_for_cpus(
     version: &str,
     offline: bool,
     epoch_enabled: bool,
-    rebuild_cache: bool,
+    cache_mode: KernelCacheMode,
     cpus: u32,
 ) -> Result<ResolvedArtifacts> {
+    if !(1..=crate::host::MAX_VCPUS).contains(&cpus) {
+        bail!("unsupported vCPU count {cpus}");
+    }
+    if cpus > 1 && distro_name == Some("freebsd") {
+        bail!("multiple vCPUs require the Linux SMP kernel");
+    }
+    if bundle_override.is_none() && distro_file_override.is_none() && distro_name == Some("freebsd")
+    {
+        return prepare_freebsd_artifacts(engine, cache_root, offline, epoch_enabled, cache_mode);
+    }
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
 
@@ -505,29 +602,32 @@ pub fn prepare_artifacts_for_cpus(
     let t0 = Instant::now();
     let bundle_bytes =
         fs::read(&bundle_path).with_context(|| format!("read {}", bundle_path.display()))?;
+    let bundle_sha = sha256_hex(&bundle_bytes);
+    // Keep the existing single-CPU filename for the pinned upstream kernel.
+    let cache_id = if bundle_sha == DEFAULT_BUNDLE_SHA256 {
+        &DEFAULT_SMP_SHA256[..12]
+    } else {
+        &bundle_sha
+    };
     let smp = cpus > 1;
-    let (module, compiled, from_cwasm_cache) = compile_bundle(
-        engine,
-        &bundle_bytes,
-        rebuild_cache,
-        smp,
-        &mut COMPILED_BUNDLES[usize::from(smp)].lock().unwrap(),
-    )?;
-
-    let cwasm_name = format!(
-        "unkernel-smp-{}-wt48-mg1{}-{}-ep{}.cwasm",
-        &compiled.smp_sha[..12],
+    let cwasm_path = ver_dir.join(format!(
+        "unkernel-smp-{cache_id}-wt48-mg1{}-{}-ep{}.cwasm",
         if smp { "-wait1" } else { "" },
         std::env::consts::ARCH,
-        if epoch_enabled { 1 } else { 0 }
-    );
-    let cwasm_path = ver_dir.join(cwasm_name);
-
-    if (!from_cwasm_cache || !cwasm_path.exists())
-        && let Ok(mut output) = tempfile::NamedTempFile::new_in(&ver_dir)
-        && output.write_all(&compiled.serialized).is_ok()
-    {
-        let _ = output.persist(&cwasm_path);
+        u8::from(epoch_enabled),
+    ));
+    let parts = BundleParts::parse(&bundle_bytes)?;
+    let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
+        let wasm = crate::kwpatch::ensure_mutable_globals_exported(&parts.smp_kernel()?)?;
+        let wasm = if smp {
+            crate::kernel_wait::interruptible_kernel(&wasm)?
+        } else {
+            wasm
+        };
+        Module::new(engine, wasm)
+    })?;
+    if smp && module.get_export("kw_secondary_entry").is_none() {
+        bail!("multiple vCPUs require an SMP kernel exporting kw_secondary_entry");
     }
 
     let load_ms = t0.elapsed().as_millis() as u64;
@@ -535,56 +635,40 @@ pub fn prepare_artifacts_for_cpus(
         module,
         from_cwasm_cache,
         load_ms,
-        initrd: compiled.initrd.clone(),
-        datadisk_template: compiled.datadisk.clone(),
-        cmdline: compiled.cmdline.clone(),
+        initrd: parts.initrd.to_vec(),
+        datadisk_template: parts.datadisk.to_vec(),
+        cmdline: parts.cmdline.to_owned(),
         distro_path,
         cache_dir: ver_dir,
         cwasm_path,
     })
 }
 
-fn compile_bundle(
+fn load_or_compile(
     engine: &Engine,
-    bundle_bytes: &[u8],
-    rebuild: bool,
-    smp: bool,
-    slot: &mut Option<Arc<CompiledBundle>>,
-) -> Result<(Module, Arc<CompiledBundle>, bool)> {
-    let bundle_sha = sha256_hex(bundle_bytes);
-    if !rebuild
-        && let Some(cached) = slot.as_ref()
-        && cached.bundle_sha == bundle_sha
-    {
-        // SAFETY: Only this function writes to the slot, using the unmodified
-        // result of Module::serialize. Wasmtime checks engine compatibility.
-        if let Ok(module) = unsafe { Module::deserialize(engine, &cached.serialized) } {
-            return Ok((module, Arc::clone(cached), true));
+    cache_path: &Path,
+    mode: KernelCacheMode,
+    compile: impl FnOnce() -> Result<Module>,
+) -> Result<(Module, bool)> {
+    if mode == KernelCacheMode::MemoryOnly {
+        return Ok((compile()?, false));
+    }
+    if mode == KernelCacheMode::Reuse && cache_path.is_file() {
+        // SAFETY: the configured native-code cache must be writable only by trusted
+        // users. Writers publish serialized modules by atomic replacement.
+        if let Ok(module) = unsafe { Module::deserialize_file(engine, cache_path) } {
+            return Ok((module, true));
         }
     }
-
-    let unpacked = unpack_smp_bundle(bundle_bytes)?;
-    let smp_sha = sha256_hex(&unpacked.smp_wasm);
-    let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&unpacked.smp_wasm)?;
-    let wasm = if smp {
-        crate::kernel_wait::interruptible_kernel(&smp_bytes)?
-    } else {
-        smp_bytes
-    };
-    let module = Module::new(engine, wasm)?;
-    if smp && module.get_export("kw_secondary_entry").is_none() {
-        bail!("multiple vCPUs require an SMP kernel exporting kw_secondary_entry");
+    let module = compile()?;
+    if let Some(dir) = cache_path.parent()
+        && let Ok(serialized) = module.serialize()
+        && let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
+        && file.write_all(&serialized).is_ok()
+    {
+        let _ = file.persist(cache_path);
     }
-    let compiled = Arc::new(CompiledBundle {
-        bundle_sha,
-        smp_sha,
-        serialized: module.serialize()?,
-        initrd: unpacked.initrd,
-        datadisk: unpacked.datadisk,
-        cmdline: unpacked.cmdline,
-    });
-    *slot = Some(Arc::clone(&compiled));
-    Ok((module, compiled, false))
+    Ok((module, false))
 }
 
 #[cfg(test)]
@@ -610,14 +694,21 @@ mod tests {
     }
 
     #[test]
-    fn reuses_process_compiled_bytes_with_a_compatible_engine() -> Result<()> {
-        let wasm = b"\0asm\x01\0\0\0";
-        let mut slot = None;
-        let (_, compiled, reused) =
-            compile_bundle(&Engine::default(), wasm, true, false, &mut slot)?;
-        assert!(!reused);
-        let (_, hit, reused) = compile_bundle(&Engine::default(), wasm, false, false, &mut slot)?;
-        assert!(reused && Arc::ptr_eq(&compiled, &hit));
+    fn disk_cache_can_be_reused_rebuilt_or_bypassed() -> Result<()> {
+        use KernelCacheMode::{MemoryOnly, Rebuild, Reuse};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("kernel.cwasm");
+        let engine = Engine::default();
+        let compile = || Module::new(&engine, b"\0asm\x01\0\0\0");
+        assert!(!load_or_compile(&engine, &path, MemoryOnly, compile)?.1);
+        assert!(!path.exists());
+        assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
+        let (_, hit) = load_or_compile(&Engine::default(), &path, Reuse, || {
+            bail!("unexpected miss")
+        })?;
+        assert!(hit);
+        assert!(!load_or_compile(&engine, &path, MemoryOnly, compile)?.1);
+        assert!(!load_or_compile(&engine, &path, Rebuild, compile)?.1);
         Ok(())
     }
 }

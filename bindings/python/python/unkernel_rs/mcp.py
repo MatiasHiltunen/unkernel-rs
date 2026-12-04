@@ -16,6 +16,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--distro", default="alpine", help='Distro image ("alpine", "debian", or "none")')
     parser.add_argument("--bundle", default=None, help="Custom unkernel.wasm bundle path")
     parser.add_argument(
+        "--no-disk-cache",
+        action="store_true",
+        help="Compile from Wasm without using cached native code",
+    )
+    parser.add_argument(
         "--mount",
         action="append",
         default=[],
@@ -51,6 +56,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         cpus=args.cpus,
         distro=args.distro,
         bundle_file=args.bundle,
+        no_disk_cache=args.no_disk_cache,
         mounts=args.mount or None,
         data_disk=args.disk,
         data_disk_snapshot=args.disk_snapshot,

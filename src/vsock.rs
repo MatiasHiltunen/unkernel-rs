@@ -183,6 +183,24 @@ impl VsockHost {
         0
     }
 
+    /// Return the `(guest_cid, rx_max)` parameters reported by the guest vsock driver, if probed.
+    pub fn driver_params(&self) -> Option<(u32, u32)> {
+        let st = self.state.lock().unwrap();
+        if st.probed {
+            Some((
+                st.guest_cid as u32,
+                (st.max_payload + VSOCK_HEADER_SIZE) as u32,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Remove a host listener previously registered on `port`.
+    pub fn unlisten(&self, port: u32) {
+        self.state.lock().unwrap().listeners.remove(&port);
+    }
+
     /// Called from `wasm_driver_vsock_rx_len()`.
     pub fn driver_rx_len(&self) -> i32 {
         let st = self.state.lock().unwrap();
@@ -684,6 +702,74 @@ impl VsockStream {
 
     pub fn reset(&self) {
         self.host.reset_conn(&self.conn);
+    }
+
+    /// Read up to `buf.len()` bytes from this vsock stream with an optional deadline.
+    pub fn read_deadline(&self, buf: &mut [u8], deadline: Option<Instant>) -> io::Result<usize> {
+        self.read_chunk(buf, deadline)
+    }
+}
+
+impl io::Read for VsockStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_chunk(buf, None)
+    }
+}
+
+impl io::Write for VsockStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_all_deadline(buf, None)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Host-side vsock listener accepting incoming connections from guest programs (CID 2, `port`).
+pub struct VsockListener {
+    host: Arc<VsockHost>,
+    port: u32,
+    rx: std::sync::mpsc::Receiver<VsockStream>,
+}
+
+impl VsockListener {
+    pub fn bind(host: &Arc<VsockHost>, port: u32) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        host.listen(port, move |stream| {
+            if let Ok(guard) = tx.lock() {
+                let _ = guard.send(stream);
+            }
+        });
+        Self {
+            host: host.clone(),
+            port,
+            rx,
+        }
+    }
+
+    pub fn port(&self) -> u32 {
+        self.port
+    }
+
+    /// Wait up to `timeout` for a guest connection on this vsock port.
+    pub fn accept(&self, timeout: Duration) -> io::Result<VsockStream> {
+        self.rx.recv_timeout(timeout).map_err(|e| match e {
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                io::Error::new(io::ErrorKind::TimedOut, "vsock accept timed out")
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                io::Error::new(io::ErrorKind::ConnectionAborted, "vsock listener closed")
+            }
+        })
+    }
+}
+
+impl Drop for VsockListener {
+    fn drop(&mut self) {
+        self.host.unlisten(self.port);
     }
 }
 
