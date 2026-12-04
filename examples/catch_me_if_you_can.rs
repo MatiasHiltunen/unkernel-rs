@@ -13,7 +13,7 @@
 
 use clap::Parser;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -124,7 +124,8 @@ struct AppState {
     round: AtomicU64,
     taint: Mutex<String>,
     recent_events: Mutex<VecDeque<serde_json::Value>>,
-    sse_clients: Mutex<Vec<mpsc::SyncSender<String>>>,
+    sse_clients: Mutex<HashMap<u64, mpsc::SyncSender<String>>>,
+    next_client: AtomicU64,
     ai_judge: Mutex<AiJudgeConfig>,
     blue_token: String,
     is_loopback: bool,
@@ -143,7 +144,7 @@ impl AppState {
             }
         }
         let mut clients = self.sse_clients.lock().unwrap();
-        clients.retain(|tx| match tx.try_send(line.clone()) {
+        clients.retain(|_, tx| match tx.try_send(line.clone()) {
             Ok(()) => true,
             Err(mpsc::TrySendError::Full(_)) => true,
             Err(mpsc::TrySendError::Disconnected(_)) => false,
@@ -445,7 +446,23 @@ impl HttpRequest {
 }
 
 fn read_http_request(stream: &TcpStream) -> Result<HttpRequest> {
-    let mut reader = BufReader::new(stream);
+    struct TimedReader<'a>(&'a TcpStream, std::time::Instant);
+    impl Read for TimedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let time = self
+                .1
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|t| !t.is_zero())
+                .ok_or(std::io::ErrorKind::TimedOut)?;
+            self.0.set_read_timeout(Some(time))?;
+            self.0.read(buf)
+        }
+    }
+    let input = BufReader::new(TimedReader(
+        stream,
+        std::time::Instant::now() + Duration::from_secs(10),
+    ));
+    let mut reader = input.take(16 * 1024);
     let mut first = String::new();
     if reader.read_line(&mut first)? == 0 {
         bail!("eof");
@@ -467,7 +484,10 @@ fn read_http_request(stream: &TcpStream) -> Result<HttpRequest> {
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        if n == 0 {
+            bail!("incomplete HTTP headers");
+        }
+        if line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -488,7 +508,7 @@ fn read_http_request(stream: &TcpStream) -> Result<HttpRequest> {
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        reader.read_exact(&mut body)?;
+        reader.into_inner().read_exact(&mut body)?;
     }
 
     Ok(HttpRequest {
@@ -520,6 +540,30 @@ fn write_json(stream: &mut TcpStream, status: &str, val: &serde_json::Value) {
 }
 
 fn handle_sse(mut stream: TcpStream, state: Arc<AppState>) {
+    let (tx, rx) = mpsc::sync_channel::<String>(64);
+    let id = state.next_client.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut clients = state.sse_clients.lock().unwrap();
+        if clients.len() >= 8 {
+            drop(clients);
+            write_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "text/plain",
+                b"event stream limit reached",
+            );
+            return;
+        }
+        clients.insert(id, tx);
+    }
+    struct Subscription<'a>(&'a AppState, u64);
+    impl Drop for Subscription<'_> {
+        fn drop(&mut self) {
+            self.0.sse_clients.lock().unwrap().remove(&self.1);
+        }
+    }
+    let _subscription = Subscription(&state, id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
     let hdr = "HTTP/1.1 200 OK\r\n\
                Content-Type: text/event-stream\r\n\
                Cache-Control: no-cache\r\n\
@@ -543,10 +587,7 @@ fn handle_sse(mut stream: TcpStream, state: Arc<AppState>) {
     }
     let _ = stream.flush();
 
-    let (tx, rx) = mpsc::sync_channel::<String>(256);
-    state.sse_clients.lock().unwrap().push(tx);
-
-    loop {
+    while std::time::Instant::now() < deadline {
         match rx.recv_timeout(Duration::from_secs(15)) {
             Ok(line) => {
                 if write!(stream, "data: {line}\n\n").is_err() || stream.flush().is_err() {
@@ -564,7 +605,12 @@ fn handle_sse(mut stream: TcpStream, state: Arc<AppState>) {
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    if stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .is_err()
+    {
+        return;
+    }
     let req = match read_http_request(&stream) {
         Ok(r) => r,
         Err(_) => return,
@@ -985,7 +1031,8 @@ fn main() -> Result<()> {
         round: AtomicU64::new(1),
         taint: Mutex::new("clean".to_string()),
         recent_events: Mutex::new(VecDeque::new()),
-        sse_clients: Mutex::new(Vec::new()),
+        sse_clients: Mutex::default(),
+        next_client: AtomicU64::new(0),
         ai_judge: Mutex::new(ai_cfg),
         blue_token: blue_token.clone(),
         is_loopback,
@@ -1017,14 +1064,28 @@ fn main() -> Result<()> {
     println!("  Decoy dir:   {}", workspace_dir.display());
     println!("  Press Ctrl+C to stop.");
 
+    // Reserve room for ordinary requests even when every SSE subscription is in use.
+    let (tx, rx) = mpsc::sync_channel::<TcpStream>(16);
+    let rx = Arc::new(Mutex::new(rx));
+    for _ in 0..24 {
+        let rx = rx.clone();
+        let state = state.clone();
+        std::thread::Builder::new()
+            .name("demo-http".into())
+            .spawn(move || {
+                loop {
+                    let next = rx.lock().unwrap().recv();
+                    let Ok(stream) = next else {
+                        break;
+                    };
+                    handle_connection(stream, state.clone());
+                }
+            })?;
+    }
     for incoming in listener.incoming() {
         match incoming {
             Ok(stream) => {
-                let st = state.clone();
-                std::thread::Builder::new()
-                    .name("http-conn".into())
-                    .spawn(move || handle_connection(stream, st))
-                    .ok();
+                let _ = tx.try_send(stream);
             }
             Err(e) => {
                 eprintln!("[catch-me-if-you-can] accept error: {e}");
