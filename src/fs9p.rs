@@ -19,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use wasmtime::{Result, bail, format_err};
 
 mod cow_file;
+use crate::oci::metadata::{ImageMetadata, LINK_MODE};
 use cow_file::{CowFile, WORKSPACE_BLOCK_LIMIT, WORKSPACE_DATA_LIMIT};
 
 pub const P9_VSOCK_PORT: u32 = 564;
@@ -154,6 +155,9 @@ impl CowEntry {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct CowLayer {
+    // Supplied only by an explicitly mounted OCI image, never by a snapshot.
+    #[serde(skip)]
+    image_metadata: Option<ImageMetadata>,
     #[serde(deserialize_with = "deserialize_cow_entries")]
     entries: BTreeMap<String, CowEntry>,
     opaque_dirs: HashSet<String>,
@@ -306,6 +310,47 @@ fn synthetic_ino_with_epoch(rel: &Path, epoch: u64) -> u64 {
 }
 
 impl CowLayer {
+    fn backing_mode(&self, rel: &Path, meta: &fs::Metadata) -> std::result::Result<u32, u32> {
+        if let Some(image) = &self.image_metadata
+            && let Some(mode) = image.mode(rel).map_err(io_to_errno)?
+        {
+            return Ok(mode);
+        }
+        Ok(meta_perm(meta))
+    }
+
+    fn read_link(&self, root: &Path, rel: &Path) -> std::result::Result<String, u32> {
+        let key = norm_rel_key(rel);
+        if let Some(entry) = self.entries.get(&key) {
+            return match entry {
+                CowEntry::Symlink { target, .. } => Ok(target.clone()),
+                CowEntry::Whiteout => Err(ENOENT),
+                _ => Err(EINVAL),
+            };
+        }
+        if self.is_host_hidden(&key) {
+            return Err(ENOENT);
+        }
+        let path = resolve_confined(root, rel, false)?;
+        if let Some(image) = &self.image_metadata
+            && image.mode(rel).map_err(io_to_errno)? == Some(LINK_MODE)
+        {
+            let (file, meta) = open_backing_file(&path)?;
+            if meta.len() > u16::MAX as u64 {
+                return Err(EINVAL);
+            }
+            let mut target = Vec::new();
+            file.take(u16::MAX as u64)
+                .read_to_end(&mut target)
+                .map_err(io_to_errno)?;
+            return Ok(String::from_utf8_lossy(&target).into_owned());
+        }
+        Ok(fs::read_link(path)
+            .map_err(io_to_errno)?
+            .to_string_lossy()
+            .into_owned())
+    }
+
     fn ino_for(&self, rel: &Path) -> u64 {
         synthetic_ino_with_epoch(rel, self.discard_gen)
     }
@@ -377,9 +422,10 @@ impl CowLayer {
         let host_path = resolve_confined(host_root, rel, false)?;
         let meta = fs::symlink_metadata(&host_path).map_err(io_to_errno)?;
         let ft = meta.file_type();
+        let mode = self.backing_mode(rel, &meta)?;
         let (qtype, fmt) = if ft.is_dir() {
             (QTDIR, S_IFDIR)
-        } else if ft.is_symlink() {
+        } else if ft.is_symlink() || mode == LINK_MODE {
             (QTSYMLINK, S_IFLNK)
         } else {
             (QTFILE, S_IFREG)
@@ -393,12 +439,12 @@ impl CowLayer {
         Ok(CowStat {
             qtype,
             fmt,
-            perm: meta_perm(&meta),
+            perm: mode & 0o7777,
             len: meta.len(),
             nlink: meta_nlink(&meta),
             mtime,
             is_dir: ft.is_dir(),
-            is_file: ft.is_file(),
+            is_file: fmt == S_IFREG && ft.is_file(),
             ino,
             epoch,
         })
@@ -429,10 +475,13 @@ impl CowLayer {
             return Err(ENOENT);
         }
         let (file, meta) = open_backing_file(&resolve_confined(host_root, rel, false)?)?;
+        let mut mode = self.backing_mode(rel, &meta)?;
+        if mode == LINK_MODE {
+            return Err(EACCES);
+        }
         let len = retain.unwrap_or(meta.len()).min(meta.len());
         let mut data = CowFile::from_backing(&file, len, budget)?;
         let budget = budget - data.block_count();
-        let mut mode = meta_perm(&meta);
         let mut mtime = now_sec();
         edit(&mut data, &mut mode, &mut mtime, budget)?;
         self.entries
@@ -460,7 +509,7 @@ impl CowLayer {
                 let ft = meta.file_type();
                 let (qtype, dtype) = if ft.is_dir() {
                     (QTDIR, DT_DIR)
-                } else if ft.is_symlink() {
+                } else if ft.is_symlink() || self.backing_mode(&child_rel, &meta)? == LINK_MODE {
                     (QTSYMLINK, DT_LNK)
                 } else {
                     (QTFILE, DT_REG)
@@ -607,16 +656,7 @@ impl CowLayer {
                 },
             );
         } else {
-            let target = if let Some(CowEntry::Symlink { target, .. }) = self.entries.get(&src_key)
-            {
-                target.clone()
-            } else {
-                let hp = resolve_confined(host_root, src_rel, false)?;
-                fs::read_link(&hp)
-                    .map_err(io_to_errno)?
-                    .to_string_lossy()
-                    .into_owned()
-            };
+            let target = self.read_link(host_root, src_rel)?;
             staged.entries.insert(
                 dst_key,
                 CowEntry::Symlink {
@@ -688,6 +728,9 @@ impl CowLayer {
             return Err(ENOENT);
         }
         let (file, meta) = open_backing_file(&resolve_confined(host_root, rel, false)?)?;
+        if self.image_metadata.is_some() && self.backing_mode(rel, &meta)? == LINK_MODE {
+            return Err(EACCES);
+        }
         if offset >= meta.len() {
             return Ok(0);
         }
@@ -713,6 +756,9 @@ impl CowLayer {
             Err(ENOENT) => return Ok(None),
             Err(errno) => return Err(errno),
         };
+        if self.image_metadata.is_some() && self.backing_mode(rel, &meta)? == LINK_MODE {
+            return Err(EACCES);
+        }
         if meta.len() > WORKSPACE_DATA_LIMIT as u64 {
             return Err(EFBIG);
         }
@@ -746,10 +792,12 @@ impl CowLayer {
                         deleted.push(k.clone());
                     }
                 }
-                CowEntry::File { data, .. } => match host_exists {
+                CowEntry::File { data, mode, .. } => match host_exists {
                     None => created.push(k.clone()),
                     Some(meta) => {
                         let same = meta.is_file()
+                            && (self.image_metadata.is_none()
+                                || self.backing_mode(&rel, &meta) == Ok(*mode))
                             && resolve_confined(host_root, &rel, false)
                                 .ok()
                                 .and_then(|hp| open_backing_file(&hp).ok())
@@ -761,10 +809,14 @@ impl CowLayer {
                         }
                     }
                 },
-                CowEntry::Dir { .. } => {
+                CowEntry::Dir { mode, .. } => {
                     if host_exists.is_none() {
                         created.push(k.clone());
-                    } else if host_exists.as_ref().is_some_and(|m| !m.is_dir()) {
+                    } else if host_exists.as_ref().is_some_and(|m| {
+                        !m.is_dir()
+                            || (self.image_metadata.is_some()
+                                && self.backing_mode(&rel, m) != Ok(*mode))
+                    }) {
                         modified.push(k.clone());
                     }
                 }
@@ -790,6 +842,11 @@ impl CowLayer {
     }
 
     fn commit(&mut self, host_root: &Path, guest_path: &str) -> Result<WorkspaceDiff> {
+        let _image_lock = self
+            .image_metadata
+            .as_ref()
+            .map(ImageMetadata::lock)
+            .transpose()?;
         let diff = self.diff(host_root, guest_path);
         if self.entries.is_empty() && self.opaque_dirs.is_empty() {
             return Ok(diff);
@@ -826,8 +883,12 @@ impl CowLayer {
                     set_handle_mode(&file, *mode)?;
                 }
                 CowEntry::Symlink { target, .. } => {
-                    create_symlink(target, &path)
-                        .map_err(|errno| format_err!("stage symlink {key}: errno {errno}"))?;
+                    if self.image_metadata.is_some() {
+                        fs::write(&path, target)?;
+                    } else {
+                        create_symlink(target, &path)
+                            .map_err(|errno| format_err!("stage symlink {key}: errno {errno}"))?;
+                    }
                 }
                 CowEntry::Dir { .. } | CowEntry::Whiteout => continue,
             }
@@ -899,6 +960,29 @@ impl CowLayer {
                 .undo
                 .push(WorkspaceUndo::RestoreMode(dir, meta.permissions()));
         }
+        if let Some(image) = &self.image_metadata {
+            for key in &self.opaque_dirs {
+                commit.back_up_if_present(&image.children_path(&rel_from_key(key))?)?;
+            }
+            for (key, entry) in &self.entries {
+                let rel = rel_from_key(key);
+                let path = image.record_path(&rel)?;
+                commit.back_up_if_present(&path)?;
+                let mode = match entry {
+                    CowEntry::File { mode, .. } | CowEntry::Dir { mode, .. } => *mode,
+                    CowEntry::Symlink { .. } => LINK_MODE,
+                    CowEntry::Whiteout => {
+                        commit.back_up_if_present(&image.children_path(&rel)?)?;
+                        continue;
+                    }
+                };
+                let staged = commit.scratch.path().join("mode");
+                fs::write(&staged, mode.to_le_bytes())?;
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::rename(staged, &path)?;
+                commit.undo.push(WorkspaceUndo::RemoveFile(path));
+            }
+        }
         Ok(())
     }
 }
@@ -920,6 +1004,14 @@ struct WorkspaceCommit {
 }
 
 impl WorkspaceCommit {
+    fn back_up_if_present(&mut self, path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => self.back_up(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     fn remove(&mut self, root: &Path, key: &str, directory_only: bool) -> Result<()> {
         if key.is_empty() {
             bail!("cannot remove the workspace root");
@@ -1098,16 +1190,43 @@ impl P9Server {
         initial_snapshot: Option<&WorkspaceSnapshot>,
         timeout_ms: u64,
     ) -> Result<()> {
+        self.mount_with_image_metadata(
+            vsock,
+            host_dir,
+            guest_path,
+            read_only,
+            copy_on_write,
+            initial_snapshot,
+            None,
+            timeout_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mount_with_image_metadata(
+        &self,
+        vsock: &Arc<VsockHost>,
+        host_dir: &Path,
+        guest_path: &str,
+        read_only: bool,
+        copy_on_write: bool,
+        initial_snapshot: Option<&WorkspaceSnapshot>,
+        image_metadata: Option<ImageMetadata>,
+        timeout_ms: u64,
+    ) -> Result<()> {
         if !guest_path.starts_with('/') || guest_path == "/" || guest_path.contains('\0') {
             bail!("invalid guest mount path {guest_path:?}");
         }
-        let cow_layer = if let Some(snap) = initial_snapshot {
+        let mut cow_layer = if let Some(snap) = initial_snapshot {
             Some(snap.layer.clone())
         } else if copy_on_write {
             Some(CowLayer::default())
         } else {
             None
         };
+        if let Some(layer) = &mut cow_layer {
+            layer.image_metadata = image_metadata;
+        }
         let eff_ro = read_only && cow_layer.is_none();
         let exp = self.add_export_with_cow(host_dir, guest_path, eff_ro, cow_layer)?;
         let mut args = vec!["9p".to_string(), exp.name.clone(), guest_path.to_string()];
@@ -2013,23 +2132,7 @@ impl P9ConnSession {
                 let fid = r.u32()?;
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
                 let target = if let Some(cow) = &exp.cow {
-                    let g = cow.lock().unwrap();
-                    let key = norm_rel_key(&f.rel_path);
-                    if let Some(entry) = g.entries.get(&key) {
-                        match entry {
-                            CowEntry::Symlink { target, .. } => target.clone(),
-                            CowEntry::Whiteout => return Err(ENOENT),
-                            _ => return Err(EINVAL),
-                        }
-                    } else if g.is_host_hidden(&key) {
-                        return Err(ENOENT);
-                    } else {
-                        let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
-                        fs::read_link(&host_path)
-                            .map_err(io_to_errno)?
-                            .to_string_lossy()
-                            .into_owned()
-                    }
+                    cow.lock().unwrap().read_link(&exp.host_root, &f.rel_path)?
                 } else {
                     let host_path = resolve_confined(&exp.host_root, &f.rel_path, false)?;
                     fs::read_link(&host_path)
@@ -2930,6 +3033,55 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_workspace_keeps_modes_and_links_through_copy_up_and_commit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("rootfs");
+        fs::create_dir(&root)?;
+        let root = fs::canonicalize(root)?;
+        let metadata = ImageMetadata::new(temp.path().join("metadata"));
+        let tool = Path::new("tool");
+        let alias = Path::new("alias");
+        fs::write(root.join(tool), b"program")?;
+        fs::write(root.join(alias), b"/tool")?;
+        metadata.set_mode(tool, 0o751)?;
+        metadata.set_mode(alias, LINK_MODE)?;
+        let mut cow = CowLayer {
+            image_metadata: Some(metadata),
+            ..Default::default()
+        };
+        assert_eq!(cow.read_link(&root, alias).unwrap(), "/tool");
+        assert_eq!(cow.stat_entry(&root, alias).unwrap().fmt, S_IFLNK);
+        assert!(
+            cow.merged_children(&root, Path::new(""))
+                .unwrap()
+                .iter()
+                .any(|entry| entry.name == "alias" && entry.dtype == DT_LNK)
+        );
+        cow.edit_file(&root, tool, None, |_, mode, _, _| {
+            assert_eq!(*mode, 0o751);
+            *mode = 0o750;
+            Ok(())
+        })
+        .unwrap();
+        cow.rename_entry(&root, alias, Path::new("renamed"))
+            .unwrap();
+        let changes = cow.commit(&root, "/mnt/oci")?;
+        assert_eq!(changes.modified, ["tool"]);
+        assert_eq!(cow.stat_entry(&root, tool).unwrap().perm, 0o750);
+        assert_eq!(cow.read_link(&root, Path::new("renamed")).unwrap(), "/tool");
+        assert_eq!(cow.read_link(&root, alias), Err(ENOENT));
+        assert!(cow.diff(&root, "/mnt/oci").is_empty());
+        // An ordinary workspace sharing the physical directory gets normal host semantics.
+        assert!(
+            CowLayer::default()
+                .stat_entry(&root, Path::new("renamed"))
+                .unwrap()
+                .is_file
+        );
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

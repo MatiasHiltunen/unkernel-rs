@@ -252,6 +252,8 @@ struct PortableVmSnapshot {
     #[serde(default = "default_cpus")]
     cpus: u32,
     distro: Option<String>,
+    #[serde(default)]
+    image: Option<String>,
     distro_file: Option<PathBuf>,
     bundle_file: Option<PathBuf>,
     unkernel_version: String,
@@ -364,7 +366,7 @@ impl VmSnapshot {
             {
                 mount.copy_on_write = true;
                 mount.read_only = false;
-            } else {
+            } else if !(guest_path == "/mnt/oci" && cfg.image.is_some()) {
                 cfg.mounts.push(MountSpec {
                     host_path: workspace.host_root.clone(),
                     guest_path: workspace.guest_path.clone(),
@@ -416,6 +418,7 @@ impl VmSnapshot {
             memory_mib: self.base_config.memory_mib,
             cpus: self.base_config.cpus,
             distro: self.base_config.distro.clone(),
+            image: self.base_config.image.clone(),
             distro_file: self.base_config.distro_file.clone(),
             bundle_file: self.base_config.bundle_file.clone(),
             unkernel_version: self.base_config.unkernel_version.clone(),
@@ -468,6 +471,7 @@ impl VmSnapshot {
             memory_mib: portable.memory_mib,
             cpus: portable.cpus,
             distro: portable.distro,
+            image: portable.image,
             distro_file: portable.distro_file,
             bundle_file: portable.bundle_file,
             unkernel_version: portable.unkernel_version,
@@ -2434,10 +2438,25 @@ impl Vm {
 
         let cache_root = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
+        let mut image_mount = None;
         if let Some(image_ref) = &cfg.image {
             let oci = crate::oci::fetch_oci_rootfs(image_ref, "arm64", &cache_root, cfg.offline)?;
+            let existing = cfg
+                .mounts
+                .iter()
+                .position(|m| m.guest_path.trim_end_matches('/') == "/mnt/oci");
+            if let Some(metadata) = oci.metadata() {
+                let index = existing.unwrap_or(cfg.mounts.len());
+                if existing.is_none()
+                    || (cfg.mounts[index].copy_on_write
+                        && std::fs::canonicalize(&cfg.mounts[index].host_path)?
+                            == std::fs::canonicalize(&oci.rootfs_dir)?)
+                {
+                    image_mount = Some((index, metadata));
+                }
+            }
             oci_config = Some(oci.config);
-            if !cfg.mounts.iter().any(|m| m.guest_path == "/mnt/oci") {
+            if existing.is_none() {
                 cfg.mounts.push(MountSpec {
                     host_path: oci.rootfs_dir,
                     guest_path: "/mnt/oci".to_string(),
@@ -2843,19 +2862,24 @@ impl Vm {
         }
 
         // Mount configured host directories via 9P2000.L over vsock (including :cow overlays)
-        for m in &cfg.mounts {
+        for (index, m) in cfg.mounts.iter().enumerate() {
             let want = m.guest_path.trim_end_matches('/');
             let snap = cfg
                 .workspace_snapshots
                 .iter()
                 .find(|s| s.guest_path.trim_end_matches('/') == want);
-            if let Err(e) = p9.mount_in_guest_ext(
+            let metadata = image_mount
+                .as_ref()
+                .filter(|(i, _)| *i == index)
+                .map(|(_, metadata)| metadata.clone());
+            if let Err(e) = p9.mount_with_image_metadata(
                 &vsock,
                 &m.host_path,
                 &m.guest_path,
                 m.read_only,
                 m.copy_on_write || snap.is_some(),
                 snap,
+                metadata,
                 15_000,
             ) {
                 state.stop_workers(1);

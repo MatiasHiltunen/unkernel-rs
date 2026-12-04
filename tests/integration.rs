@@ -2217,9 +2217,11 @@ fn oci_image_import_runs_alpine_without_docker() {
     cfg.offline = false;
     cfg.image = Some("alpine:3.21".to_string());
 
-    let vm = Vm::boot(cfg).expect("boot VM with zero-daemon OCI image alpine:3.21");
+    let vm = Vm::boot(cfg.clone()).expect("boot VM with zero-daemon OCI image alpine:3.21");
     let res = vm
-        .exec(&ExecOptions::shell("cat /etc/os-release"))
+        .exec(&ExecOptions::shell(
+            "test -L /bin/sh && test -x /bin/busybox && ! test -x /etc/passwd && cat /etc/os-release",
+        ))
         .expect("exec inside OCI chroot");
     vm.shutdown();
 
@@ -2234,6 +2236,33 @@ fn oci_image_import_runs_alpine_without_docker() {
         out.contains("3.21"),
         "expected Alpine 3.21 from pulled OCI image, got: {out:?}"
     );
+    cfg.offline = true;
+    let offline = Vm::boot(cfg).expect("boot cached OCI image offline");
+    let result = offline
+        .exec(&ExecOptions::shell(
+            "readlink /bin/sh && cat /etc/alpine-release && echo from-image > /tmp/oci-note",
+        ))
+        .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
+    assert!(result.stdout_lossy().contains("busybox"));
+    assert!(result.stdout_lossy().contains("3.21"));
+    let temp = TempDir::new().unwrap();
+    let archive = temp.path().join("alpine.uksnap");
+    offline.snapshot().unwrap().save(&archive).unwrap();
+    offline.shutdown();
+    let branch = unkernel_rs::VmSnapshot::load(&archive)
+        .unwrap()
+        .boot_branch(None, None)
+        .unwrap();
+    let result = branch
+        .exec(&ExecOptions::shell(
+            "test -L /bin/sh && cat /etc/alpine-release /tmp/oci-note",
+        ))
+        .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
+    assert!(result.stdout_lossy().contains("3.21"));
+    assert!(result.stdout_lossy().contains("from-image"));
+    branch.shutdown();
 }
 
 #[test]
