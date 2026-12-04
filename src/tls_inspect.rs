@@ -35,7 +35,7 @@ use rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore, ServerConfig,
     ServerConnection, SignatureScheme,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::net::IpAddr;
@@ -1398,12 +1398,18 @@ impl ServerCertVerifier for InsecureLabCertVerifier {
 }
 
 /// Ephemeral per-VM Root CA and leaf certificate cache for transparent host-side `--mitm-tls`.
+#[derive(Default)]
+struct LeafCache {
+    configs: HashMap<String, (Instant, Arc<ServerConfig>)>,
+    issued: VecDeque<Instant>,
+}
+
 pub struct MitmCa {
     ca_cert_pem: String,
     ca_cert_der: CertificateDer<'static>,
     ca_cert: Certificate,
     ca_key: KeyPair,
-    leaf_cache: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    leaf_cache: Mutex<LeafCache>,
     upstream_client_config: Arc<ClientConfig>,
     crypto_provider: Arc<CryptoProvider>,
 }
@@ -1451,7 +1457,7 @@ impl MitmCa {
             ca_cert_der,
             ca_cert,
             ca_key,
-            leaf_cache: Mutex::new(HashMap::new()),
+            leaf_cache: Mutex::default(),
             upstream_client_config: Arc::new(client_cfg),
             crypto_provider: provider,
         }))
@@ -1463,11 +1469,36 @@ impl MitmCa {
     }
 
     pub fn server_config_for(&self, host_or_ip: &str) -> Result<Arc<ServerConfig>> {
+        if host_or_ip.is_empty()
+            || host_or_ip.len() > 253
+            || ServerName::try_from(host_or_ip).is_err()
         {
-            let cache = self.leaf_cache.lock().unwrap();
-            if let Some(cfg) = cache.get(host_or_ip) {
-                return Ok(cfg.clone());
-            }
+            return Err(format_err!("invalid TLS server name"));
+        }
+        let name = host_or_ip.to_ascii_lowercase();
+        let now = Instant::now();
+        let mut cache = self.leaf_cache.lock().unwrap();
+        cache
+            .configs
+            .retain(|_, (time, _)| now.duration_since(*time) < Duration::from_secs(3600));
+        if let Some((_, config)) = cache.configs.get(&name) {
+            return Ok(config.clone());
+        }
+        cache
+            .issued
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        if cache.issued.len() >= 32 {
+            return Err(format_err!("TLS certificate issuance rate exceeded"));
+        }
+        cache.issued.push_back(now);
+        if cache.configs.len() >= 128
+            && let Some(oldest) = cache
+                .configs
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(n, _)| n.clone())
+        {
+            cache.configs.remove(&oldest);
         }
 
         let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
@@ -1501,10 +1532,7 @@ impl MitmCa {
         srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let srv_cfg = Arc::new(srv_cfg);
 
-        self.leaf_cache
-            .lock()
-            .unwrap()
-            .insert(host_or_ip.to_string(), srv_cfg.clone());
+        cache.configs.insert(name, (now, srv_cfg.clone()));
         Ok(srv_cfg)
     }
 
@@ -1652,6 +1680,20 @@ impl MitmSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_budget_reuses_existing_names_at_capacity() -> Result<()> {
+        let ca = MitmCa::generate(false)?;
+        let first = ca.server_config_for("one.example")?;
+        ca.leaf_cache
+            .lock()
+            .unwrap()
+            .issued
+            .resize(32, Instant::now());
+        assert!(Arc::ptr_eq(&first, &ca.server_config_for("ONE.EXAMPLE")?));
+        assert!(ca.server_config_for("two.example").is_err());
+        Ok(())
+    }
 
     #[test]
     fn simultaneous_inspectors_share_one_scan_budget() -> Result<()> {
