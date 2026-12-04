@@ -1098,18 +1098,27 @@ fn cow_workspace_diff_discard_and_commit() {
 
     // 3. Diff & staged file inspection from host
     let diff = vm.workspace_diff("/workspace").expect("cow diff");
-    assert!(diff.created.contains(&"new.txt".to_string()), "{diff:?}");
     assert!(
-        diff.created.contains(&"renamed.txt".to_string()),
+        diff.created.iter().any(|path| path == "new.txt"),
         "{diff:?}"
     );
     assert!(
-        diff.created.contains(&"sub/deep.txt".to_string()),
+        diff.created.iter().any(|path| path == "renamed.txt"),
+        "{diff:?}"
+    );
+    assert!(
+        diff.created.iter().any(|path| path == "sub/deep.txt"),
         "{diff:?}"
     );
     assert_eq!(diff.modified, vec!["edit.txt".to_string()]);
-    assert!(diff.deleted.contains(&"remove.txt".to_string()), "{diff:?}");
-    assert!(diff.deleted.contains(&"keep.txt".to_string()), "{diff:?}");
+    assert!(
+        diff.deleted.iter().any(|path| path == "remove.txt"),
+        "{diff:?}"
+    );
+    assert!(
+        diff.deleted.iter().any(|path| path == "keep.txt"),
+        "{diff:?}"
+    );
     assert_eq!(
         vm.read_workspace_file("/workspace", "edit.txt")
             .unwrap()
@@ -1277,10 +1286,10 @@ fn os_snapshot_and_counterfactual_branching() {
 
     let diff_a = branch_a.workspace_diff("/workspace").unwrap();
     let diff_b = branch_b.workspace_diff("/workspace").unwrap();
-    assert!(diff_a.created.contains(&"a.txt".to_string()));
-    assert!(!diff_a.created.contains(&"b.txt".to_string()));
-    assert!(diff_b.created.contains(&"b.txt".to_string()));
-    assert!(!diff_b.created.contains(&"a.txt".to_string()));
+    assert!(diff_a.created.iter().any(|path| path == "a.txt"));
+    assert!(!diff_a.created.iter().any(|path| path == "b.txt"));
+    assert!(diff_b.created.iter().any(|path| path == "b.txt"));
+    assert!(!diff_b.created.iter().any(|path| path == "a.txt"));
 
     branch_a.shutdown();
     branch_b.shutdown();
