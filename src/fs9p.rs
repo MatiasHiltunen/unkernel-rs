@@ -2172,7 +2172,7 @@ impl P9ConnSession {
                     .root
                     .create_dir(&host_path.rel)
                     .map_err(io_to_errno)?;
-                let _ = set_unix_mode(&exp, &host_path, mode & 0o7777);
+                let _ = set_unix_mode(&host_path, mode & 0o7777);
                 let meta = host_path.metadata().map_err(io_to_errno)?;
                 self.audit_fs(&exp, "mkdir", &new_rel, None, None, "allow");
                 let mut w = Writer::new(24);
@@ -2472,7 +2472,7 @@ impl P9ConnSession {
                     let f = self.fids.get(&fid).ok_or(EBADF)?;
                     let host_path = export_entry(&exp.root, &f.rel_path)?;
                     if (valid & 1) != 0 {
-                        set_unix_mode(&exp, &host_path, mode & 0o7777)?;
+                        set_unix_mode(&host_path, mode & 0o7777)?;
                     }
                     if (valid & 8) != 0 {
                         if let Some(file) = &f.file {
@@ -2908,21 +2908,40 @@ fn set_handle_mode(file: &File, mode: u32) -> io::Result<()> {
     }
 }
 
-fn set_unix_mode(
-    _export: &ExportSpec,
-    path: &EntryPath,
-    mode: u32,
-) -> std::result::Result<(), u32> {
-    #[cfg(unix)]
-    {
-        use cap_fs_ext::DirExt;
-        use cap_tempfile::cap_std::fs::{Permissions, PermissionsExt};
-        path.root
-            .set_symlink_permissions(&path.rel, Permissions::from_mode(mode))
-            .map_err(io_to_errno)?;
+#[cfg(unix)]
+fn set_unix_mode(path: &EntryPath, mode: u32) -> std::result::Result<(), u32> {
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = path.rel.parent().filter(|p| !p.as_os_str().is_empty());
+    let dir = path
+        .root
+        .open_dir(parent.unwrap_or(Path::new(".")))
+        .map_err(io_to_errno)?;
+    let leaf = path.rel.file_name().unwrap_or(OsStr::new("."));
+    let leaf = CString::new(leaf.as_bytes()).map_err(|_| EINVAL)?;
+
+    // libc implements no-follow chmod on Linux even when the target is mode 000.
+    // SAFETY: dir pins the resolved parent and leaf is a single NUL-terminated component.
+    #[allow(clippy::unnecessary_cast)] // mode_t has different widths across Unix targets.
+    let rc = unsafe {
+        libc::fchmodat(
+            dir.as_raw_fd(),
+            leaf.as_ptr(),
+            mode as libc::mode_t,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io_to_errno(io::Error::last_os_error()))
     }
-    #[cfg(not(unix))]
-    let _ = (path, mode);
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(_path: &EntryPath, _mode: u32) -> std::result::Result<(), u32> {
     Ok(())
 }
 
@@ -3293,10 +3312,12 @@ mod tests {
         let file = folder.join("note");
         for (path, mode) in [(&file, 0), (&file, 0o640), (&folder, 0o750)] {
             let relative = EntryPath::new(&export.root, path.strip_prefix(&export.host_root)?);
-            set_unix_mode(&export, &relative, mode)
-                .map_err(|errno| format_err!("chmod errno {errno}"))?;
+            set_unix_mode(&relative, mode).map_err(|errno| format_err!("chmod errno {errno}"))?;
             assert_eq!(fs::metadata(path)?.permissions().mode() & 0o7777, mode);
         }
+        std::os::unix::fs::symlink("folder/note", host.path().join("alias"))?;
+        let _ = set_unix_mode(&EntryPath::new(&export.root, "alias"), 0o600);
+        assert_eq!(fs::metadata(file)?.permissions().mode() & 0o7777, 0o640);
         Ok(())
     }
 
