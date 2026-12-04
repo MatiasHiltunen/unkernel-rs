@@ -216,7 +216,7 @@ unkernel-rs lab --node web --node client --pcap ./lab.pcapng \
   --run "client:ping -c 2 -W 2 web" --run "cut:web" --run "reconnect:web" --run "macs"
 ```
 
-The CLI and Python share a per-user cache. Set `UNKERNEL_RS_CACHE_DIR` to change it, or use `images --cache-dir PATH` to inspect another cache. The default Linux bundle and FreeBSD kernel and root disk have built-in SHA-256 pins. For another Linux release, set `UNKERNEL_RS_BUNDLE_SHA256` to its independently verified digest, or supply a trusted local `--bundle`.
+The CLI and Python share a per-user cache. Set `UNKERNEL_RS_CACHE_DIR` to change it, or use `images --cache-dir PATH` to inspect another cache. The default Linux bundle and FreeBSD kernel and root disk have built-in SHA-256 pins. For another Linux release, set `UNKERNEL_RS_BUNDLE_SHA256` to its independently verified digest, or supply a trusted local `--bundle`. For a distro image outside the pinned Alpine and Debian releases, set `UNKERNEL_RS_DISTRO_SHA256` to its independently verified digest or pass a trusted `--distro-file`.
 
 Compiled kernels are authenticated with a per-user key held outside the artifact cache. If the key is unavailable or a cache entry fails verification, the host compiles from Wasm. Single-CPU and multi-CPU kernels have separate entries. Use `--no-disk-cache` or `Vm(no_disk_cache=True)` for in-process reuse only.
 

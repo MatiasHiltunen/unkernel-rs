@@ -378,6 +378,22 @@ fn resolve_bundle(
     Ok((cached, Some(expected_sha)))
 }
 
+fn distro_pin(version: &str, name: &str) -> Result<String> {
+    match (version, name) {
+        (DEFAULT_UNKERNEL_VERSION, "alpine") => Ok(DEFAULT_ALPINE_SHA256.into()),
+        (DEFAULT_UNKERNEL_VERSION, "debian") => Ok(DEFAULT_DEBIAN_SHA256.into()),
+        _ => {
+            let pin = std::env::var("UNKERNEL_RS_DISTRO_SHA256").unwrap_or_default();
+            if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!(
+                    "set UNKERNEL_RS_DISTRO_SHA256 to an independently trusted digest for {name} {version}, or supply --distro-file"
+                );
+            }
+            Ok(pin.to_ascii_lowercase())
+        }
+    }
+}
+
 /// Ensure the named distro image (`alpine`, `debian`, etc.) is available locally.
 pub fn resolve_distro_path(
     distro_name: Option<&str>,
@@ -407,6 +423,7 @@ pub fn resolve_distro_path(
     }
 
     let base = format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/");
+    let pin = distro_pin(version, name)?;
     let entry = match (version, name) {
         (DEFAULT_UNKERNEL_VERSION, "alpine") => DistroEntry {
             name: name.into(),
@@ -420,16 +437,31 @@ pub fn resolve_distro_path(
             size: 77_791_232,
             sha256: DEFAULT_DEBIAN_SHA256.into(),
         },
-        _ if offline => bail!(
-            "distro {name:?} for {version} has no offline checksum (pass --distro-file PATH to use a verified local image)"
-        ),
+        _ if offline => {
+            let release = format!("v{version}");
+            for root in
+                std::iter::once(cache_root.to_path_buf()).chain(upstream_unkernel_cache_root())
+            {
+                let path = root.join(&release).join(format!("{name}.erofs"));
+                if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_DISTRO_BYTES)
+                    && sha256_file(&path).is_ok_and(|sha| sha == pin)
+                {
+                    return Ok(Some(path));
+                }
+            }
+            bail!("no cached {name} image matching the trusted pin");
+        }
         _ => fetch_distro_entry(&base, name)?,
     };
+    if !entry.sha256.eq_ignore_ascii_case(&pin) {
+        bail!("distro release metadata does not match the independently trusted SHA-256");
+    }
     let release = format!("v{version}");
     let ver_dir = cache_root.join(&release);
     let upstream_dir = upstream_unkernel_cache_root().map(|root| root.join(&release));
+    let local_filename = format!("{name}.erofs");
     for dir in std::iter::once(ver_dir.clone()).chain(upstream_dir) {
-        let path = dir.join(&entry.file);
+        let path = dir.join(&local_filename);
         if cached_distro_matches(&path, &entry) {
             return Ok(Some(path));
         }
@@ -441,15 +473,15 @@ pub fn resolve_distro_path(
             ver_dir.display()
         );
     }
-    let dest = ver_dir.join(&entry.file);
+    let dest = ver_dir.join(local_filename);
     let img_url = format!("{base}{}", entry.file);
-    download_to_file(&[img_url], &dest, &entry.sha256, Some(entry.size))?;
+    download_to_file(&[img_url], &dest, &pin, Some(entry.size))?;
     Ok(Some(dest))
 }
 
 fn cached_distro_matches(path: &Path, entry: &DistroEntry) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == entry.size)
-        && sha256_file(path).is_ok_and(|sha256| sha256 == entry.sha256)
+        && sha256_file(path).is_ok_and(|sha256| sha256.eq_ignore_ascii_case(&entry.sha256))
 }
 
 fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
