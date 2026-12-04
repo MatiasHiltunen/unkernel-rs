@@ -106,6 +106,7 @@ pub struct ResolvedArtifacts {
     pub datadisk_template: Vec<u8>,
     pub cmdline: String,
     pub distro_path: Option<PathBuf>,
+    pub(crate) distro_disk: Option<std::sync::Arc<File>>,
     pub cache_dir: PathBuf,
     pub cwasm_path: PathBuf,
 }
@@ -394,6 +395,35 @@ fn distro_pin(version: &str, name: &str) -> Result<String> {
     }
 }
 
+/// Copy and hash the same stream into a private file retained for all VM reads.
+fn open_distro_disk(path: &Path, pin: Option<&str>) -> Result<std::sync::Arc<File>> {
+    let source = File::open(path)?;
+    let Some(pin) = pin else {
+        return Ok(std::sync::Arc::new(source));
+    };
+    let mut source = source.take(MAX_DISTRO_BYTES + 1);
+    let mut private = tempfile::tempfile()?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 65536];
+    let mut total = 0u64;
+    loop {
+        let n = source.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_DISTRO_BYTES {
+            bail!("distro size exceeds limit");
+        }
+        digest.update(&buffer[..n]);
+        private.write_all(&buffer[..n])?;
+    }
+    if format!("{:x}", digest.finalize()) != pin {
+        bail!("distro image checksum mismatch");
+    }
+    Ok(std::sync::Arc::new(private))
+}
+
 /// Ensure the named distro image (`alpine`, `debian`, etc.) is available locally.
 pub fn resolve_distro_path(
     distro_name: Option<&str>,
@@ -598,6 +628,7 @@ fn prepare_freebsd_artifacts(
         initrd: Vec::new(),
         datadisk_template: Vec::new(),
         cmdline: "vfs.root.mountfrom=ufs:/dev/kwblk0.uzip".to_string(),
+        distro_disk: Some(open_distro_disk(&root_path, Some(ROOT_SHA))?),
         distro_path: Some(root_path),
         cache_dir: fb_dir,
         cwasm_path,
@@ -717,6 +748,19 @@ pub fn prepare_artifacts_for_cpus(
         initrd: parts.initrd.to_vec(),
         datadisk_template: parts.datadisk.to_vec(),
         cmdline: parts.cmdline.to_owned(),
+        distro_disk: distro_path
+            .as_deref()
+            .map(|path| {
+                let pin = if distro_file_override.is_none() {
+                    distro_name
+                        .map(|name| distro_pin(version, name))
+                        .transpose()?
+                } else {
+                    None
+                };
+                open_distro_disk(path, pin.as_deref())
+            })
+            .transpose()?,
         distro_path,
         cache_dir: ver_dir,
         cwasm_path,
@@ -750,6 +794,21 @@ fn load_or_compile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vm_disk_reads_the_exact_verified_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("image");
+        fs::write(&path, b"original")?;
+        let digest = sha256_hex(b"original");
+        let image = open_distro_disk(&path, Some(&digest))?;
+        fs::write(&path, b"modified")?;
+        let mut data = [0; 8];
+        crate::disk::file_read_exact_at(&image, &mut data, 0)?;
+        assert_eq!(&data, b"original");
+        assert!(open_distro_disk(&path, Some(&digest)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cached_distro_requires_the_expected_digest() -> Result<()> {

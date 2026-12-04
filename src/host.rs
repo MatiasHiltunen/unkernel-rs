@@ -2529,7 +2529,7 @@ struct CachedArtifacts {
     initrd: Arc<Vec<u8>>,
     datadisk_template: Arc<Vec<u8>>,
     cmdline: String,
-    distro_path: Option<PathBuf>,
+    distro_disk: Option<(PathBuf, Arc<std::fs::File>)>,
 }
 
 fn load_cached_artifacts(
@@ -2576,7 +2576,7 @@ fn load_cached_artifacts(
         initrd: Arc::new(resolved.initrd),
         datadisk_template: Arc::new(resolved.datadisk_template),
         cmdline: resolved.cmdline,
-        distro_path: resolved.distro_path,
+        distro_disk: resolved.distro_path.zip(resolved.distro_disk),
     };
     cache.lock().unwrap().insert(key, entry.clone());
     Ok((entry, load_ms))
@@ -2688,8 +2688,8 @@ impl Vm {
         let (artifacts, module_load_ms) = load_cached_artifacts(&engine, &cfg, &cache_root)?;
 
         let mut disks = Vec::new();
-        if let Some(dp) = &artifacts.distro_path {
-            disks.push(BlockDevice::open_readonly(dp)?);
+        if let Some((path, file)) = &artifacts.distro_disk {
+            disks.push(BlockDevice::from_readonly_file(path, file.clone())?);
         }
         let mut has_data_disk = false;
         if let Some(disk_snap) = &cfg.data_disk_snapshot_state {

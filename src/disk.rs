@@ -572,10 +572,14 @@ pub struct BlockDevice {
 impl BlockDevice {
     pub fn open_readonly(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open disk {}", path.display()))?;
+        Self::from_readonly_file(path, Arc::new(file))
+    }
+
+    pub(crate) fn from_readonly_file(path: &Path, file: Arc<File>) -> Result<Self> {
         let size = file.metadata()?.len();
         Ok(Self {
             base_path: path.to_path_buf(),
-            file: Arc::new(file),
+            file,
             private_base: false,
             direct_writes: Mutex::new(()),
             size,
