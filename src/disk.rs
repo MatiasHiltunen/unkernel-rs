@@ -706,38 +706,104 @@ impl BlockDevice {
         }
     }
 
-    pub fn write_at(&self, mut off: u64, mut src: &[u8]) -> std::io::Result<()> {
+    pub fn write_at(&self, off: u64, src: &[u8]) -> std::io::Result<()> {
         if self.read_only {
             return Err(erofs_error());
         }
         if let Some(cow_mu) = &self.cow {
             let mut cow = cow_mu.lock().unwrap();
-            while !src.is_empty() {
-                let blk_idx = off / COW_BLOCK_SIZE as u64;
-                let in_blk = (off % COW_BLOCK_SIZE as u64) as usize;
-                let take = (COW_BLOCK_SIZE - in_blk).min(src.len());
-                let entry = match cow.entry(blk_idx) {
-                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        let mut buf = Box::new([0u8; COW_BLOCK_SIZE]);
-                        let blk_off = blk_idx * COW_BLOCK_SIZE as u64;
-                        let valid_len =
-                            ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
-                        if valid_len > 0 {
-                            file_read_exact_at(&self.file, &mut buf[..valid_len], blk_off)?;
-                        }
-                        v.insert(Arc::from(buf))
-                    }
-                };
-                Arc::make_mut(entry)[in_blk..in_blk + take].copy_from_slice(&src[..take]);
-                off += take as u64;
-                src = &src[take..];
-            }
+            self.check_write_range(off, src.len() as u64, Some(&cow))?;
+            self.write_cow(&mut cow, off, src)?;
             Ok(())
         } else {
             let _writes = self.direct_writes.lock().unwrap();
+            self.check_write_range(off, src.len() as u64, None)?;
             file_write_all_at(&self.file, src, off)
         }
+    }
+
+    pub(crate) fn write_segments(
+        &self,
+        mut offset: u64,
+        bytes: u64,
+        segments: &[Range<usize>],
+        mut read: impl FnMut(usize, &mut [u8]),
+    ) -> io::Result<()> {
+        if self.read_only {
+            return Err(erofs_error());
+        }
+        let mut cow = self.cow.as_ref().map(|overlay| overlay.lock().unwrap());
+        self.check_write_range(offset, bytes, cow.as_deref())?;
+        let _direct = cow.is_none().then(|| self.direct_writes.lock().unwrap());
+        let mut buf = vec![0; bytes.min(65536) as usize];
+        for range in segments {
+            for addr in range.clone().step_by(65536) {
+                let count = (range.end - addr).min(buf.len());
+                let chunk = &mut buf[..count];
+                read(addr, chunk);
+                if let Some(cow) = &mut cow {
+                    self.write_cow(cow, offset, chunk)?;
+                } else {
+                    file_write_all_at(&self.file, chunk, offset)?;
+                }
+                offset += count as u64;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_cow(&self, cow: &mut DirtyBlocks, mut off: u64, mut src: &[u8]) -> io::Result<()> {
+        while !src.is_empty() {
+            let blk_idx = off / COW_BLOCK_SIZE as u64;
+            let in_blk = (off % COW_BLOCK_SIZE as u64) as usize;
+            let take = (COW_BLOCK_SIZE - in_blk).min(src.len());
+            let entry = match cow.entry(blk_idx) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let mut buf = Box::new([0u8; COW_BLOCK_SIZE]);
+                    let blk_off = blk_idx * COW_BLOCK_SIZE as u64;
+                    let valid_len =
+                        ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
+                    if valid_len > 0 {
+                        file_read_exact_at(&self.file, &mut buf[..valid_len], blk_off)?;
+                    }
+                    v.insert(Arc::from(buf))
+                }
+            };
+            Arc::make_mut(entry)[in_blk..in_blk + take].copy_from_slice(&src[..take]);
+            off += take as u64;
+            src = &src[take..];
+        }
+        Ok(())
+    }
+
+    fn check_write_range(&self, off: u64, len: u64, cow: Option<&DirtyBlocks>) -> io::Result<()> {
+        let end = off
+            .checked_add(len)
+            .filter(|&end| end <= self.size)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "write outside disk"))?;
+        if let Some(cow) = cow
+            && len != 0
+        {
+            let first = off / COW_BLOCK_SIZE as u64;
+            let last = (end - 1) / COW_BLOCK_SIZE as u64;
+            let count = last - first + 1;
+            let room = MAX_SNAPSHOT_DIRTY_BLOCKS - cow.len();
+            if count > MAX_SNAPSHOT_DIRTY_BLOCKS as u64
+                || (count > room as u64
+                    && (first..=last)
+                        .filter(|i| !cow.contains_key(i))
+                        .take(room + 1)
+                        .count()
+                        > room)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "disk overlay is full",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn flush(&self) -> std::io::Result<()> {
@@ -751,10 +817,17 @@ impl BlockDevice {
         if self.read_only {
             return Err(erofs_error());
         }
+        let mut cow = self.cow.as_ref().map(|cow| cow.lock().unwrap());
+        self.check_write_range(off, len, cow.as_deref())?;
+        let _direct = cow.is_none().then(|| self.direct_writes.lock().unwrap());
         let zeros = [0u8; 65536];
         while len > 0 {
-            let n = (len as usize).min(zeros.len());
-            self.write_at(off, &zeros[..n])?;
+            let n = len.min(zeros.len() as u64) as usize;
+            if let Some(cow) = &mut cow {
+                self.write_cow(cow, off, &zeros[..n])?;
+            } else {
+                file_write_all_at(&self.file, &zeros[..n], off)?;
+            }
             off += n as u64;
             len -= n as u64;
         }
@@ -765,6 +838,7 @@ impl BlockDevice {
         if self.read_only {
             return Err(erofs_error());
         }
+        self.check_write_range(off, len, None)?;
         if self.cow.is_some() {
             return self.write_zeroes(off, len);
         }
@@ -806,6 +880,23 @@ mod tests {
         raw.push(0);
         assert!(create_disk_from_kwsparse(&path, &raw).is_err());
         assert_eq!(fs::read(&path)?, [7; 512]);
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_quota_failure_leaves_existing_blocks_intact() -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let size = (MAX_SNAPSHOT_DIRTY_BLOCKS as u64 + 1) * COW_BLOCK_SIZE as u64;
+        temp.as_file().set_len(size)?;
+        let disk = BlockDevice::open_data_disk(temp.path(), false, true)?;
+        disk.write_at(0, b"saved")?;
+        for error in [disk.discard(0, size), disk.write_zeroes(0, size)] {
+            assert_eq!(error.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        }
+        let mut data = [0; 5];
+        disk.read_at(0, &mut data)?;
+        assert_eq!(&data, b"saved");
+        assert_eq!(disk.cow.as_ref().unwrap().lock().unwrap().len(), 1);
         Ok(())
     }
 

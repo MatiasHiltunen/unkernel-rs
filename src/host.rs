@@ -524,6 +524,14 @@ impl VmSnapshot {
     }
 }
 
+fn block_result(result: std::io::Result<()>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::StorageFull => -28, // Linux ENOSPC
+        Err(_) => -EIO,
+    }
+}
+
 const RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM1\0";
 // A single-CPU reader would silently discard the secondary CPUs' state.
 const SMP_RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM2\0";
@@ -1480,22 +1488,23 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     if total as u64 != bytes {
                         return -EIO;
                     }
+                    if op == OP_WRITE {
+                        return block_result(disk.write_segments(
+                            off,
+                            bytes,
+                            &segments,
+                            |addr, buf| vm.mem_read(addr, buf),
+                        ));
+                    }
                     let mut cur_off = off;
                     let mut scratch = vec![0u8; total.min(65536)];
                     for range in segments {
                         for addr in range.clone().step_by(65536) {
                             let chunk = &mut scratch[..(range.end - addr).min(65536)];
-                            if op == OP_READ {
-                                if disk.read_at(cur_off, chunk).is_err() {
-                                    return -EIO;
-                                }
-                                vm.mem_write(addr, chunk);
-                            } else {
-                                vm.mem_read(addr, chunk);
-                                if disk.write_at(cur_off, chunk).is_err() {
-                                    return -EIO;
-                                }
+                            if disk.read_at(cur_off, chunk).is_err() {
+                                return -EIO;
                             }
+                            vm.mem_write(addr, chunk);
                             cur_off += chunk.len() as u64;
                         }
                     }
@@ -1512,21 +1521,13 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     if disk.read_only {
                         return -EROFS_LINUX;
                     }
-                    if disk.discard(off, bytes).is_err() {
-                        -EIO
-                    } else {
-                        0
-                    }
+                    block_result(disk.discard(off, bytes))
                 }
                 OP_WRITE_ZEROES => {
                     if disk.read_only {
                         return -EROFS_LINUX;
                     }
-                    if disk.write_zeroes(off, bytes).is_err() {
-                        -EIO
-                    } else {
-                        0
-                    }
+                    block_result(disk.write_zeroes(off, bytes))
                 }
                 _ => -EOPNOTSUPP,
             }
