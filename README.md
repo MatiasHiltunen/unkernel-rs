@@ -216,7 +216,9 @@ unkernel-rs lab --node web --node client --pcap ./lab.pcapng \
   --run "client:ping -c 2 -W 2 web" --run "cut:web" --run "reconnect:web" --run "macs"
 ```
 
-The CLI and Python use the same per-user cache. Set `UNKERNEL_RS_CACHE_DIR` to change it, or use `images --cache-dir PATH` to inspect another cache. Distro files are grouped by release. The compiled kernel cache contains native code and should be writable only by trusted users. Single-CPU and multi-CPU kernels have separate cache entries. Use `--no-disk-cache` or `Vm(no_disk_cache=True)` to compile the kernel from Wasm and reuse it only within the process.
+The CLI and Python share a per-user cache. Set `UNKERNEL_RS_CACHE_DIR` to change it, or use `images --cache-dir PATH` to inspect another cache. The default Linux bundle and FreeBSD kernel and root disk have built-in SHA-256 pins. For another Linux release, set `UNKERNEL_RS_BUNDLE_SHA256` to its independently verified digest, or supply a trusted local `--bundle`.
+
+Compiled kernels are authenticated with a per-user key held outside the artifact cache. If the key is unavailable or a cache entry fails verification, the host compiles from Wasm. Single-CPU and multi-CPU kernels have separate entries. Use `--no-disk-cache` or `Vm(no_disk_cache=True)` for in-process reuse only.
 
 OCI pulls verify the size and SHA-256 of each referenced manifest, config, and layer before use. A pull can contain up to 128 layers, 512 MiB per compressed layer, 2 GiB of compressed layers in total, and 4 GiB of decoded tar data. Run each `--image` once online after upgrading to populate the verified cache for `--offline`. Windows imports also retain Linux symlinks and permissions.
 

@@ -11,6 +11,8 @@ use std::time::Instant;
 use wasmtime::error::Context;
 use wasmtime::{Engine, Module, Result, bail, format_err};
 
+mod native;
+
 /// Pinned upstream `unkernel` release verified with this host ABI.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
 
@@ -31,6 +33,38 @@ pub const DEFAULT_DEBIAN_SHA256: &str =
     "3287d779063081d036e1e616ef0b41c601736ad46ad778ad048644a26eaa7450";
 
 const RELEASE_REPO: &str = "pithings/unkernel";
+const MAX_BUNDLE_BYTES: u64 = 256 << 20;
+const MAX_DISTRO_BYTES: u64 = 4 << 30;
+
+fn validate_version(version: &str) -> Result<()> {
+    if version.len() > 128
+        || !version
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+        || version.contains("..")
+        || version.ends_with('.')
+    {
+        bail!("invalid unkernel version");
+    }
+    Ok(())
+}
+
+fn bundle_pin(version: &str) -> Result<String> {
+    if version == DEFAULT_UNKERNEL_VERSION {
+        return Ok(DEFAULT_BUNDLE_SHA256.into());
+    }
+    let pin = std::env::var("UNKERNEL_RS_BUNDLE_SHA256").unwrap_or_default();
+    if pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!(
+            "set UNKERNEL_RS_BUNDLE_SHA256 to a trusted SHA-256 for version {version}, or supply a verified local --bundle"
+        );
+    }
+    Ok(pin.to_ascii_lowercase())
+}
 
 /// Reuse native code on disk, refresh it, or compile solely from Wasm.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -222,7 +256,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 fn download_to_file(
     urls: &[String],
     dest: &Path,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
     expected_size: Option<u64>,
 ) -> Result<()> {
     let parent = dest
@@ -246,10 +280,8 @@ fn download_to_file(
                         break;
                     }
                     size += n as u64;
-                    if let Some(expected) = expected_size
-                        && size > expected
-                    {
-                        bail!("{url}: download exceeds expected size {expected}");
+                    if size > expected_size.unwrap_or(MAX_BUNDLE_BYTES) {
+                        bail!("{url}: download exceeds its size limit");
                     }
                     out.write_all(&buf[..n])?;
                     hasher.update(&buf[..n]);
@@ -266,11 +298,9 @@ fn download_to_file(
                     .iter()
                     .map(|b| format!("{b:02x}"))
                     .collect();
-                if let Some(expected) = expected_sha256
-                    && got != expected
-                {
+                if got != expected_sha256 {
                     last_err = Some(format!(
-                        "{url}: SHA-256 mismatch (got {got}, expected {expected})"
+                        "{url}: SHA-256 mismatch (got {got}, expected {expected_sha256})"
                     ));
                     continue;
                 }
@@ -299,37 +329,38 @@ pub fn resolve_bundle_path(
     version: &str,
     offline: bool,
 ) -> Result<PathBuf> {
+    Ok(resolve_bundle(explicit, cache_root, version, offline)?.0)
+}
+
+fn resolve_bundle(
+    explicit: Option<&Path>,
+    cache_root: &Path,
+    version: &str,
+    offline: bool,
+) -> Result<(PathBuf, Option<String>)> {
+    validate_version(version)?;
     if let Some(p) = explicit {
         if !p.exists() {
             bail!("bundle file not found: {}", p.display());
         }
-        return Ok(p.to_path_buf());
+        return Ok((p.to_path_buf(), None));
     }
     if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH")
         && !env_path.is_empty()
     {
         let p = PathBuf::from(env_path);
         if p.exists() {
-            return Ok(p);
+            return Ok((p, None));
         }
     }
 
     let ver_dir = cache_root.join(format!("v{version}"));
     let cached = ver_dir.join("unkernel.wasm");
-    let expected_sha = if version == DEFAULT_UNKERNEL_VERSION {
-        Some(DEFAULT_BUNDLE_SHA256)
-    } else {
-        None
-    };
-
-    if cached.exists() {
-        if let Some(exp) = expected_sha {
-            if sha256_file(&cached).ok().as_deref() == Some(exp) {
-                return Ok(cached);
-            }
-        } else {
-            return Ok(cached);
-        }
+    let expected_sha = bundle_pin(version)?;
+    if fs::metadata(&cached).is_ok_and(|m| m.is_file() && m.len() <= MAX_BUNDLE_BYTES)
+        && sha256_file(&cached).is_ok_and(|sha| sha == expected_sha)
+    {
+        return Ok((cached, Some(expected_sha)));
     }
 
     if offline {
@@ -343,8 +374,8 @@ pub fn resolve_bundle_path(
         format!("https://cdn.jsdelivr.net/npm/unkernel@{version}/dist/unkernel.wasm"),
         format!("https://unpkg.com/unkernel@{version}/dist/unkernel.wasm"),
     ];
-    download_to_file(&urls, &cached, expected_sha, None)?;
-    Ok(cached)
+    download_to_file(&urls, &cached, &expected_sha, None)?;
+    Ok((cached, Some(expected_sha)))
 }
 
 /// Ensure the named distro image (`alpine`, `debian`, etc.) is available locally.
@@ -355,6 +386,7 @@ pub fn resolve_distro_path(
     version: &str,
     offline: bool,
 ) -> Result<Option<PathBuf>> {
+    validate_version(version)?;
     if let Some(p) = explicit_file {
         if !p.exists() {
             bail!("distro image not found: {}", p.display());
@@ -411,7 +443,7 @@ pub fn resolve_distro_path(
     }
     let dest = ver_dir.join(&entry.file);
     let img_url = format!("{base}{}", entry.file);
-    download_to_file(&[img_url], &dest, Some(&entry.sha256), Some(entry.size))?;
+    download_to_file(&[img_url], &dest, &entry.sha256, Some(entry.size))?;
     Ok(Some(dest))
 }
 
@@ -435,6 +467,12 @@ fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
         .into_iter()
         .find(|d| d.name == name)
         .ok_or_else(|| format_err!("distro {name:?} not found in {index_url}"))?;
+    if entry.size > MAX_DISTRO_BYTES
+        || entry.sha256.len() != 64
+        || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        bail!("invalid distro size or SHA-256 in release index");
+    }
     if !entry
         .file
         .as_bytes()
@@ -452,17 +490,6 @@ fn fetch_distro_entry(base: &str, name: &str) -> Result<DistroEntry> {
     Ok(entry)
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct FreebsdBuildJson {
-    files: FreebsdBuildFiles,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct FreebsdBuildFiles {
-    kernel: String,
-    root: String,
-}
-
 fn prepare_freebsd_artifacts(
     engine: &Engine,
     cache_root: &Path,
@@ -476,48 +503,58 @@ fn prepare_freebsd_artifacts(
     let kernel_path = fb_dir.join("freebsd.wasm");
     let root_path = fb_dir.join("freebsd-minimal.uzip");
 
-    if !kernel_path.exists() || !root_path.exists() {
+    // FreeBSD build published 2026-12-04, stass/freebsd-src-wasm@6fb6d500.
+    const KERNEL_SHA: &str = "47269b8784341b764df49efb7e4571ecfd7abcd63d2b7f7afd45688e90ae32d7";
+    const ROOT_SHA: &str = "a1934b33d607369e7aa240028a41a47f91f6b5c8dff23772d4c31a2c17c07334";
+    const KERNEL_SIZE: u64 = 5_067_664;
+    for (path, filename, sha, size) in [
+        (
+            &kernel_path,
+            "kernel-47269b8784341b76.wasm",
+            KERNEL_SHA,
+            KERNEL_SIZE,
+        ),
+        (
+            &root_path,
+            "minimal-a1934b33d607369e.uzip",
+            ROOT_SHA,
+            52_621_312,
+        ),
+    ] {
+        if fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size)
+            && sha256_file(path).is_ok_and(|digest| digest == sha)
+        {
+            continue;
+        }
         if offline {
             bail!(
-                "FreeBSD artifacts not cached at {} and --offline is set",
-                fb_dir.display()
+                "verified FreeBSD artifact missing at {} in offline mode",
+                path.display()
             );
         }
-        let resp = ureq::get(&format!("{FREEBSD_BASE}build.json"))
-            .set("User-Agent", "unkernel-rs")
-            .call()
-            .context("fetch freebsd.deglitch.com/build.json")?;
-        let build: FreebsdBuildJson = serde_json::from_reader(resp.into_reader())
-            .context("parse freebsd.deglitch.com/build.json")?;
-        if !kernel_path.exists() {
-            download_to_file(
-                &[format!("{FREEBSD_BASE}{}", build.files.kernel)],
-                &kernel_path,
-                None,
-                None,
-            )?;
-        }
-        if !root_path.exists() {
-            download_to_file(
-                &[format!("{FREEBSD_BASE}{}", build.files.root)],
-                &root_path,
-                None,
-                None,
-            )?;
-        }
+        download_to_file(
+            &[format!("{FREEBSD_BASE}{filename}")],
+            path,
+            sha,
+            Some(size),
+        )?;
     }
 
     let t0 = Instant::now();
-    let kernel_sha = sha256_file(&kernel_path)?;
     let cwasm_name = format!(
-        "freebsd-{}-wt48-mg1-{}-ep{}.cwasm",
-        &kernel_sha[..12],
+        "freebsd-{KERNEL_SHA}-wt48-mg1-{}-ep{}.cwasm",
         std::env::consts::ARCH,
         if epoch_enabled { 1 } else { 0 }
     );
     let cwasm_path = fb_dir.join(cwasm_name);
     let (module, from_cwasm_cache) = load_or_compile(engine, &cwasm_path, cache_mode, || {
-        let raw = fs::read(&kernel_path)?;
+        let mut raw = Vec::new();
+        File::open(&kernel_path)?
+            .take(KERNEL_SIZE + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() as u64 != KERNEL_SIZE || sha256_hex(&raw) != KERNEL_SHA {
+            bail!("FreeBSD kernel checksum mismatch");
+        }
         let patched = crate::kwpatch::ensure_mutable_globals_exported(&raw)?;
         Module::new(engine, patched)
     })?;
@@ -577,6 +614,7 @@ pub fn prepare_artifacts_for_cpus(
     cache_mode: KernelCacheMode,
     cpus: u32,
 ) -> Result<ResolvedArtifacts> {
+    validate_version(version)?;
     if !(1..=crate::host::MAX_VCPUS).contains(&cpus) {
         bail!("unsupported vCPU count {cpus}");
     }
@@ -590,7 +628,8 @@ pub fn prepare_artifacts_for_cpus(
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
 
-    let bundle_path = resolve_bundle_path(bundle_override, cache_root, version, offline)?;
+    let (bundle_path, expected_sha) =
+        resolve_bundle(bundle_override, cache_root, version, offline)?;
     let distro_path = resolve_distro_path(
         distro_name,
         distro_file_override,
@@ -600,9 +639,17 @@ pub fn prepare_artifacts_for_cpus(
     )?;
 
     let t0 = Instant::now();
-    let bundle_bytes =
-        fs::read(&bundle_path).with_context(|| format!("read {}", bundle_path.display()))?;
+    let mut bundle_bytes = Vec::new();
+    File::open(&bundle_path)?
+        .take(MAX_BUNDLE_BYTES + 1)
+        .read_to_end(&mut bundle_bytes)?;
+    if bundle_bytes.len() as u64 > MAX_BUNDLE_BYTES {
+        bail!("kernel bundle exceeds size limit");
+    }
     let bundle_sha = sha256_hex(&bundle_bytes);
+    if expected_sha.as_ref().is_some_and(|pin| pin != &bundle_sha) {
+        bail!("kernel bundle checksum mismatch");
+    }
     // Keep the existing single-CPU filename for the pinned upstream kernel.
     let cache_id = if bundle_sha == DEFAULT_BUNDLE_SHA256 {
         &DEFAULT_SMP_SHA256[..12]
@@ -653,20 +700,17 @@ fn load_or_compile(
     if mode == KernelCacheMode::MemoryOnly {
         return Ok((compile()?, false));
     }
-    if mode == KernelCacheMode::Reuse && cache_path.is_file() {
-        // SAFETY: the configured native-code cache must be writable only by trusted
-        // users. Writers publish serialized modules by atomic replacement.
-        if let Ok(module) = unsafe { Module::deserialize_file(engine, cache_path) } {
-            return Ok((module, true));
-        }
+    let Some(key) = native::key_for(cache_path) else {
+        return Ok((compile()?, false));
+    };
+    if mode == KernelCacheMode::Reuse
+        && let Some(module) = native::load(engine, cache_path, &key)
+    {
+        return Ok((module, true));
     }
     let module = compile()?;
-    if let Some(dir) = cache_path.parent()
-        && let Ok(serialized) = module.serialize()
-        && let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
-        && file.write_all(&serialized).is_ok()
-    {
-        let _ = file.persist(cache_path);
+    if let Ok(serialized) = module.serialize() {
+        let _ = native::store(cache_path, &key, &serialized);
     }
     Ok((module, false))
 }
@@ -703,12 +747,33 @@ mod tests {
         assert!(!load_or_compile(&engine, &path, MemoryOnly, compile)?.1);
         assert!(!path.exists());
         assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
+        if native::key_for(&path).is_none() {
+            // On hosts without a private key store every request compiles from Wasm.
+            assert!(!path.exists());
+            assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
+            return Ok(());
+        }
         let (_, hit) = load_or_compile(&Engine::default(), &path, Reuse, || {
             bail!("unexpected miss")
         })?;
         assert!(hit);
+        let copied = dir.path().join("another-kernel.cwasm");
+        fs::copy(&path, &copied)?;
+        assert!(!load_or_compile(&engine, &copied, Reuse, compile)?.1);
+        let mut altered = fs::read(&path)?;
+        *altered.last_mut().unwrap() ^= 1;
+        fs::write(&path, altered)?;
+        assert!(!load_or_compile(&engine, &path, Reuse, compile)?.1);
         assert!(!load_or_compile(&engine, &path, MemoryOnly, compile)?.1);
         assert!(!load_or_compile(&engine, &path, Rebuild, compile)?.1);
         Ok(())
+    }
+
+    #[test]
+    fn release_versions_are_single_cache_components() {
+        assert!(validate_version(DEFAULT_UNKERNEL_VERSION).is_ok());
+        for version in ["", "../local", "1/test", "1\\test", "1?x", "1."] {
+            assert!(validate_version(version).is_err());
+        }
     }
 }

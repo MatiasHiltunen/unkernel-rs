@@ -2517,6 +2517,7 @@ struct ArtifactCacheKey {
     distro_file: Option<PathBuf>,
     cache_root: PathBuf,
     unkernel_version: String,
+    bundle_pin: Option<String>,
 }
 
 #[derive(Clone)]
@@ -2544,6 +2545,7 @@ fn load_cached_artifacts(
         distro_file: cfg.distro_file.clone(),
         cache_root: cache_root.to_path_buf(),
         unkernel_version: cfg.unkernel_version.clone(),
+        bundle_pin: std::env::var("UNKERNEL_RS_BUNDLE_SHA256").ok(),
     };
 
     if !cfg.rebuild_cache
