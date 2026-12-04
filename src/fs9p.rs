@@ -165,10 +165,50 @@ struct CowLayer {
     image_metadata: Option<ImageMetadata>,
     #[serde(deserialize_with = "deserialize_cow_entries")]
     entries: BTreeMap<String, CowEntry>,
+    #[serde(deserialize_with = "deserialize_opaque_dirs")]
     opaque_dirs: HashSet<String>,
     /// Incremented on `discard_workspace` so Linux `v9fs` allocates fresh inodes with exact
     /// reverted `i_size` instead of reusing stale cached `struct inode` entries.
     discard_gen: u64,
+}
+
+const MAX_ENTRIES: usize = 2048;
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_LINK_BYTES: usize = 4096;
+
+fn valid_overlay_path(key: &str) -> bool {
+    key.len() <= MAX_PATH_BYTES
+        && key.split('/').count() <= 64
+        && (key.is_empty() || key.split('/').all(|c| validate_component(c).is_ok()))
+}
+
+fn deserialize_opaque_dirs<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<HashSet<String>, D::Error> {
+    struct OpaqueDirs;
+    impl<'de> Visitor<'de> for OpaqueDirs {
+        type Value = HashSet<String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("bounded workspace directories")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut paths = HashSet::new();
+            while let Some(path) = seq.next_element::<String>()? {
+                if paths.len() >= MAX_ENTRIES
+                    || path.is_empty()
+                    || !valid_overlay_path(&path)
+                    || !paths.insert(path)
+                {
+                    return Err(A::Error::custom("invalid or excessive opaque directories"));
+                }
+            }
+            Ok(paths)
+        }
+    }
+    d.deserialize_seq(OpaqueDirs)
 }
 
 fn deserialize_cow_entries<'de, D: serde::Deserializer<'de>>(
@@ -190,12 +230,17 @@ fn deserialize_cow_entries<'de, D: serde::Deserializer<'de>>(
             let mut entries = BTreeMap::new();
             let mut remaining = WORKSPACE_BLOCK_LIMIT;
             while let Some(key) = map.next_key::<String>()? {
-                if (!key.is_empty() && key.split('/').any(|name| validate_component(name).is_err()))
+                if entries.len() >= MAX_ENTRIES
+                    || !valid_overlay_path(&key)
                     || entries.contains_key(&key)
                 {
                     return Err(A::Error::custom("invalid or duplicate workspace path"));
                 }
                 let entry = map.next_value::<CowEntry>()?;
+                if matches!(&entry, CowEntry::Symlink {target,..} if target.len() > MAX_LINK_BYTES)
+                {
+                    return Err(A::Error::custom("excessive workspace link target"));
+                }
                 remaining = remaining
                     .checked_sub(entry.block_count())
                     .ok_or_else(|| A::Error::custom("snapshot workspace exceeds its data limit"))?;
@@ -209,6 +254,8 @@ fn deserialize_cow_entries<'de, D: serde::Deserializer<'de>>(
 }
 
 const ARCHIVE_WORKSPACE_BLOCK_LIMIT: usize = 2 * WORKSPACE_BLOCK_LIMIT;
+const MAX_WORKSPACES: usize = 64;
+const ARCHIVE_WORKSPACE_METADATA_LIMIT: usize = 4 * MAX_ENTRIES;
 
 pub(crate) fn serialize_workspace_snapshots<S: serde::Serializer>(
     workspaces: &[WorkspaceSnapshot],
@@ -218,7 +265,14 @@ pub(crate) fn serialize_workspace_snapshots<S: serde::Serializer>(
         .iter()
         .map(|workspace| workspace.layer.block_count())
         .sum();
-    if blocks > ARCHIVE_WORKSPACE_BLOCK_LIMIT {
+    let metadata: usize = workspaces
+        .iter()
+        .map(|w| w.layer.entries.len() + w.layer.opaque_dirs.len())
+        .sum();
+    if workspaces.len() > MAX_WORKSPACES
+        || metadata > ARCHIVE_WORKSPACE_METADATA_LIMIT
+        || blocks > ARCHIVE_WORKSPACE_BLOCK_LIMIT
+    {
         return Err(serde::ser::Error::custom(
             "snapshot workspaces exceed their archive budget",
         ));
@@ -244,12 +298,19 @@ pub(crate) fn deserialize_workspace_snapshots<'de, D: serde::Deserializer<'de>>(
         ) -> std::result::Result<Self::Value, A::Error> {
             let mut workspaces = Vec::new();
             let mut remaining = ARCHIVE_WORKSPACE_BLOCK_LIMIT;
+            let mut metadata_left = ARCHIVE_WORKSPACE_METADATA_LIMIT;
             while let Some(workspace) = seq.next_element::<WorkspaceSnapshot>()? {
                 remaining = remaining
                     .checked_sub(workspace.layer.block_count())
                     .ok_or_else(|| {
                         A::Error::custom("snapshot workspaces exceed their archive budget")
                     })?;
+                if workspaces.len() >= MAX_WORKSPACES {
+                    return Err(A::Error::custom("too many workspaces"));
+                }
+                metadata_left = metadata_left
+                    .checked_sub(workspace.layer.entries.len() + workspace.layer.opaque_dirs.len())
+                    .ok_or_else(|| A::Error::custom("workspace metadata exceeds archive limit"))?;
                 workspaces.push(workspace);
             }
             Ok(workspaces)
@@ -315,6 +376,15 @@ fn synthetic_ino_with_epoch(rel: &Path, epoch: u64) -> u64 {
 }
 
 impl CowLayer {
+    fn reserve_entry(&self, key: &str) -> std::result::Result<(), u32> {
+        if !valid_overlay_path(key)
+            || (self.entries.len() >= MAX_ENTRIES && !self.entries.contains_key(key))
+        {
+            return Err(ENOSPC);
+        }
+        Ok(())
+    }
+
     fn backing_mode(&self, rel: &Path, meta: &Metadata) -> std::result::Result<u32, u32> {
         if let Some(image) = &self.image_metadata
             && let Some(mode) = image.mode(rel).map_err(io_to_errno)?
@@ -469,6 +539,7 @@ impl CowLayer {
         edit: impl FnOnce(&mut CowFile, &mut u32, &mut u64, usize) -> std::result::Result<(), u32>,
     ) -> std::result::Result<(), u32> {
         let key = norm_rel_key(rel);
+        self.reserve_entry(&key)?;
         let budget = WORKSPACE_BLOCK_LIMIT - self.block_count();
         if let Some(entry) = self.entries.get_mut(&key) {
             return match entry {
@@ -510,6 +581,9 @@ impl CowLayer {
             && let Ok(rd) = host_path.root.read_dir(&host_path.rel)
         {
             for dent in rd.flatten() {
+                if by_name.len() >= MAX_ENTRIES {
+                    return Err(ENOSPC);
+                }
                 let Ok(meta) = dent.metadata() else { continue };
                 let name = dent.file_name().to_string_lossy().into_owned();
                 let child_rel = dir_rel.join(&name);
@@ -614,6 +688,7 @@ impl CowLayer {
         if st.is_dir && !self.merged_children(host_root, rel)?.is_empty() {
             return Err(ENOTEMPTY);
         }
+        self.reserve_entry(&key)?;
         self.purge_subtree(&key);
         self.entries.insert(key, CowEntry::Whiteout);
         Ok(())
@@ -629,6 +704,7 @@ impl CowLayer {
     ) -> std::result::Result<(), u32> {
         let src_key = norm_rel_key(src_rel);
         let dst_key = norm_rel_key(dst_rel);
+        staged.reserve_entry(&dst_key)?;
         let st = self.stat_entry(host_root, src_rel)?;
         if st.is_dir {
             let children = self.merged_children(host_root, src_rel)?;
@@ -663,6 +739,9 @@ impl CowLayer {
             );
         } else {
             let target = self.read_link(host_root, src_rel)?;
+            if target.len() > MAX_LINK_BYTES {
+                return Err(ENOSPC);
+            }
             staged.entries.insert(
                 dst_key,
                 CowEntry::Symlink {
@@ -707,6 +786,17 @@ impl CowLayer {
         let mut budget = WORKSPACE_BLOCK_LIMIT - kept;
         let mut staged = CowLayer::default();
         self.stage_rename(host_root, from_rel, to_rel, &mut staged, &mut budget)?;
+        let keep = |key: &&String| {
+            *key != &from_key
+                && *key != &to_key
+                && !key.starts_with(&from_prefix)
+                && !key.starts_with(&to_prefix)
+        };
+        if self.entries.keys().filter(keep).count() + 1 + staged.entries.len() > MAX_ENTRIES
+            || self.opaque_dirs.iter().filter(keep).count() + staged.opaque_dirs.len() > MAX_ENTRIES
+        {
+            return Err(ENOSPC);
+        }
         self.purge_subtree(&from_key);
         self.purge_subtree(&to_key);
         self.entries.insert(from_key, CowEntry::Whiteout);
@@ -1939,6 +2029,7 @@ impl P9ConnSession {
                     self.gate_fs_write(&exp, "create", &new_rel, None)?;
                     let st = {
                         let mut g = cow.lock().unwrap();
+                        g.reserve_entry(&norm_rel_key(&new_rel))?;
                         if existing.is_some() {
                             if (flags & O_EXCL) != 0 {
                                 return Err(EEXIST);
@@ -2033,6 +2124,7 @@ impl P9ConnSession {
                 if let Some(cow) = &exp.cow {
                     let st = {
                         let mut g = cow.lock().unwrap();
+                        g.reserve_entry(&norm_rel_key(&new_rel))?;
                         if g.stat_entry(&exp.root, &new_rel).is_ok() {
                             return Err(EEXIST);
                         }
@@ -2043,6 +2135,9 @@ impl P9ConnSession {
                                 .and_then(|hp| hp.metadata().ok())
                                 .is_some()
                         {
+                            if g.opaque_dirs.len() >= MAX_ENTRIES && !g.opaque_dirs.contains(&key) {
+                                return Err(ENOSPC);
+                            }
                             g.opaque_dirs.insert(key.clone());
                         }
                         g.entries.insert(
@@ -2084,10 +2179,14 @@ impl P9ConnSession {
                     f.rel_path.clone()
                 };
                 let new_rel = parent_rel.join(name);
+                if target.len() > MAX_LINK_BYTES {
+                    return Err(ENOSPC);
+                }
                 self.gate_fs_write(&exp, "symlink", &new_rel, None)?;
                 if let Some(cow) = &exp.cow {
                     let st = {
                         let mut g = cow.lock().unwrap();
+                        g.reserve_entry(&norm_rel_key(&new_rel))?;
                         if g.stat_entry(&exp.root, &new_rel).is_ok() {
                             return Err(EEXIST);
                         }
@@ -2346,6 +2445,7 @@ impl P9ConnSession {
                         } else if stat.is_dir
                             && let Some(mode) = new_mode
                         {
+                            g.reserve_entry(&norm_rel_key(&rel_path))?;
                             g.entries.insert(
                                 norm_rel_key(&rel_path),
                                 CowEntry::Dir {
@@ -2387,6 +2487,11 @@ impl P9ConnSession {
                 let fid = r.u32()?;
                 let offset = r.u64()? as usize;
                 let count = r.u32()? as usize;
+                for (other, state) in &mut self.fids {
+                    if *other != fid {
+                        state.dir_entries = None;
+                    }
+                }
                 let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
                 if !f.is_dir {
                     return Err(ENOTDIR);
@@ -2440,6 +2545,9 @@ impl P9ConnSession {
                             .read_dir(&host_path.rel)
                             .map_err(io_to_errno)?
                         {
+                            if entries.len() >= MAX_ENTRIES {
+                                return Err(ENOSPC);
+                            }
                             let Ok(dent) = dent else { continue };
                             let Ok(meta) = dent.metadata() else { continue };
                             let name = dent.file_name().to_string_lossy().into_owned();
@@ -2617,6 +2725,7 @@ fn format_guest_rel(mount_root: &str, rel: &Path) -> String {
 
 fn validate_component(name: &str) -> std::result::Result<(), u32> {
     if name.is_empty()
+        || name.len() > 255
         || name == "."
         || name == ".."
         || name.contains('/')
@@ -2639,7 +2748,11 @@ fn step_rel(base: &Path, name: &str) -> std::result::Result<PathBuf, u32> {
         Ok(base.to_path_buf())
     } else {
         validate_component(name)?;
-        Ok(base.join(name))
+        let next = base.join(name);
+        if !valid_overlay_path(&norm_rel_key(&next)) {
+            return Err(EINVAL);
+        }
+        Ok(next)
     }
 }
 
@@ -3084,6 +3197,18 @@ mod tests {
         assert_eq!(fs::read(path.join("note"))?, b"replacement");
         assert_eq!(fs::read(temp.path().join("moved/note"))?, b"editedal");
         Ok(())
+    }
+
+    #[test]
+    fn metadata_budget_charges_empty_files_and_whiteouts() {
+        let mut layer = CowLayer::default();
+        for index in 0..MAX_ENTRIES {
+            layer.entries.insert(index.to_string(), CowEntry::Whiteout);
+        }
+        assert_eq!(layer.block_count(), 0);
+        assert!(layer.reserve_entry("1").is_ok());
+        assert_eq!(layer.reserve_entry("new"), Err(ENOSPC));
+        assert!(!valid_overlay_path(&vec!["dir"; 65].join("/")));
     }
 
     #[test]
