@@ -10,6 +10,7 @@ pub mod jit;
 mod kernel_wait;
 pub mod kwpatch;
 pub mod kwtty;
+mod limits;
 pub mod mcp;
 pub mod monitor;
 pub mod net;
