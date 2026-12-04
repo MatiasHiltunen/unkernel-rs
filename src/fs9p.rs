@@ -3213,9 +3213,18 @@ mod tests {
             &path,
             cap_tempfile::ambient_authority(),
         )?);
-        fs::rename(&path, temp.path().join("moved"))?;
-        fs::create_dir(&path)?;
-        fs::write(path.join("note"), b"replacement")?;
+        let moved = temp.path().join("moved");
+        #[cfg(not(windows))]
+        {
+            fs::rename(&path, &moved)?;
+            fs::create_dir(&path)?;
+            fs::write(path.join("note"), b"replacement")?;
+        }
+        #[cfg(windows)]
+        {
+            // The open export handle denies delete sharing, which also prevents renaming.
+            fs::rename(&path, &moved).expect_err("Windows holds the export directory open");
+        }
         let mut layer = CowLayer::default();
         assert_eq!(
             layer.read_file(&root, Path::new("note")).unwrap().unwrap(),
@@ -3227,8 +3236,15 @@ mod tests {
             })
             .unwrap();
         layer.commit(&root, "/work")?;
+        #[cfg(windows)]
+        {
+            drop(root);
+            fs::rename(&path, &moved)?;
+        }
+        #[cfg(not(windows))]
         assert_eq!(fs::read(path.join("note"))?, b"replacement");
-        assert_eq!(fs::read(temp.path().join("moved/note"))?, b"editedal");
+        assert_eq!(fs::read(moved.join("note"))?, b"editedal");
+        assert_eq!(fs::read_dir(moved)?.count(), 1);
         Ok(())
     }
 
