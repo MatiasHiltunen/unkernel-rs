@@ -8,6 +8,7 @@
 //!   and multicast IPv4 targets by default unless `allow_lan = true`.
 //! - Optional `allow_hosts` domain allowlist enforced on BOTH DNS lookup and TCP connect.
 
+mod preface;
 use crate::limits::{FrameQueue, WorkerPermit, Workers};
 use crate::monitor::{
     ApprovalKind, AuditEvent, Monitor, extract_http_request, extract_tls_sni, format_net_target,
@@ -18,6 +19,7 @@ use crate::tls_inspect::{
     summarize_tls_plaintext,
 };
 use crate::vmi::ProcInfo;
+use preface::Preface;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -213,6 +215,8 @@ struct TcpConn {
     bytes_tx: u64,
     bytes_rx: u64,
     inspected_first_tx: bool,
+    preface: Preface,
+    tx_lock: Arc<Mutex<()>>,
     connected_ok: bool,
     vmi_tls: Option<Arc<Mutex<VmiTlsInspector>>>,
     mitm: Option<Arc<Mutex<MitmSession>>>,
@@ -1105,6 +1109,8 @@ impl NetStack {
                 bytes_tx: 0,
                 bytes_rx: 0,
                 inspected_first_tx: false,
+                preface: Preface::default(),
+                tx_lock: Arc::default(),
                 connected_ok: false,
                 vmi_tls: None,
                 mitm: None,
@@ -1707,6 +1713,8 @@ impl NetStack {
             bytes_tx: 0,
             bytes_rx: 0,
             inspected_first_tx: true,
+            preface: Preface::default(),
+            tx_lock: Arc::default(),
             connected_ok: false,
             vmi_tls: None,
             mitm: None,
@@ -1917,6 +1925,8 @@ impl NetStack {
         win: u16,
         payload: &[u8],
     ) {
+        let tx_lock = conn.lock().unwrap().tx_lock.clone();
+        let _tx = tx_lock.lock().unwrap();
         let mut to_write: Option<(TcpStream, Vec<u8>, bool)> = None;
         let mut start_inbound_rx: Option<TcpStream> = None;
         let mut should_close = false;
@@ -2106,6 +2116,31 @@ impl NetStack {
         }
 
         if let Some((mut s, data, fin)) = to_write {
+            let data = {
+                let mut c = conn.lock().unwrap();
+                if (self.mitm_ca.is_none() && self.vmi_tls.is_none())
+                    || (c.key.dst_ip == GW_IP
+                        && c.domain
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("hostfwd:")))
+                {
+                    data
+                } else {
+                    let key = c.key;
+                    let result = c.preface.filter(data, false, key.dst_port, |_| false);
+                    match result {
+                        Ok(data) if !(fin && c.preface.pending()) => data,
+                        _ => {
+                            drop(c);
+                            self.reject_conn(conn);
+                            return;
+                        }
+                    }
+                }
+            };
+            if data.is_empty() && !fin {
+                return;
+            }
             if !data.is_empty() {
                 // Track tx bytes, inspect first outbound packet, and lazily attach MITM or VMI TLS
                 let (dst_ip, dst_port, eff_domain, proc_info, mitm, vmi_tls) = {
@@ -2115,7 +2150,8 @@ impl NetStack {
                     if first {
                         c.inspected_first_tx = true;
                         let ip_s = Ipv4Addr::from(c.key.dst_ip).to_string();
-                        if let Some(sni) = extract_tls_sni(&data) {
+                        if let Some(sni) = c.preface.sni.clone().or_else(|| extract_tls_sni(&data))
+                        {
                             c.sni = Some(sni.clone());
                             if let Some(mon) = &self.monitor {
                                 mon.emit(AuditEvent::NetTlsSni {
@@ -2140,13 +2176,16 @@ impl NetStack {
                             });
                         }
 
-                        if looks_like_tls_client_hello(&data) {
+                        if c.preface.tls {
                             if let Some(ca) = &self.mitm_ca {
                                 let target =
                                     c.sni.clone().or_else(|| c.domain.clone()).unwrap_or(ip_s);
-                                if let Ok(sess) = ca.start_session(&target) {
-                                    c.mitm = Some(Arc::new(Mutex::new(sess)));
-                                }
+                                let Ok(sess) = ca.start_session(&target) else {
+                                    drop(c);
+                                    self.reject_conn(conn);
+                                    return;
+                                };
+                                c.mitm = Some(Arc::new(Mutex::new(sess)));
                             } else if let Some(ctx) = &self.vmi_tls {
                                 c.vmi_tls =
                                     Some(Arc::new(Mutex::new(VmiTlsInspector::new(ctx.clone()))));
@@ -2246,7 +2285,7 @@ impl NetStack {
                 if c.state == TcpState::Closed {
                     continue;
                 }
-                if (c.state == TcpState::Connecting
+                if ((c.preface.pending() || c.state == TcpState::Connecting)
                     && c.opened_at.elapsed() > Duration::from_secs(30))
                     || (c.state == TcpState::Established
                         && c.bytes_tx == 0
