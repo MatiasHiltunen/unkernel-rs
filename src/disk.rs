@@ -2,7 +2,7 @@
 //! overlay disk) and native `KWSPARS1` (optional gzip) sparse disk template unpacker.
 
 use crate::snapshot::SnapshotBytes;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Deserialize, Serialize};
@@ -123,90 +123,73 @@ pub fn create_disk_from_kwsparse(dest: &Path, raw_or_gz: &[u8]) -> Result<u64> {
     if raw_or_gz.is_empty() {
         bail!("bundle contains no unkernel.datadisk template");
     }
-    let decoded;
-    let bytes: &[u8] = if raw_or_gz.len() >= 2 && raw_or_gz[0] == 0x1f && raw_or_gz[1] == 0x8b {
-        let mut gz = GzDecoder::new(raw_or_gz);
-        let mut out = Vec::new();
-        gz.read_to_end(&mut out)
-            .context("gunzip unkernel.datadisk")?;
-        decoded = out;
-        &decoded
+    if raw_or_gz.starts_with(&[0x1f, 0x8b]) {
+        let mut gz = GzDecoder::new(raw_or_gz.take(64 * 1024));
+        if gz.header().is_none() {
+            bail!("invalid or oversized gzip disk header");
+        }
+        gz.get_mut().set_limit(u64::MAX);
+        let (file, size) = unpack_sparse(dest, &mut gz)?;
+        if !gz.into_inner().into_inner().is_empty() {
+            bail!("trailing gzip disk data");
+        }
+        file.persist(dest)?;
+        Ok(size)
     } else {
-        raw_or_gz
-    };
+        let (file, size) = unpack_sparse(dest, &mut &*raw_or_gz)?;
+        file.persist(dest)?;
+        Ok(size)
+    }
+}
 
-    if bytes.len() < KWSPARSE_HEADER || &bytes[0..8] != KWSPARSE_MAGIC {
+fn unpack_sparse(dest: &Path, reader: &mut impl Read) -> Result<(tempfile::NamedTempFile, u64)> {
+    let mut header = [0; KWSPARSE_HEADER];
+    reader.read_exact(&mut header)?;
+    if &header[..8] != KWSPARSE_MAGIC {
         bail!("not a KWSPARS1 disk template");
     }
-    let size = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    let block_size = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
-    let nblocks = u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
-
-    if block_size < 512 || !block_size.is_power_of_two() {
-        bail!("kwsparse: invalid block size {block_size}");
-    }
-    let data_at = KWSPARSE_HEADER + 8 * nblocks;
-    let expected_len = data_at
-        .checked_add(nblocks * block_size)
-        .ok_or_else(|| wasmtime::format_err!("kwsparse size overflow"))?;
-    if bytes.len() != expected_len {
-        bail!(
-            "kwsparse: {} bytes != expected {} for {} blocks",
-            bytes.len(),
-            expected_len,
-            nblocks
-        );
-    }
-
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
+    let size = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let block = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
+    if size == 0
+        || size > MAX_SNAPSHOT_DISK_SIZE
+        || !(512..=1 << 20).contains(&block)
+        || !block.is_power_of_two()
+        || count as u64 > size / block as u64
+        || count > (256 << 20) / block
     {
-        fs::create_dir_all(parent).with_context(|| format!("mkdir {}", parent.display()))?;
+        bail!("invalid or oversized sparse disk geometry");
     }
-
-    let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
-    let res = (|| -> Result<()> {
-        let f = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&tmp)
-            .with_context(|| format!("create {}", tmp.display()))?;
-        #[cfg(windows)]
-        mark_sparse(&f);
-        f.set_len(size)?;
-        let mut prev: i64 = -1;
-        for i in 0..nblocks {
-            let idx = u64::from_le_bytes(
-                bytes[KWSPARSE_HEADER + 8 * i..KWSPARSE_HEADER + 8 * (i + 1)]
-                    .try_into()
-                    .unwrap(),
-            );
-            let off = idx
-                .checked_mul(block_size as u64)
-                .ok_or_else(|| wasmtime::format_err!("kwsparse offset overflow"))?;
-            if (idx as i64) <= prev || off + (block_size as u64) > size {
-                bail!("kwsparse: invalid or unsorted block index {idx}");
-            }
-            prev = idx as i64;
-            let blk = &bytes[data_at + i * block_size..data_at + (i + 1) * block_size];
-            file_write_all_at(&f, blk, off)?;
+    let mut offsets = Vec::new();
+    offsets.try_reserve_exact(count)?;
+    for _ in 0..count {
+        let mut bytes = [0; 8];
+        reader.read_exact(&mut bytes)?;
+        let index = u64::from_le_bytes(bytes);
+        if index >= size / block as u64 || offsets.last().is_some_and(|&last| index <= last) {
+            bail!("invalid sparse disk index");
         }
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        offsets.push(index);
     }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file = tempfile::NamedTempFile::new_in(parent)?;
     #[cfg(windows)]
-    if dest.exists() {
-        let _ = fs::remove_file(dest);
+    mark_sparse(file.as_file());
+    file.as_file().set_len(size)?;
+    let mut buf = vec![0; block];
+    for index in offsets {
+        reader.read_exact(&mut buf)?;
+        file_write_all_at(file.as_file(), &buf, index * block as u64)?;
     }
-    fs::rename(&tmp, dest)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), dest.display()))?;
-    Ok(size)
+    if reader.read(&mut [0])? != 0 {
+        bail!("trailing sparse disk bytes");
+    }
+    file.as_file().sync_all()?;
+    Ok((file, size))
 }
 
 const SNAPSHOT_CHUNK_SIZE: usize = 1 << 20;
@@ -808,6 +791,23 @@ impl BlockDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_template_checks_geometry_and_preserves_existing_disk_on_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("disk");
+        let mut raw = KWSPARSE_MAGIC.to_vec();
+        raw.extend(512u64.to_le_bytes());
+        raw.extend(512u32.to_le_bytes());
+        raw.extend(1u32.to_le_bytes());
+        raw.extend(0u64.to_le_bytes());
+        raw.extend([7; 512]);
+        assert_eq!(create_disk_from_kwsparse(&path, &raw)?, 512);
+        raw.push(0);
+        assert!(create_disk_from_kwsparse(&path, &raw).is_err());
+        assert_eq!(fs::read(&path)?, [7; 512]);
+        Ok(())
+    }
 
     #[test]
     fn snapshot_keeps_disk_contents_when_backing_file_changes() -> Result<()> {
