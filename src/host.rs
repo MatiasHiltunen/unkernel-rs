@@ -2091,16 +2091,25 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                         min_wait_ns = min_wait_ns.min(s.deadline.saturating_sub(now));
                     }
                 }
-                let wait = if min_wait_ns == u64::MAX {
-                    Duration::from_millis(50)
-                } else if vm.time_warp && min_wait_ns >= 20_000_000 {
-                    // Brief 2ms yield lets host vsock/net IRQs wake immediately with ~0% idle CPU
-                    Duration::from_millis(2)
+                let warp_start = (vm.time_warp && min_wait_ns != u64::MAX).then(Instant::now);
+                let wait = if warp_start.is_some() {
+                    // Linux can divide a long sleep into thousands of short timers.
+                    // Check IRQs on every poll, but yield to host I/O once per
+                    // 100 ms of skipped guest time instead of sleeping on every tick.
+                    const IO_INTERVAL_NS: u64 = 100_000_000;
+                    let offset = vm.virtual_offset_ns.load(Ordering::Relaxed);
+                    if min_wait_ns >= IO_INTERVAL_NS - offset % IO_INTERVAL_NS {
+                        Duration::from_nanos(min_wait_ns.min(1_000_000))
+                    } else {
+                        Duration::ZERO
+                    }
                 } else {
                     Duration::from_nanos(min_wait_ns.min(50_000_000))
                 };
                 let addr = vm.irq_addr.load(Ordering::Acquire);
-                let timed_out = if addr != 0 {
+                let timed_out = if wait.is_zero() {
+                    true
+                } else if addr != 0 {
                     // Devices and other CPUs wake CPU 0 on the same IRQ word.
                     vm.wait32(caller.data().cpu_id, addr as u64, 0, Some(wait))?
                         == wasmtime::WaitResult::TimedOut as i32
@@ -2109,18 +2118,17 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     true
                 };
                 let stdin_len = vm.wake_mu.lock().unwrap().len();
-                if vm.time_warp
+                if let Some(start) = warp_start
                     && timed_out
-                    && min_wait_ns != u64::MAX
-                    && min_wait_ns >= 20_000_000
                     && stdin_len == 0
                     && vm
                         .atomic_word(addr)
                         .is_some_and(|word| word.load(Ordering::SeqCst) == 0)
                     && !vm.exited.load(Ordering::SeqCst)
                 {
+                    let remaining = min_wait_ns.saturating_sub(start.elapsed().as_nanos() as u64);
                     vm.virtual_offset_ns
-                        .fetch_add(min_wait_ns.min(10_000_000_000), Ordering::Relaxed);
+                        .fetch_add(remaining.min(10_000_000_000), Ordering::Relaxed);
                 }
                 events = collect_ready(stdin_len);
             }
