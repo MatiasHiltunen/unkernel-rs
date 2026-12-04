@@ -5,13 +5,16 @@
 //! unpacks gzip/plain tar layers with OCI whiteout handling into a local cache directory, and
 //! returns the cached rootfs path ready to be mounted `:cow` at `/mnt/oci`.
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use wasmtime::error::Context;
 use wasmtime::{Result, bail, format_err};
 
@@ -44,6 +47,7 @@ pub struct OciImageConfig {
 
 #[derive(Debug, Clone)]
 pub struct OciRootfs {
+    pub(crate) staging: Arc<tempfile::TempDir>,
     pub rootfs_dir: PathBuf,
     pub config: OciImageConfig,
     pub from_cache: bool,
@@ -444,85 +448,47 @@ fn unpack_entry<R: Read>(
 }
 
 /// Fetch (or load from cache) an OCI/Docker image rootfs for the given architecture (`"arm64"`).
-pub fn fetch_oci_rootfs(
-    image_ref: &str,
+#[derive(Serialize, Deserialize)]
+struct ImageRecipe {
+    config: OciImageConfig,
+    layers: Vec<serde_json::Value>,
+}
+
+fn read_recipe(dir: &Dir, name: &str, key: &ring::hmac::Key) -> Option<ImageRecipe> {
+    let mut file = cache_file(dir, name).ok()?;
+    let mut tag = [0; 32];
+    file.read_exact(&mut tag).ok()?;
+    let mut bytes = Vec::new();
+    file.take(3 * MAX_JSON + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > 3 * MAX_JSON {
+        return None;
+    }
+    ring::hmac::verify(key, &bytes, &tag).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn cache_file(dir: &Dir, name: &str) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_tempfile::cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(name, &opts)?.into_std();
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected regular OCI cache file"));
+    }
+    Ok(file)
+}
+
+fn fetch_recipe(
+    registry: &mut Registry,
+    base: &str,
+    parsed: &ImageRef,
     arch: &str,
-    cache_dir: &Path,
-    offline: bool,
-) -> Result<OciRootfs> {
-    let parsed = parse_image_ref(image_ref)?;
-    let mut hasher = Sha256::new();
-    hasher.update(
-        format!(
-            "{}/{}:{}@{}",
-            parsed.registry, parsed.repository, parsed.reference, arch
-        )
-        .as_bytes(),
-    );
-    let key = format!("{:x}", hasher.finalize());
-    // Older caches predate descriptor verification. Only reuse verified pulls.
-    let image_cache = cache_dir.join("oci").join("verified-v1");
-    let image_cache = if cfg!(windows) {
-        image_cache.join("windows-posix-v1")
-    } else {
-        image_cache
-    };
-    let img_dir = image_cache.join(&key[..24]);
-    let rootfs_dir = img_dir.join("rootfs");
-    let ready_marker = img_dir.join(".ready");
-    let cfg_path = img_dir.join("config.json");
-
-    let cached = || -> Result<Option<OciRootfs>> {
-        if !ready_marker.is_file()
-            || !rootfs_dir.is_dir()
-            || (cfg!(windows) && !img_dir.join("metadata").is_dir())
-        {
-            return Ok(None);
-        }
-        let Ok(file) = File::open(&cfg_path) else {
-            return Ok(None);
-        };
-        // A normalized config can contain more punctuation than the upstream JSON.
-        let limit = 2 * MAX_JSON + 1024;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > limit {
-            return Ok(None);
-        }
-        let Ok(config) = serde_json::from_reader(file.take(limit + 1)) else {
-            return Ok(None);
-        };
-        Ok(Some(OciRootfs {
-            rootfs_dir: rootfs_dir.clone(),
-            config,
-            from_cache: true,
-        }))
-    };
-    if let Some(image) = cached()? {
-        return Ok(image);
-    }
-
-    if offline {
-        bail!(
-            "OCI image {image_ref:?} is not cached at {} and offline=true. Fetch it once without offline mode",
-            rootfs_dir.display()
-        );
-    }
-
-    fs::create_dir_all(&img_dir)?;
-    let pull_lock = File::options()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(img_dir.join("pull.lock"))?;
-    pull_lock.lock()?;
-    if let Some(image) = cached()? {
-        return Ok(image);
-    }
-    remove_if_present(&ready_marker)?;
-    let mut registry = Registry::new(&parsed.registry)?;
-    let base = format!("https://{}/v2/{}", parsed.registry, parsed.repository);
-
+    image_ref: &str,
+) -> Result<ImageRecipe> {
     // 1. Fetch manifest (or multi-arch manifest list / OCI index)
     let manifest_url = format!("{base}/manifests/{}", parsed.reference);
     let pinned = parsed
@@ -548,10 +514,9 @@ pub fn fetch_oci_rootfs(
                         .and_then(|v| v.as_str())
                         == Some(arch)
             })
-            .or_else(|| manifests.first())
             .ok_or_else(|| format_err!("OCI index for {image_ref} has no manifests"))?;
         manifest = descriptor_json(
-            &mut registry,
+            registry,
             &format!("{base}/manifests"),
             chosen,
             Some(ACCEPT_MANIFEST),
@@ -561,7 +526,7 @@ pub fn fetch_oci_rootfs(
     // 2. Fetch optional image config blob (env, workdir)
     let mut img_cfg = OciImageConfig::default();
     if let Some(config) = manifest.get("config") {
-        let val = descriptor_json(&mut registry, &format!("{base}/blobs"), config, None)?;
+        let val = descriptor_json(registry, &format!("{base}/blobs"), config, None)?;
         if let Some(c) = val.get("config") {
             if let Some(envs) = c.get("Env").and_then(|v| v.as_array()) {
                 for e in envs.iter().filter_map(|v| v.as_str()) {
@@ -578,18 +543,73 @@ pub fn fetch_oci_rootfs(
         }
     }
 
-    // 3. Download and unpack each layer in order into a staging directory
     let layers = manifest
-        .get("layers")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| format_err!("OCI manifest for {image_ref} missing layers array"))?;
+        .get_mut("layers")
+        .and_then(|v| v.as_array_mut())
+        .ok_or_else(|| format_err!("OCI manifest missing layers"))?;
+    Ok(ImageRecipe {
+        config: img_cfg,
+        layers: std::mem::take(layers),
+    })
+}
 
+/// Each mount owns a fresh private extraction of verified blobs.
+pub fn fetch_oci_rootfs(
+    image_ref: &str,
+    arch: &str,
+    cache_dir: &Path,
+    offline: bool,
+) -> Result<OciRootfs> {
+    let parsed = parse_image_ref(image_ref)?;
+    let mut hasher = Sha256::new();
+    hasher.update(
+        format!(
+            "{}/{}:{}@{}",
+            parsed.registry, parsed.repository, parsed.reference, arch
+        )
+        .as_bytes(),
+    );
+    let key = format!("{:x}", hasher.finalize());
+    fs::create_dir_all(cache_dir)?;
+    let parent = Dir::open_ambient_dir(cache_dir, cap_tempfile::ambient_authority())?;
+    if let Err(e) = parent.create_dir("oci-v2")
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(e.into());
+    }
+    let dir = parent.open_dir_nofollow("oci-v2")?;
+    let recipe_name = format!("{key}.recipe");
+    let signing_key = crate::cache::oci_recipe_key(&key);
+    let mut registry = None;
+    let base = format!("https://{}/v2/{}", parsed.registry, parsed.repository);
+    let cached = signing_key
+        .as_ref()
+        .and_then(|key| read_recipe(&dir, &recipe_name, key));
+    let mut from_cache = cached.is_some();
+    let recipe = match cached {
+        Some(recipe) => recipe,
+        None if offline => bail!(
+            "no authenticated OCI manifest for {image_ref}. Fetch it once without offline mode"
+        ),
+        None => {
+            let client = registry.insert(Registry::new(&parsed.registry)?);
+            fetch_recipe(client, &base, &parsed, arch, image_ref)?
+        }
+    };
+    let layers = &recipe.layers;
     if layers.len() > 128 {
         bail!("OCI image exceeds layer count limit");
     }
     let mut compressed_left: u64 = 2 << 30;
     let mut budget = ExtractBudget::default();
-    let staging = tempfile::tempdir_in(&img_dir)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("unkernel-oci-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let staging = Arc::new(builder.tempdir()?);
     let tmp_rootfs = staging.path().join("rootfs");
     fs::create_dir(&tmp_rootfs)?;
     let metadata_dir = staging.path().join("metadata");
@@ -605,14 +625,35 @@ pub fn fetch_oci_rootfs(
             .get("mediaType")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let blob_url = format!("{base}/blobs/{digest}");
+        let blob_name = format!("{}.blob", registry::sha256(digest)?);
         let mut blob = tempfile::tempfile_in(staging.path())?;
-        copy_verified(
-            registry.get(&blob_url, None)?.into_reader(),
-            &mut blob,
-            digest,
-            size,
-        )?;
+        let verified = cache_file(&dir, &blob_name)
+            .ok()
+            .is_some_and(|file| copy_verified(file, &mut blob, digest, size).is_ok());
+        if !verified {
+            if offline {
+                bail!("verified OCI layer {digest} unavailable offline");
+            }
+            from_cache = false;
+            blob.set_len(0)?;
+            blob.rewind()?;
+            if registry.is_none() {
+                registry = Some(Registry::new(&parsed.registry)?);
+            }
+            let url = format!("{base}/blobs/{digest}");
+            copy_verified(
+                registry.as_mut().unwrap().get(&url, None)?.into_reader(),
+                &mut blob,
+                digest,
+                size,
+            )?;
+            if signing_key.is_some() {
+                blob.rewind()?;
+                let mut tmp = cap_tempfile::TempFile::new(&dir)?;
+                io::copy(&mut blob, &mut tmp)?;
+                tmp.replace(&blob_name)?;
+            }
+        }
         blob.rewind()?;
         if media_type.contains("gzip") || media_type.ends_with("+gzip") || media_type.is_empty() {
             unpack_layer_tar(
@@ -633,26 +674,50 @@ pub fn fetch_oci_rootfs(
         fs::create_dir_all(tmp_rootfs.join(rel))?;
     }
 
-    if metadata.is_some() {
-        let destination = img_dir.join("metadata");
-        remove_if_present(&destination)?;
-        fs::rename(metadata_dir, destination)?;
+    if !from_cache && let Some(key) = &signing_key {
+        let bytes = serde_json::to_vec(&recipe)?;
+        if bytes.len() as u64 > 3 * MAX_JSON {
+            bail!("OCI manifest exceeds cache limit");
+        }
+        let mut tmp = cap_tempfile::TempFile::new(&dir)?;
+        tmp.write_all(ring::hmac::sign(key, &bytes).as_ref())?;
+        tmp.write_all(&bytes)?;
+        tmp.replace(&recipe_name)?;
     }
-    remove_if_present(&rootfs_dir)?;
-    fs::rename(&tmp_rootfs, &rootfs_dir)?;
-    fs::write(&cfg_path, serde_json::to_vec(&img_cfg)?)?;
-    fs::write(&ready_marker, format!("{image_ref}\n"))?;
 
     Ok(OciRootfs {
-        rootfs_dir,
-        config: img_cfg,
-        from_cache: false,
+        staging,
+        rootfs_dir: tmp_rootfs,
+        config: recipe.config,
+        from_cache,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_recipe_is_bound_to_its_identity_and_exact_contents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = Dir::open_ambient_dir(temp.path(), cap_tempfile::ambient_authority())?;
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"test image one");
+        let other = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"test image two");
+        let recipe = ImageRecipe {
+            config: OciImageConfig::default(),
+            layers: Vec::new(),
+        };
+        let bytes = serde_json::to_vec(&recipe)?;
+        let mut signed = ring::hmac::sign(&key, &bytes).as_ref().to_vec();
+        signed.extend(bytes);
+        dir.write("manifest", &signed)?;
+        assert!(read_recipe(&dir, "manifest", &key).is_some());
+        assert!(read_recipe(&dir, "manifest", &other).is_none());
+        signed.push(b' ');
+        dir.write("manifest", signed)?;
+        assert!(read_recipe(&dir, "manifest", &key).is_none());
+        Ok(())
+    }
 
     fn layer(entries: &[(&str, tar::EntryType, u32, &str)]) -> Result<Vec<u8>> {
         let mut tar = tar::Builder::new(Vec::new());

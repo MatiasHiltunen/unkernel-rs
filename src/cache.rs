@@ -13,6 +13,10 @@ use wasmtime::{Engine, Module, Result, bail, format_err};
 
 mod native;
 
+pub(crate) fn oci_recipe_key(identity: &str) -> Option<ring::hmac::Key> {
+    native::key_for(Path::new(&format!("oci-recipe-v2-{identity}")))
+}
+
 /// Pinned upstream `unkernel` release verified with this host ABI.
 pub const DEFAULT_UNKERNEL_VERSION: &str = "0.3.0-261130-3ef745b";
 

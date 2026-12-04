@@ -2591,6 +2591,7 @@ pub struct Vm {
     vmi: Arc<VmiTracker>,
     mitm_ca_pem: Option<String>,
     oci_config: Option<crate::oci::OciImageConfig>,
+    _oci_staging: Option<Arc<tempfile::TempDir>>,
     boot_config: VmConfig,
     has_data_disk: bool,
     sandbox_status: SandboxStatus,
@@ -2659,6 +2660,7 @@ impl Vm {
         let cache_root = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
         let mut image_mount = None;
+        let mut oci_staging = None;
         if let Some(image_ref) = &cfg.image {
             let oci = crate::oci::fetch_oci_rootfs(image_ref, "arm64", &cache_root, cfg.offline)?;
             let existing = cfg
@@ -2675,6 +2677,7 @@ impl Vm {
                     image_mount = Some((index, metadata));
                 }
             }
+            oci_staging = Some(oci.staging);
             oci_config = Some(oci.config);
             if existing.is_none() {
                 cfg.mounts.push(MountSpec {
@@ -3151,6 +3154,7 @@ impl Vm {
             vmi,
             mitm_ca_pem,
             oci_config,
+            _oci_staging: oci_staging,
             boot_config,
             has_data_disk,
             sandbox_status,
