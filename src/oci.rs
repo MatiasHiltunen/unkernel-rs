@@ -5,18 +5,20 @@
 //! unpacks gzip/plain tar layers with OCI whiteout handling into a local cache directory, and
 //! returns the cached rootfs path ready to be mounted `:cow` at `/mnt/oci`.
 
-use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{self, Read, Seek};
 use std::path::{Component, Path, PathBuf};
 use wasmtime::error::Context;
 use wasmtime::{Result, bail, format_err};
 
 pub(crate) mod metadata;
+mod registry;
 use metadata::{ImageMetadata, LINK_MODE};
+use registry::{MAX_JSON, Registry, copy_verified, descriptor, descriptor_json, read_json};
 
 const ACCEPT_MANIFEST: &str = concat!(
     "application/vnd.oci.image.index.v1+json, ",
@@ -97,90 +99,35 @@ pub fn parse_image_ref(raw: &str) -> Result<ImageRef> {
         ),
     };
 
+    if repository.len() > 255
+        || repository.split('/').any(|s| {
+            s.is_empty()
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.".contains(&b))
+                || !s.as_bytes()[0].is_ascii_alphanumeric()
+                || !s.as_bytes()[s.len() - 1].is_ascii_alphanumeric()
+        })
+    {
+        bail!("invalid OCI repository");
+    }
+    if raw.contains('@') {
+        registry::sha256(&reference)?;
+    } else if reference.is_empty()
+        || reference.len() > 128
+        || reference.starts_with(['-', '.'])
+        || !reference
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        bail!("invalid OCI image tag");
+    }
+
     Ok(ImageRef {
         registry,
         repository,
         reference,
     })
-}
-
-fn parse_www_authenticate(header: &str) -> Option<(String, Option<String>, Option<String>)> {
-    let rest = header
-        .strip_prefix("Bearer ")
-        .or_else(|| header.strip_prefix("bearer "))?;
-    let mut realm = None;
-    let mut service = None;
-    let mut scope = None;
-    for part in rest.split(',') {
-        let part = part.trim();
-        if let Some((k, v)) = part.split_once('=') {
-            let val = v.trim().trim_matches('"').to_string();
-            match k.trim() {
-                "realm" => realm = Some(val),
-                "service" => service = Some(val),
-                "scope" => scope = Some(val),
-                _ => {}
-            }
-        }
-    }
-    Some((realm?, service, scope))
-}
-
-fn fetch_bearer_token(www_auth: &str) -> Result<String> {
-    let (realm, service, scope) = parse_www_authenticate(www_auth)
-        .ok_or_else(|| format_err!("unsupported WWW-Authenticate header: {www_auth}"))?;
-    let mut url = realm;
-    let mut sep = if url.contains('?') { '&' } else { '?' };
-    if let Some(svc) = service {
-        url.push(sep);
-        url.push_str("service=");
-        url.push_str(&svc);
-        sep = '&';
-    }
-    if let Some(sc) = scope {
-        url.push(sep);
-        url.push_str("scope=");
-        url.push_str(&sc);
-    }
-    let resp = ureq::get(&url)
-        .call()
-        .map_err(|e| format_err!("OCI token request {url}: {e}"))?;
-    let body: serde_json::Value = serde_json::from_reader(resp.into_reader())
-        .map_err(|e| format_err!("OCI token JSON: {e}"))?;
-    body.get("token")
-        .or_else(|| body.get("access_token"))
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
-        .ok_or_else(|| format_err!("OCI token response missing token field"))
-}
-
-fn oci_get(url: &str, accept: Option<&str>, token: &mut Option<String>) -> Result<ureq::Response> {
-    let make_req = |tok: &Option<String>| {
-        let mut req = ureq::get(url);
-        if let Some(a) = accept {
-            req = req.set("Accept", a);
-        }
-        if let Some(t) = tok {
-            req = req.set("Authorization", &format!("Bearer {t}"));
-        }
-        req
-    };
-
-    match make_req(token).call() {
-        Ok(resp) => Ok(resp),
-        Err(ureq::Error::Status(401, resp)) => {
-            let www = resp
-                .header("www-authenticate")
-                .or_else(|| resp.header("WWW-Authenticate"))
-                .ok_or_else(|| format_err!("401 from {url} without WWW-Authenticate header"))?;
-            let new_tok = fetch_bearer_token(www)?;
-            *token = Some(new_tok);
-            make_req(token)
-                .call()
-                .map_err(|e| format_err!("OCI GET {url} after auth: {e}"))
-        }
-        Err(e) => Err(format_err!("OCI GET {url}: {e}")),
-    }
 }
 
 /// Resolve directory links in the image's namespace, including absolute Linux
@@ -194,6 +141,9 @@ fn layer_path(
     let mut rel = PathBuf::new();
     let mut pending = path.to_owned();
     for _ in 0..=40 {
+        if pending.as_os_str().len() > 4096 || pending.components().count() > 128 {
+            bail!("OCI entry path exceeds length or depth limit");
+        }
         let mut parts = pending.components();
         let mut redirect = None;
         while let Some(part) = parts.next() {
@@ -213,6 +163,9 @@ fn layer_path(
                         bail!("invalid Windows backing filename {:?}", name);
                     }
                     rel.push(name);
+                    if rel.as_os_str().len() > 4096 || rel.components().count() > 128 {
+                        bail!("resolved OCI entry path exceeds length or depth limit");
+                    }
                     if !follow_leaf && parts.as_path().as_os_str().is_empty() {
                         return Ok(rel);
                     }
@@ -280,20 +233,81 @@ fn remove_lower(
     Ok(())
 }
 
+struct ExtractBudget {
+    decoded: u64,
+    file_bytes: u64,
+    entries: usize,
+    path_bytes: usize,
+}
+
+impl Default for ExtractBudget {
+    fn default() -> Self {
+        Self {
+            decoded: 4 << 30,
+            file_bytes: 4 << 30,
+            entries: 100_000,
+            path_bytes: 32 << 20,
+        }
+    }
+}
+
+// tar reads GNU and PAX extensions internally before yielding the next entry.
+// Give the header parser its own small window, independent of the file budget.
+struct TarWindow<'a, R> {
+    inner: R,
+    left: &'a Cell<u64>,
+}
+
+impl<R: Read> Read for TarWindow<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.left.get().min(buf.len() as u64) as usize;
+        if n == 0 && !buf.is_empty() {
+            return Err(io::Error::other("OCI tar record exceeds limit"));
+        }
+        let read = self.inner.read(&mut buf[..n])?;
+        self.left.set(self.left.get() - read as u64);
+        Ok(read)
+    }
+}
+
 fn unpack_layer_tar<R: Read>(
     reader: R,
     rootfs: &Path,
     metadata: Option<&ImageMetadata>,
+    budget: &mut ExtractBudget,
 ) -> Result<()> {
-    let mut archive = tar::Archive::new(reader);
+    const HEADER_BUDGET: u64 = 1 << 20;
+    let remaining = Cell::new(HEADER_BUDGET);
+    let mut stream = reader.take(budget.decoded + 1);
+    let mut archive = tar::Archive::new(TarWindow {
+        inner: &mut stream,
+        left: &remaining,
+    });
     let mut added = HashSet::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
+        budget.entries = budget
+            .entries
+            .checked_sub(1)
+            .ok_or_else(|| format_err!("too many OCI entries"))?;
+        let size = entry.size();
+        if size > 1 << 30 {
+            bail!("OCI entry exceeds size limit");
+        }
+        remaining.set(size);
         let raw_path = entry.path()?.into_owned();
-        unpack_entry(&mut entry, &raw_path, rootfs, metadata, &mut added)
+        unpack_entry(&mut entry, &raw_path, rootfs, metadata, &mut added, budget)
             .with_context(|| format!("unpack OCI entry {}", raw_path.display()))?;
+        io::copy(&mut entry, &mut io::sink())?;
+        remaining.set(HEADER_BUDGET);
     }
+    // Include padding and verify the gzip trailer, even if tar stopped early.
+    io::copy(&mut stream, &mut io::sink())?;
+    budget.decoded = stream
+        .limit()
+        .checked_sub(1)
+        .ok_or_else(|| format_err!("OCI image exceeds decoded size limit"))?;
     Ok(())
 }
 
@@ -303,6 +317,7 @@ fn unpack_entry<R: Read>(
     rootfs: &Path,
     metadata: Option<&ImageMetadata>,
     added: &mut HashSet<PathBuf>,
+    budget: &mut ExtractBudget,
 ) -> Result<()> {
     let rel = layer_path(rootfs, raw_path, metadata, false)?;
     if rel.as_os_str().is_empty() {
@@ -356,14 +371,23 @@ fn unpack_entry<R: Read>(
         }
         fs::create_dir_all(&dst)?;
     } else if etype.is_file() {
+        budget.file_bytes = budget
+            .file_bytes
+            .checked_sub(entry.size())
+            .ok_or_else(|| format_err!("OCI image exceeds file byte limit"))?;
         let mut out = File::create_new(&dst)?;
-        std::io::copy(entry, &mut out)?;
+        if std::io::copy(entry, &mut out)? != entry.size() {
+            bail!("truncated OCI file");
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             out.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
         }
     } else if etype.is_symlink() {
+        if entry.link_name_bytes().is_none_or(|link| link.len() > 4096) {
+            bail!("invalid or oversized OCI link target");
+        }
         if metadata.is_some() {
             let target = entry
                 .link_name_bytes()
@@ -386,9 +410,14 @@ fn unpack_entry<R: Read>(
         let rel_target = layer_path(rootfs, &link_target, metadata, false)?;
         let src = rootfs.join(&rel_target);
         if let Err(error) = fs::hard_link(&src, &dst) {
-            if !fs::symlink_metadata(&src)?.is_file() {
+            let source = fs::symlink_metadata(&src)?;
+            if !source.is_file() {
                 return Err(error.into());
             }
+            budget.file_bytes = budget
+                .file_bytes
+                .checked_sub(source.len())
+                .ok_or_else(|| format_err!("OCI hardlink copy exceeds file byte limit"))?;
             fs::copy(&src, &dst)?;
         }
         if let Some(metadata) = metadata {
@@ -406,6 +435,10 @@ fn unpack_entry<R: Read>(
         if !added.insert(path.to_owned()) {
             break;
         }
+        budget.path_bytes = budget
+            .path_bytes
+            .checked_sub(path.as_os_str().len() + 1)
+            .ok_or_else(|| format_err!("OCI image exceeds path budget"))?;
     }
     Ok(())
 }
@@ -427,9 +460,8 @@ pub fn fetch_oci_rootfs(
         .as_bytes(),
     );
     let key = format!("{:x}", hasher.finalize());
-    // Older Windows caches discarded link targets and modes. A new namespace
-    // leaves those trees intact until an online pull can rebuild the image.
-    let image_cache = cache_dir.join("oci");
+    // Older caches predate descriptor verification. Only reuse verified pulls.
+    let image_cache = cache_dir.join("oci").join("verified-v1");
     let image_cache = if cfg!(windows) {
         image_cache.join("windows-posix-v1")
     } else {
@@ -447,10 +479,18 @@ pub fn fetch_oci_rootfs(
         {
             return Ok(None);
         }
-        let config: OciImageConfig = fs::read_to_string(&cfg_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let Ok(file) = File::open(&cfg_path) else {
+            return Ok(None);
+        };
+        // A normalized config can contain more punctuation than the upstream JSON.
+        let limit = 2 * MAX_JSON + 1024;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > limit {
+            return Ok(None);
+        }
+        let Ok(config) = serde_json::from_reader(file.take(limit + 1)) else {
+            return Ok(None);
+        };
         Ok(Some(OciRootfs {
             rootfs_dir: rootfs_dir.clone(),
             config,
@@ -480,15 +520,22 @@ pub fn fetch_oci_rootfs(
         return Ok(image);
     }
     remove_if_present(&ready_marker)?;
-    let mut token: Option<String> = None;
+    let mut registry = Registry::new(&parsed.registry)?;
     let base = format!("https://{}/v2/{}", parsed.registry, parsed.repository);
 
     // 1. Fetch manifest (or multi-arch manifest list / OCI index)
     let manifest_url = format!("{base}/manifests/{}", parsed.reference);
-    let mut manifest: serde_json::Value = serde_json::from_reader(
-        oci_get(&manifest_url, Some(ACCEPT_MANIFEST), &mut token)?.into_reader(),
-    )
-    .map_err(|e| format_err!("parse OCI manifest JSON: {e}"))?;
+    let pinned = parsed
+        .reference
+        .starts_with("sha256:")
+        .then_some(parsed.reference.as_str());
+    let mut manifest = read_json(
+        registry
+            .get(&manifest_url, Some(ACCEPT_MANIFEST))?
+            .into_reader(),
+        MAX_JSON,
+        pinned,
+    )?;
 
     if let Some(manifests) = manifest.get("manifests").and_then(|v| v.as_array()) {
         let chosen = manifests
@@ -503,29 +550,19 @@ pub fn fetch_oci_rootfs(
             })
             .or_else(|| manifests.first())
             .ok_or_else(|| format_err!("OCI index for {image_ref} has no manifests"))?;
-        let digest = chosen
-            .get("digest")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format_err!("OCI index entry missing digest"))?;
-        let child_url = format!("{base}/manifests/{digest}");
-        manifest = serde_json::from_reader(
-            oci_get(&child_url, Some(ACCEPT_MANIFEST), &mut token)?.into_reader(),
-        )
-        .map_err(|e| format_err!("parse child OCI manifest JSON: {e}"))?;
+        manifest = descriptor_json(
+            &mut registry,
+            &format!("{base}/manifests"),
+            chosen,
+            Some(ACCEPT_MANIFEST),
+        )?;
     }
 
     // 2. Fetch optional image config blob (env, workdir)
     let mut img_cfg = OciImageConfig::default();
-    if let Some(cfg_digest) = manifest
-        .get("config")
-        .and_then(|c| c.get("digest"))
-        .and_then(|v| v.as_str())
-    {
-        let cfg_url = format!("{base}/blobs/{cfg_digest}");
-        if let Ok(resp) = oci_get(&cfg_url, None, &mut token)
-            && let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader())
-            && let Some(c) = val.get("config")
-        {
+    if let Some(config) = manifest.get("config") {
+        let val = descriptor_json(&mut registry, &format!("{base}/blobs"), config, None)?;
+        if let Some(c) = val.get("config") {
             if let Some(envs) = c.get("Env").and_then(|v| v.as_array()) {
                 for e in envs.iter().filter_map(|v| v.as_str()) {
                     if let Some((k, v)) = e.split_once('=') {
@@ -547,6 +584,11 @@ pub fn fetch_oci_rootfs(
         .and_then(|v| v.as_array())
         .ok_or_else(|| format_err!("OCI manifest for {image_ref} missing layers array"))?;
 
+    if layers.len() > 128 {
+        bail!("OCI image exceeds layer count limit");
+    }
+    let mut compressed_left: u64 = 2 << 30;
+    let mut budget = ExtractBudget::default();
     let staging = tempfile::tempdir_in(&img_dir)?;
     let tmp_rootfs = staging.path().join("rootfs");
     fs::create_dir(&tmp_rootfs)?;
@@ -557,21 +599,30 @@ pub fn fetch_oci_rootfs(
     }
 
     for layer in layers {
-        let digest = layer
-            .get("digest")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format_err!("OCI layer missing digest"))?;
+        let (digest, size) = descriptor(layer, compressed_left.min(512 << 20))?;
+        compressed_left -= size;
         let media_type = layer
             .get("mediaType")
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let blob_url = format!("{base}/blobs/{digest}");
-        let resp = oci_get(&blob_url, None, &mut token)?;
-        let reader = resp.into_reader();
+        let mut blob = tempfile::tempfile_in(staging.path())?;
+        copy_verified(
+            registry.get(&blob_url, None)?.into_reader(),
+            &mut blob,
+            digest,
+            size,
+        )?;
+        blob.rewind()?;
         if media_type.contains("gzip") || media_type.ends_with("+gzip") || media_type.is_empty() {
-            unpack_layer_tar(GzDecoder::new(reader), &tmp_rootfs, metadata.as_ref())
+            unpack_layer_tar(
+                flate2::read::MultiGzDecoder::new(blob),
+                &tmp_rootfs,
+                metadata.as_ref(),
+                &mut budget,
+            )
         } else {
-            unpack_layer_tar(reader, &tmp_rootfs, metadata.as_ref())
+            unpack_layer_tar(blob, &tmp_rootfs, metadata.as_ref(), &mut budget)
         }
         .with_context(|| format!("unpack OCI layer {digest}"))?;
     }
@@ -589,7 +640,7 @@ pub fn fetch_oci_rootfs(
     }
     remove_if_present(&rootfs_dir)?;
     fs::rename(&tmp_rootfs, &rootfs_dir)?;
-    fs::write(&cfg_path, serde_json::to_vec_pretty(&img_cfg)?)?;
+    fs::write(&cfg_path, serde_json::to_vec(&img_cfg)?)?;
     fs::write(&ready_marker, format!("{image_ref}\n"))?;
 
     Ok(OciRootfs {
@@ -637,7 +688,12 @@ mod tests {
             ("tmp/nested/lower", Regular, 0o600, "lower"),
             ("old", Symlink, 0o777, "unused"),
         ])?;
-        unpack_layer_tar(&lower[..], &root, Some(&metadata))?;
+        unpack_layer_tar(
+            &lower[..],
+            &root,
+            Some(&metadata),
+            &mut ExtractBudget::default(),
+        )?;
         let upper = layer(&[
             ("bin/copy", Link, 0o644, "usr/bin/tool"),
             ("bin/alias", Regular, 0o640, "regular now"),
@@ -645,7 +701,12 @@ mod tests {
             ("tmp/.wh..wh..opq", Regular, 0, ""),
             (".wh.old", Regular, 0, ""),
         ])?;
-        unpack_layer_tar(&upper[..], &root, Some(&metadata))?;
+        unpack_layer_tar(
+            &upper[..],
+            &root,
+            Some(&metadata),
+            &mut ExtractBudget::default(),
+        )?;
         assert_eq!(fs::read_to_string(root.join("bin"))?, "/usr/bin");
         assert_eq!(fs::read(root.join("usr/bin/copy"))?, b"tool");
         assert_eq!(metadata.mode(Path::new("usr/bin/copy"))?, Some(0o751));
@@ -659,7 +720,12 @@ mod tests {
         }
         let nested = format!("{}module.py", "packages/".repeat(32));
         let data = layer(&[(&nested, Regular, 0o640, "source")])?;
-        unpack_layer_tar(&data[..], &root, Some(&metadata))?;
+        unpack_layer_tar(
+            &data[..],
+            &root,
+            Some(&metadata),
+            &mut ExtractBudget::default(),
+        )?;
         assert_eq!(fs::read(root.join(&nested))?, b"source");
         assert_eq!(metadata.mode(Path::new(&nested))?, Some(0o640));
         Ok(())
@@ -681,6 +747,26 @@ mod tests {
         assert_eq!(c.registry, "ghcr.io");
         assert_eq!(c.repository, "njannasch/app");
         assert_eq!(c.reference, "v1.2");
+    }
+
+    #[test]
+    fn layer_limits_accumulate_across_the_image() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let data = layer(&[("note", tar::EntryType::Regular, 0o600, "hi")])?;
+        let mut budget = ExtractBudget {
+            entries: 2,
+            decoded: 2 * data.len() as u64 - 1,
+            ..ExtractBudget::default()
+        };
+        unpack_layer_tar(&data[..], root.path(), None, &mut budget)?;
+        assert_eq!(budget.entries, 1);
+        assert!(unpack_layer_tar(&data[..], root.path(), None, &mut budget).is_err());
+        let mut budget = ExtractBudget {
+            file_bytes: 1,
+            ..ExtractBudget::default()
+        };
+        assert!(unpack_layer_tar(&data[..], root.path(), None, &mut budget).is_err());
+        Ok(())
     }
 
     #[cfg(windows)]

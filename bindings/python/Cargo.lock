@@ -1603,6 +1603,7 @@ dependencies = [
  "tar",
  "tempfile",
  "ureq",
+ "url",
  "wasm-encoder",
  "wasmparser",
  "wasmtime",
