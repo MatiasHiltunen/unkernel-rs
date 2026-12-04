@@ -59,7 +59,8 @@ jobs:
       - name: Fetch unkernel bundle and Alpine rootfs
         run: cargo run --release --locked -- fetch
       - name: Unit and live VM integration tests (macOS)
-        run: cargo test --release --locked
+        # Several VM tests assert wall-clock deadlines on this shared runner.
+        run: cargo test --release --locked -- --test-threads=1
 
   test-windows:
     name: Build & VM Integration Tests (Windows x86_64)
