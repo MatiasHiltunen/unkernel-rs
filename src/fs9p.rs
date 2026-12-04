@@ -966,9 +966,9 @@ impl CowLayer {
 
         let scratch = cap_tempfile::tempdir_in(host_root)?;
         let mut commit = WorkspaceCommit {
+            undo: Vec::new(),
             staging: Arc::new(scratch.try_clone()?),
             scratch,
-            undo: Vec::new(),
         };
         if let Err(error) = self.apply_commit(host_root, &mut commit) {
             return Err(commit.rollback(error));
@@ -1125,9 +1125,10 @@ enum WorkspaceUndo {
 }
 
 struct WorkspaceCommit {
-    scratch: cap_tempfile::TempDir,
-    staging: Arc<Dir>,
     undo: Vec<WorkspaceUndo>,
+    staging: Arc<Dir>,
+    // Drop the backup and staging handles before TempDir removes the directory on Windows.
+    scratch: cap_tempfile::TempDir,
 }
 
 impl WorkspaceCommit {
