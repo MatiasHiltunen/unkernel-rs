@@ -510,22 +510,26 @@ impl Monitor {
             false
         };
 
-        self.emit(AuditEvent::ApprovalRequired {
-            ts_ms: now_unix_ms(),
-            approval_id: id,
-            kind,
-            target: target.clone(),
-            detail,
-            proc: proc_info,
-        });
+        let announce = || {
+            self.emit(AuditEvent::ApprovalRequired {
+                ts_ms: now_unix_ms(),
+                approval_id: id,
+                kind,
+                target: target.clone(),
+                detail,
+                proc: proc_info,
+            });
+        };
 
         let decision = if let Some(cb) = &self.cfg.approval_callback {
+            announce();
             cb(&req)
         } else {
             let (tx, rx) = mpsc::sync_channel(1);
             {
                 let mut map = self.pending.lock().unwrap();
                 if self.closed.load(Ordering::SeqCst) {
+                    drop(map);
                     if froze {
                         self.resume_vm();
                     }
@@ -533,6 +537,8 @@ impl Monitor {
                 }
                 map.insert(id, PendingApproval { req, tx });
             }
+            // A controller may answer synchronously from its audit callback.
+            announce();
             rx.recv().unwrap_or(ApprovalDecision::DenyOnce)
         };
 
@@ -825,6 +831,28 @@ pub fn format_net_target(domain: Option<&str>, ip: Ipv4Addr, port: u16) -> (Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_can_answer_as_soon_as_approval_is_announced() {
+        let controller = Arc::new(OnceLock::<std::sync::Weak<Monitor>>::new());
+        let responder = Arc::clone(&controller);
+        let cfg = MonitorConfig {
+            freeze_on_ask: true,
+            audit_callback: Some(Arc::new(move |event| {
+                if let AuditEvent::ApprovalRequired { approval_id, .. } = event {
+                    let monitor = responder.get().unwrap().upgrade().unwrap();
+                    assert!(monitor.resolve_approval(approval_id, ApprovalDecision::AllowOnce));
+                }
+            })),
+            ..MonitorConfig::default()
+        };
+        let monitor = Monitor::new(cfg, PauseController::new(Engine::default()));
+        controller.set(Arc::downgrade(&monitor)).unwrap();
+        let decision = monitor.request_approval(ApprovalKind::FsWrite, "note", "note".into(), None);
+        assert_eq!(decision, ApprovalDecision::AllowOnce);
+        assert!(monitor.pending_approvals().is_empty());
+        assert!(!monitor.pause.is_paused());
+    }
 
     #[test]
     fn sensitive_path_detection_catches_supply_chain_targets() {
