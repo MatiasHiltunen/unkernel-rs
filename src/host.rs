@@ -2,7 +2,7 @@
 //! WASI, block disk, atomic IRQ delivery, `vsock`, `kwtty`, `9p2000.L`, Cranelift guest JIT,
 //! `StoreLimits`, `epoch_interruption`, and optional Landlock self-sandboxing.
 
-use crate::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts};
+use crate::cache::{DEFAULT_UNKERNEL_VERSION, default_cache_dir, prepare_artifacts_for_cpus};
 use crate::disk::{BlockDevice, DiskSnapshot, create_disk_from_kwsparse};
 use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wasmtime::error::Context;
 use wasmtime::{
@@ -58,6 +58,12 @@ const EIO: i32 = 5;
 const ENODEV: i32 = 19;
 const EROFS_LINUX: i32 = 30;
 const EOPNOTSUPP: i32 = 95;
+
+/// CONFIG_NR_CPUS in the bundled upstream SMP kernel.
+pub const MAX_VCPUS: u32 = 16;
+const fn default_cpus() -> u32 {
+    1
+}
 
 // Block driver ops
 const OP_READ: u32 = 0;
@@ -129,6 +135,8 @@ impl MountSpec {
 #[derive(Debug, Clone)]
 pub struct VmConfig {
     pub memory_mib: u32,
+    /// Number of guest vCPUs sharing Linux RAM (1..=16).
+    pub cpus: u32,
     pub distro: Option<String>,
     pub distro_file: Option<PathBuf>,
     pub bundle_file: Option<PathBuf>,
@@ -166,6 +174,7 @@ impl Default for VmConfig {
     fn default() -> Self {
         Self {
             memory_mib: 128,
+            cpus: default_cpus(),
             distro: Some("alpine".to_string()),
             distro_file: None,
             bundle_file: None,
@@ -218,6 +227,8 @@ const SNAPSHOT_MAGIC: &[u8; 6] = b"UKSP1\0";
 #[derive(Serialize, serde::Deserialize)]
 struct PortableVmSnapshot {
     memory_mib: u32,
+    #[serde(default = "default_cpus")]
+    cpus: u32,
     distro: Option<String>,
     distro_file: Option<PathBuf>,
     bundle_file: Option<PathBuf>,
@@ -266,6 +277,7 @@ impl VmSnapshot {
     fn runtime_branch_config(&self, local: &VmConfig) -> Result<VmConfig> {
         let mut cfg = local.clone();
         cfg.memory_mib = cfg.memory_mib.min(self.base_config.memory_mib);
+        cfg.cpus = cfg.cpus.min(self.base_config.cpus);
         cfg.offline |= self.base_config.offline;
         cfg.sandbox |= self.base_config.sandbox;
         cfg.require_sandbox |= self.base_config.require_sandbox;
@@ -358,6 +370,7 @@ impl VmSnapshot {
         }
         let portable = PortableVmSnapshot {
             memory_mib: self.base_config.memory_mib,
+            cpus: self.base_config.cpus,
             distro: self.base_config.distro.clone(),
             distro_file: self.base_config.distro_file.clone(),
             bundle_file: self.base_config.bundle_file.clone(),
@@ -408,6 +421,7 @@ impl VmSnapshot {
         let portable: PortableVmSnapshot = serde_json::from_reader(json)?;
         let base_config = VmConfig {
             memory_mib: portable.memory_mib,
+            cpus: portable.cpus,
             distro: portable.distro,
             distro_file: portable.distro_file,
             bundle_file: portable.bundle_file,
@@ -435,6 +449,7 @@ impl VmSnapshot {
 /// Boot and load timing telemetry.
 #[derive(Debug, Clone, Serialize)]
 pub struct BootTimings {
+    pub cpus: u32,
     pub module_load_ms: u64,
     pub from_cwasm_cache: bool,
     pub ready_ms: u64,
@@ -531,6 +546,17 @@ struct OpenFile {
     pos: usize,
 }
 
+// kwemu reuses the same JIT slot numbers on different CPUs. Linux also drops a
+// migrated task's old stack on its original CPU after it has started elsewhere.
+struct Vcpu {
+    started: AtomicBool,
+    resumers: Mutex<HashMap<i64, mpsc::SyncSender<ResumeMsg>>>,
+    jit: SharedJitState,
+    wait_addr: AtomicU64,
+}
+
+const NO_WAIT: u64 = u64::MAX;
+
 struct VmState {
     engine: Engine,
     module: Module,
@@ -547,19 +573,17 @@ struct VmState {
     // Exported linear-memory address of `wasm_host_irqs` (0 until boot instance attaches)
     irq_addr: AtomicUsize,
 
-    // Cooperative task scheduler (1 active kthread at a time)
-    resumers: Mutex<HashMap<i64, mpsc::SyncSender<ResumeMsg>>>,
+    // At most one task executes guest instructions on each vCPU.
+    cpus: Vec<Vcpu>,
     switches: AtomicI32,
 
-    // Console stdin + IRQ wakeup condvar
+    // Console stdin. CPU 0 waits on the kernel's shared interrupt word.
     wake_mu: Mutex<VecDeque<u8>>,
-    wake_cv: Condvar,
 
     // Open virtual initrd files (fd >= 4)
     open_files: Mutex<HashMap<u32, OpenFile>>,
 
     // Subsystems
-    jit: SharedJitState,
     vsock: Mutex<Option<Arc<VsockHost>>>,
     net: Mutex<Option<Arc<dyn NetDevice>>>,
     pause: Arc<PauseController>,
@@ -568,7 +592,10 @@ struct VmState {
     last_monotonic_ns: AtomicU64,
 
     // Shutdown coordination
-    active_kthreads: AtomicUsize,
+    // Each worker holds one sender until it has released its VM state.
+    // Closing the original sender at exit makes disconnection a join barrier.
+    workers: Mutex<Option<mpsc::Sender<()>>>,
+    workers_done: Mutex<mpsc::Receiver<()>>,
     exited: AtomicBool,
     timed_out: AtomicBool,
     exit_code: AtomicI32,
@@ -576,6 +603,7 @@ struct VmState {
 
 struct TaskStore {
     vm: Arc<VmState>,
+    cpu_id: usize,
     globals: Option<GlobalHandles>,
     init_flag_val: i64,
     jit: TaskJitState,
@@ -583,6 +611,43 @@ struct TaskStore {
 }
 
 impl VmState {
+    fn spawn_worker(
+        self: &Arc<Self>,
+        name: String,
+        stack_bytes: usize,
+        run: impl FnOnce(&Arc<Self>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let worker = self
+            .workers
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| format_err!("vm_exited"))?;
+        let vm = self.clone();
+        std::thread::Builder::new()
+            .name(name)
+            .stack_size(stack_bytes)
+            .spawn(move || {
+                let result = run(&vm);
+                if !vm.exited.load(Ordering::SeqCst) {
+                    let err = result
+                        .err()
+                        .unwrap_or_else(|| format_err!("kernel entry returned"));
+                    if err.root_cause().to_string() != "task_dead" {
+                        eprintln!(
+                            "[unkernel-rs] {}: {err:#}",
+                            std::thread::current().name().unwrap()
+                        );
+                        vm.trigger_exit(254);
+                    }
+                }
+                drop(vm);
+                drop(worker);
+            })
+            .context("spawn guest worker")?;
+        Ok(())
+    }
+
     fn mem_read(&self, addr: usize, dst: &mut [u8]) {
         let data = self.memory.data();
         if addr.saturating_add(dst.len()) > data.len() {
@@ -647,21 +712,21 @@ impl VmState {
             .as_nanos() as u64
     }
 
+    fn atomic_word(&self, addr: usize) -> Option<&AtomicU32> {
+        let data = self.memory.data();
+        if addr == 0 || !addr.is_multiple_of(4) || addr > data.len().checked_sub(4)? {
+            return None;
+        }
+        // Shared Wasm memory is page-aligned and never shrinks.
+        Some(unsafe { AtomicU32::from_ptr(data[addr].get().cast()) })
+    }
+
     fn set_irq_bits(&self, bits: u32) {
         let addr = self.irq_addr.load(Ordering::Acquire);
-        if addr == 0 {
-            return;
+        if let Some(word) = self.atomic_word(addr) {
+            word.fetch_or(bits.to_le(), Ordering::SeqCst);
+            let _ = self.memory.atomic_notify(addr as u64, u32::MAX);
         }
-        let data = self.memory.data();
-        if addr + 4 <= data.len() && (addr & 3) == 0 {
-            unsafe {
-                let ptr = data[addr].get() as *mut u32;
-                AtomicU32::from_ptr(ptr).fetch_or(bits, Ordering::SeqCst);
-            }
-        }
-        // Hold wake_mu briefly so poll_oneoff never misses a wakeup
-        let _g = self.wake_mu.lock().unwrap();
-        self.wake_cv.notify_all();
     }
 
     fn irq_callback(self: &Arc<Self>, bits: u32) -> Arc<dyn Fn() + Send + Sync> {
@@ -671,21 +736,6 @@ impl VmState {
                 state.set_irq_bits(bits);
             }
         })
-    }
-
-    fn pending_irqs(&self) -> u32 {
-        let addr = self.irq_addr.load(Ordering::Acquire);
-        if addr == 0 {
-            return 0;
-        }
-        let data = self.memory.data();
-        if addr + 4 <= data.len() && (addr & 3) == 0 {
-            unsafe {
-                let ptr = data[addr].get() as *mut u32;
-                return AtomicU32::from_ptr(ptr).load(Ordering::SeqCst);
-            }
-        }
-        0
     }
 
     #[allow(dead_code)]
@@ -699,6 +749,7 @@ impl VmState {
 
     fn trigger_exit(&self, code: i32) {
         if !self.exited.swap(true, Ordering::SeqCst) {
+            self.workers.lock().unwrap().take();
             self.exit_code.store(code, Ordering::SeqCst);
             self.monitor.shutdown();
             if let Some(vsock) = self.vsock.lock().unwrap().as_ref() {
@@ -707,11 +758,54 @@ impl VmState {
             if let Some(net) = self.net.lock().unwrap().as_ref() {
                 net.shutdown();
             }
-            self.resumers.lock().unwrap().clear();
-            let _g = self.wake_mu.lock().unwrap();
-            self.wake_cv.notify_all();
             self.engine.increment_epoch();
+            for cpu in &self.cpus {
+                cpu.resumers.lock().unwrap().clear();
+            }
+            // An epoch cannot interrupt a native Wasm atomic wait. Repeat the
+            // notify if shutdown raced the interval between publishing its
+            // address and actually parking. No new wait can park after exit.
+            loop {
+                let mut waiting = false;
+                for cpu in &self.cpus {
+                    let addr = cpu.wait_addr.load(Ordering::SeqCst);
+                    if addr != NO_WAIT {
+                        let _ = self.memory.atomic_notify(addr, u32::MAX);
+                        waiting = true;
+                    }
+                }
+                if !waiting {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
+    }
+
+    fn stop_workers(&self, code: i32) {
+        self.trigger_exit(code);
+        let _ = self.workers_done.lock().unwrap().recv();
+    }
+
+    fn wait32(
+        &self,
+        cpu: usize,
+        addr: u64,
+        expected: u32,
+        timeout: Option<Duration>,
+    ) -> Result<i32> {
+        let slot = &self.cpus[cpu].wait_addr;
+        slot.store(addr, Ordering::SeqCst);
+        let result = if self.exited.load(Ordering::SeqCst) {
+            Err(format_err!("vm_exited"))
+        } else {
+            self.memory
+                .atomic_wait32(addr, expected, timeout)
+                .map(|r| r as i32)
+                .map_err(Into::into)
+        };
+        slot.store(NO_WAIT, Ordering::SeqCst);
+        result
     }
 }
 
@@ -736,7 +830,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 return Err(format_err!("vm_exited"));
             }
             vm.switches.fetch_add(1, Ordering::Relaxed);
-            vm.vmi.on_switch(prev, next, prev_dead, &vm.monitor);
+            let cpu_id = caller.data().cpu_id;
+            let cpu = &vm.cpus[cpu_id];
+            vm.vmi
+                .on_cpu_switch(cpu_id, prev, next, prev_dead, &vm.monitor);
 
             let handles = caller
                 .data()
@@ -748,47 +845,24 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
 
             let my_rx = if prev_dead == 0 {
                 let (tx, rx) = mpsc::sync_channel::<ResumeMsg>(1);
-                vm.resumers.lock().unwrap().insert(prev, tx);
+                let mut parked = cpu.resumers.lock().unwrap();
+                if vm.exited.load(Ordering::SeqCst) {
+                    bail!("vm_exited");
+                }
+                parked.insert(prev, tx);
                 Some(rx)
             } else {
-                vm.resumers.lock().unwrap().remove(&prev);
+                cpu.resumers.lock().unwrap().remove(&prev);
                 None
             };
 
             if is_new != 0 {
-                vm.resumers.lock().unwrap().remove(&next);
-                let vm_clone = vm.clone();
-                vm_clone.active_kthreads.fetch_add(1, Ordering::SeqCst);
-                let spawned = std::thread::Builder::new()
-                    .name(format!("kthread-{next:x}"))
-                    .stack_size(2 * 1024 * 1024)
-                    .spawn(move || {
-                        struct KthreadGuard(Arc<VmState>);
-                        impl Drop for KthreadGuard {
-                            fn drop(&mut self) {
-                                self.0.active_kthreads.fetch_sub(1, Ordering::SeqCst);
-                            }
-                        }
-                        let _guard = KthreadGuard(vm_clone.clone());
-                        if let Err(e) = run_forked_task(vm_clone.clone(), prev, next, saved_globals)
-                        {
-                            let msg = format!("{e:#}");
-                            if !msg.contains("task_dead")
-                                && !msg.contains("vm_exited")
-                                && !msg.contains("vm_timeout")
-                                && !vm_clone.exited.load(Ordering::SeqCst)
-                            {
-                                eprintln!("[unkernel-rs] kthread {next:#x} trap: {e:#}");
-                                vm_clone.trigger_exit(254);
-                            }
-                        }
-                    });
-                if let Err(e) = spawned {
-                    vm.active_kthreads.fetch_sub(1, Ordering::SeqCst);
-                    return Err(format_err!("spawn kthread: {e}"));
-                }
+                cpu.resumers.lock().unwrap().remove(&next);
+                vm.spawn_worker(format!("kthread-{cpu_id}-{next:x}"), 2 << 20, move |vm| {
+                    run_forked_task(vm, cpu_id, prev, next, saved_globals)
+                })?;
             } else {
-                let tx = vm.resumers.lock().unwrap().remove(&next);
+                let tx = cpu.resumers.lock().unwrap().remove(&next);
                 match tx {
                     Some(tx) => {
                         let _ = tx.send(ResumeMsg {
@@ -820,7 +894,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     // Fast lock-free JIT epoch sync on resume
                     let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
                     let sync_res =
-                        vm.jit
+                        cpu.jit
                             .sync_task(&mut caller, &vm.engine, &vm.memory, &mut task_jit);
                     caller.data_mut().jit = task_jit;
                     sync_res?;
@@ -835,9 +909,13 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "unkernel",
         "wasm_stack_drop",
         |caller: Caller<'_, TaskStore>, task: i64| {
-            let vm = &caller.data().vm;
-            vm.resumers.lock().unwrap().remove(&task);
-            vm.vmi.on_stack_drop(task, &vm.monitor);
+            // Linux restarted this task on another CPU. Only its old stack dies.
+            let data = caller.data();
+            data.vm.cpus[data.cpu_id]
+                .resumers
+                .lock()
+                .unwrap()
+                .remove(&task);
         },
     )?;
     linker.func_wrap(
@@ -845,10 +923,62 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasm_init_flag",
         |caller: Caller<'_, TaskStore>| -> i64 { caller.data().init_flag_val },
     )?;
-    linker.func_wrap("unkernel", "wasm_cpu_count", || -> i32 { 1 })?;
-    linker.func_wrap("unkernel", "wasm_cpu_start", |_: i32, _: i64| -> i32 {
-        -ENODEV
-    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_cpu_count",
+        |caller: Caller<'_, TaskStore>| caller.data().vm.cpus.len() as i32,
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_cpu_start",
+        |caller: Caller<'_, TaskStore>, id: i32, idle: i64| -> Result<i32> {
+            let data = caller.data();
+            let vm = &data.vm;
+            let cpu_id = id as usize;
+            let Some(cpu) = vm.cpus.get(cpu_id) else {
+                return Ok(-ENODEV);
+            };
+            if data.cpu_id != 0 || cpu_id == 0 || cpu.started.swap(true, Ordering::SeqCst) {
+                return Ok(-ENODEV);
+            }
+            // A fresh instance runs the Wasm data-segment initializer. CPU 0
+            // reserves this word at boot and wasm-ld sets it to 2 on completion.
+            if !vm
+                .atomic_word(data.init_flag_val as usize)
+                .is_some_and(|word| word.load(Ordering::Acquire) == 2u32.to_le())
+            {
+                bail!("cannot start vCPU {id}: shared kernel data is not initialized");
+            }
+            vm.spawn_worker(format!("unkernel-cpu-{id}"), 2 << 20, move |vm| {
+                let (mut store, instance, _) = instantiate_for_task(vm, cpu_id)?;
+                instance
+                    .get_typed_func::<i64, ()>(&mut store, "kw_secondary_entry")?
+                    .call(&mut store, idle)
+            })?;
+            Ok(0)
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel_rs",
+        "atomic_wait32",
+        |caller: Caller<'_, TaskStore>,
+         base: u32,
+         expected: u32,
+         ns: i64,
+         offset: u64|
+         -> Result<i32> {
+            let addr = u64::from(base)
+                .checked_add(offset)
+                .ok_or(wasmtime::Trap::MemoryOutOfBounds)?;
+            let data = caller.data();
+            data.vm.wait32(
+                data.cpu_id,
+                addr,
+                expected,
+                (ns >= 0).then(|| Duration::from_nanos(ns as u64)),
+            )
+        },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_snapshot_point",
@@ -1052,7 +1182,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "kw_host_jit_caps",
         |caller: Caller<'_, TaskStore>| -> i32 {
             let has_table = caller.data().jit.table.is_some();
-            caller.data().vm.jit.caps(has_table, false)
+            let data = caller.data();
+            data.vm.cpus[data.cpu_id].jit.caps(has_table, false)
         },
     )?;
     linker.func_wrap(
@@ -1068,7 +1199,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let mut wasm_bytes = vec![0u8; n];
             vm.mem_read(p, &mut wasm_bytes);
             let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
-            let rc = vm.jit.compile(
+            let rc = vm.cpus[caller.data().cpu_id].jit.compile(
                 &mut caller,
                 &vm.engine,
                 &vm.memory,
@@ -1087,7 +1218,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         |mut caller: Caller<'_, TaskStore>, slot: i32| {
             let vm = caller.data().vm.clone();
             let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
-            vm.jit.free(&mut caller, &mut task_jit, slot as u32);
+            vm.cpus[caller.data().cpu_id]
+                .jit
+                .free(&mut caller, &mut task_jit, slot as u32);
             caller.data_mut().jit = task_jit;
         },
     )?;
@@ -1636,10 +1769,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 evs
             };
 
-            let mut guard = vm.wake_mu.lock().unwrap();
-            let mut events = collect_ready(guard.len());
-            // Return immediately if any host IRQ (e.g. vsock) is already pending!
-            if events.is_empty() && vm.pending_irqs() == 0 && !vm.exited.load(Ordering::SeqCst) {
+            let mut events = collect_ready(vm.wake_mu.lock().unwrap().len());
+            if events.is_empty() && !vm.exited.load(Ordering::SeqCst) {
                 let mut min_wait_ns = u64::MAX;
                 for s in &subs {
                     if s.tag == EVENTTYPE_CLOCK {
@@ -1656,11 +1787,16 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 } else {
                     Duration::from_nanos(min_wait_ns.min(50_000_000))
                 };
-                let (g, _) = vm.wake_cv.wait_timeout(guard, wait).unwrap();
-                guard = g;
-                events = collect_ready(guard.len());
+                let addr = vm.irq_addr.load(Ordering::Acquire);
+                if addr != 0 {
+                    // Devices and guest CPUs both notify this word. Comparing
+                    // it with zero atomically prevents a lost IPI before sleep.
+                    vm.wait32(caller.data().cpu_id, addr as u64, 0, Some(wait))?;
+                } else {
+                    std::thread::sleep(wait);
+                }
+                events = collect_ready(vm.wake_mu.lock().unwrap().len());
             }
-            drop(guard);
 
             if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
                 return Err(format_err!("vm_exited"));
@@ -1702,7 +1838,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     Ok(linker)
 }
 
-fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance, GlobalHandles)> {
+fn instantiate_for_task(
+    vm: &Arc<VmState>,
+    cpu_id: usize,
+) -> Result<(Store<TaskStore>, Instance, GlobalHandles)> {
     let limits = StoreLimitsBuilder::new()
         .memory_size(vm.memory_bytes + (64 << 20))
         .tables(64)
@@ -1713,6 +1852,7 @@ fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance
         &vm.engine,
         TaskStore {
             vm: vm.clone(),
+            cpu_id,
             globals: None,
             init_flag_val: 0,
             jit: TaskJitState::default(),
@@ -1739,6 +1879,11 @@ fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance
         Ok(UpdateDeadline::Continue(1))
     });
 
+    // A worker can start after shutdown advanced the epoch. Check after
+    // arming this Store's deadline, before it executes any guest code.
+    if vm.exited.load(Ordering::SeqCst) {
+        bail!("vm_exited");
+    }
     let instance = if let Some(pre) = vm.instance_pre.get() {
         pre.instantiate(&mut store)?
     } else {
@@ -1776,15 +1921,22 @@ fn instantiate_for_task(vm: &Arc<VmState>) -> Result<(Store<TaskStore>, Instance
     store.data_mut().jit.table = table;
 
     let mut task_jit = std::mem::take(&mut store.data_mut().jit);
-    vm.jit
+    vm.cpus[cpu_id]
+        .jit
         .sync_task(&mut store, &vm.engine, &vm.memory, &mut task_jit)?;
     store.data_mut().jit = task_jit;
 
     Ok((store, instance, handles))
 }
 
-fn run_forked_task(vm: Arc<VmState>, prev: i64, next: i64, globals: CpuGlobals) -> Result<()> {
-    let (mut store, instance, handles) = instantiate_for_task(&vm)?;
+fn run_forked_task(
+    vm: &Arc<VmState>,
+    cpu_id: usize,
+    prev: i64,
+    next: i64,
+    globals: CpuGlobals,
+) -> Result<()> {
+    let (mut store, instance, handles) = instantiate_for_task(vm, cpu_id)?;
     handles.restore_store(&mut store, globals);
     let ret_from_fork = instance.get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")?;
     ret_from_fork.call(&mut store, (prev, next))?;
@@ -1803,7 +1955,6 @@ pub struct Vm {
     has_data_disk: bool,
     sandbox_status: SandboxStatus,
     timings: BootTimings,
-    boot_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Vm {
@@ -1811,6 +1962,9 @@ impl Vm {
     /// and mounting any configured host directories over 9P2000.L.
     pub fn boot(cfg: VmConfig) -> Result<Self> {
         let t_total = Instant::now();
+        if !(1..=MAX_VCPUS).contains(&cfg.cpus) {
+            bail!("cpus {} out of supported range (1..={MAX_VCPUS})", cfg.cpus);
+        }
         if cfg.memory_mib < 48 || cfg.memory_mib > 2048 {
             bail!(
                 "memory_mib {} out of supported range (48..=2048)",
@@ -1832,7 +1986,7 @@ impl Vm {
         let engine = Engine::new(&wt_cfg)?;
 
         let cache_root = cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
-        let artifacts = prepare_artifacts(
+        let artifacts = prepare_artifacts_for_cpus(
             &engine,
             cfg.bundle_file.as_deref(),
             cfg.distro.as_deref(),
@@ -1842,6 +1996,7 @@ impl Vm {
             cfg.offline,
             true,
             cfg.rebuild_cache,
+            cfg.cpus,
         )?;
 
         let mut disks = Vec::new();
@@ -1941,6 +2096,7 @@ impl Vm {
         monitor.attach_vmi(vmi.clone());
 
         let vm_deadline = cfg.vm_timeout.map(|d| Instant::now() + d);
+        let (workers, workers_done) = mpsc::channel();
         let state = Arc::new(VmState {
             engine: engine.clone(),
             module: artifacts.module,
@@ -1957,19 +2113,25 @@ impl Vm {
             forward_console: cfg.forward_console,
             vm_deadline,
             irq_addr: AtomicUsize::new(0),
-            resumers: Mutex::new(HashMap::new()),
+            cpus: (0..cfg.cpus)
+                .map(|id| Vcpu {
+                    started: AtomicBool::new(id == 0),
+                    resumers: Mutex::new(HashMap::new()),
+                    jit: SharedJitState::new(cfg.jit),
+                    wait_addr: AtomicU64::new(NO_WAIT),
+                })
+                .collect(),
             switches: AtomicI32::new(0),
             wake_mu: Mutex::new(VecDeque::new()),
-            wake_cv: Condvar::new(),
             open_files: Mutex::new(HashMap::new()),
-            jit: SharedJitState::new(cfg.jit),
             vsock: Mutex::new(None),
             net: Mutex::new(None),
             pause,
             monitor: monitor.clone(),
             vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(0),
-            active_kthreads: AtomicUsize::new(0),
+            workers: Mutex::new(Some(workers)),
+            workers_done: Mutex::new(workers_done),
             exited: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
@@ -2059,72 +2221,59 @@ impl Vm {
         let p9 = P9Server::attach(&vsock, Some(monitor.clone()));
 
         // Background epoch ticker enforces hard VM timeout even during tight infinite loops
-        if cfg.vm_timeout.is_some() {
-            let st_tick = state.clone();
-            std::thread::Builder::new()
-                .name("unkernel-epoch-ticker".into())
-                .spawn(move || {
-                    while !st_tick.exited.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(50));
-                        st_tick.engine.increment_epoch();
-                        if let Some(dl) = st_tick.vm_deadline
-                            && Instant::now() >= dl
-                        {
-                            st_tick.timed_out.store(true, Ordering::SeqCst);
-                            st_tick.trigger_exit(124);
-                            break;
-                        }
+        if let Some(deadline) = vm_deadline {
+            state.spawn_worker("unkernel-epoch-ticker".into(), 2 << 20, move |st_tick| {
+                while !st_tick.exited.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    if st_tick.exited.load(Ordering::SeqCst) {
+                        break;
                     }
-                })
-                .ok();
+                    st_tick.engine.increment_epoch();
+                    if Instant::now() >= deadline {
+                        st_tick.timed_out.store(true, Ordering::SeqCst);
+                        st_tick.trigger_exit(124);
+                        break;
+                    }
+                }
+                Ok(())
+            })?;
         }
 
         let t_boot = Instant::now();
-        let st_boot = state.clone();
-        let boot_thread = std::thread::Builder::new()
-            .name("unkernel-boot".into())
-            .stack_size(4 * 1024 * 1024)
-            .spawn(move || match instantiate_for_task(&st_boot) {
-                Ok((mut store, instance, _)) => {
-                    match instance.get_typed_func::<(), ()>(&mut store, "_start") {
-                        Ok(start_fn) => {
-                            if let Err(e) = start_fn.call(&mut store, ()) {
-                                let msg = format!("{e:#}");
-                                if !msg.contains("vm_exited")
-                                    && !msg.contains("task_dead")
-                                    && !msg.contains("vm_timeout")
-                                    && !st_boot.exited.load(Ordering::SeqCst)
-                                {
-                                    eprintln!("[unkernel-rs] boot thread trap: {e:#}");
-                                    st_boot.trigger_exit(254);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("[unkernel-rs] missing _start: {e:#}");
-                            st_boot.trigger_exit(254);
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("[unkernel-rs] boot instantiate failed: {e:#}");
-                    st_boot.trigger_exit(254);
-                }
+        state
+            .spawn_worker("unkernel-boot".into(), 4 << 20, |vm| {
+                let (mut store, instance, _) = instantiate_for_task(vm, 0)?;
+                instance
+                    .get_typed_func::<(), ()>(&mut store, "_start")?
+                    .call(&mut store, ())
             })
-            .context("spawn boot thread")
-            .inspect_err(|_| state.trigger_exit(254))?;
+            .inspect_err(|_| state.stop_workers(254))?;
 
-        // Wait for guest kwtty readiness by running `true`
-        let mut ready_probe = ExecOptions::new("true", Vec::<String>::new());
+        // On SMP, Linux may continue booting after a CPU bring-up failure.
+        // Verify the actual online set in the same kwtty readiness round trip.
+        let mut ready_probe = if cfg.cpus > 1 {
+            ExecOptions::new("cat", ["/sys/devices/system/cpu/online"])
+        } else {
+            ExecOptions::new("true", Vec::<String>::new())
+        };
         ready_probe.timeout_ms = Some(
             cfg.vm_timeout
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(30_000),
         );
-        let probe_res = exec_subprocess(&vsock, &ready_probe);
-        if let Err(e) = probe_res {
-            state.trigger_exit(1);
-            return Err(e.context("guest failed to reach kwtty readiness"));
+        let probe = exec_subprocess(&vsock, &ready_probe)
+            .context("guest failed to reach kwtty readiness")
+            .inspect_err(|_| state.stop_workers(1))?;
+        if cfg.cpus > 1 {
+            let online = probe.stdout_lossy();
+            if probe.exit_code != Some(0) || online.trim() != format!("0-{}", cfg.cpus - 1) {
+                state.stop_workers(1);
+                bail!(
+                    "requested {} vCPUs, Linux reports online CPUs {:?}. Check guest RAM and SMP kernel support",
+                    cfg.cpus,
+                    online.trim()
+                );
+            }
         }
         let ready_ms = t_boot.elapsed().as_millis() as u64;
 
@@ -2138,7 +2287,7 @@ impl Vm {
             install_ca.stdin = Some(ca_pem.as_bytes().to_vec());
             install_ca.timeout_ms = Some(5_000);
             if let Err(e) = exec_subprocess(&vsock, &install_ca) {
-                state.trigger_exit(1);
+                state.stop_workers(1);
                 return Err(e.context("install ephemeral MITM Root CA in guest"));
             }
         }
@@ -2159,7 +2308,7 @@ impl Vm {
                 snap,
                 15_000,
             ) {
-                state.trigger_exit(1);
+                state.stop_workers(1);
                 return Err(e);
             }
         }
@@ -2169,6 +2318,7 @@ impl Vm {
         let _ = vmi.calibrate();
 
         let timings = BootTimings {
+            cpus: cfg.cpus,
             module_load_ms: artifacts.load_ms,
             from_cwasm_cache: artifacts.from_cwasm_cache,
             ready_ms,
@@ -2187,7 +2337,6 @@ impl Vm {
             has_data_disk,
             sandbox_status,
             timings,
-            boot_thread: Mutex::new(Some(boot_thread)),
         })
     }
 
@@ -2329,7 +2478,7 @@ impl Vm {
         self.vmi.active_processes()
     }
 
-    /// Return the currently scheduled guest Linux process via host-side VMI (if calibrated).
+    /// Return the guest Linux process scheduled on CPU 0 via host-side VMI (if calibrated).
     pub fn current_process(&self) -> Option<ProcInfo> {
         self.vmi.current_proc()
     }
@@ -2358,7 +2507,7 @@ impl Vm {
     }
 
     pub fn jit_stats(&self) -> JitStats {
-        self.state.jit.stats()
+        self.state.cpus.iter().map(|cpu| cpu.jit.stats()).sum()
     }
 
     pub fn timings(&self) -> BootTimings {
@@ -2432,16 +2581,8 @@ impl Vm {
             while !self.state.exited.load(Ordering::SeqCst) && Instant::now() < wait_until {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            self.state.trigger_exit(0);
         }
-        if let Some(h) = self.boot_thread.lock().unwrap().take() {
-            let _ = h.join();
-        }
-        let drain_until = Instant::now() + Duration::from_millis(500);
-        while self.state.active_kthreads.load(Ordering::SeqCst) > 0 && Instant::now() < drain_until
-        {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        self.state.stop_workers(0);
         for d in &self.state.disks {
             let _ = d.flush();
         }
@@ -2464,17 +2605,44 @@ mod tests {
         if !cached.join("unkernel.wasm").is_file() || !cached.join("alpine.erofs").is_file() {
             return Ok(());
         }
-        let vm = Vm::boot(VmConfig {
-            offline: true,
-            ..VmConfig::default()
-        })?;
-        let state = Arc::downgrade(&vm.state);
-        vm.shutdown();
-        drop(vm);
-        assert!(
-            state.upgrade().is_none(),
-            "VM state retained after shutdown"
-        );
+        for (cpus, paused) in [(1, false), (2, false), (2, true)] {
+            let vm = Vm::boot(VmConfig {
+                offline: true,
+                cpus,
+                ..VmConfig::default()
+            })?;
+            let state = Arc::downgrade(&vm.state);
+            if paused {
+                assert!(vm.pause());
+            }
+            vm.shutdown();
+            drop(vm);
+            assert!(
+                state.upgrade().is_none(),
+                "{cpus}-CPU VM state retained after shutdown"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validates_cpu_count_before_boot() {
+        for cpus in [0, MAX_VCPUS + 1] {
+            let result = Vm::boot(VmConfig {
+                cpus,
+                ..VmConfig::default()
+            });
+            assert!(result.err().unwrap().to_string().contains("cpus"));
+        }
+    }
+
+    #[test]
+    fn snapshots_without_a_cpu_count_default_to_one() -> Result<()> {
+        let legacy: PortableVmSnapshot = serde_json::from_value(serde_json::json!({
+            "memory_mib": 128, "unkernel_version": DEFAULT_UNKERNEL_VERSION,
+            "mounts": [], "workspaces": [], "data_disk_ro": false, "data_disk_snapshot": false
+        }))?;
+        assert_eq!(legacy.cpus, 1);
         Ok(())
     }
 
@@ -2571,6 +2739,7 @@ mod tests {
                 })
             };
             let saved = VmConfig {
+                cpus: tc.draw(gs::integers::<u32>().min_value(1).max_value(MAX_VCPUS)),
                 memory_mib: tc.draw(gs::integers::<u32>().min_value(48).max_value(2048)),
                 offline: tc.draw(gs::booleans()),
                 sandbox: tc.draw(gs::booleans()),
@@ -2588,6 +2757,7 @@ mod tests {
             let copy_on_write = tc.draw(gs::booleans());
             let guest_path = format!("/workspace-{}", tc.draw(gs::integers::<u16>()));
             let local = VmConfig {
+                cpus: tc.draw(gs::integers::<u32>().min_value(1).max_value(MAX_VCPUS)),
                 memory_mib: tc.draw(gs::integers::<u32>().min_value(48).max_value(2048)),
                 offline: tc.draw(gs::booleans()),
                 sandbox: tc.draw(gs::booleans()),
@@ -2623,6 +2793,7 @@ mod tests {
             let archive = directory.path().join("checkpoint.uksnap");
             snapshot.save(&archive).unwrap();
             let loaded = VmSnapshot::load(&archive).unwrap();
+            assert_eq!(loaded.branch_config().cpus, saved.cpus);
             let branch = loaded.runtime_branch_config(&local);
             if !copy_on_write {
                 assert!(branch.is_err());
@@ -2635,6 +2806,7 @@ mod tests {
             assert_eq!(branch.net.enabled, local.net.enabled);
             assert_eq!(branch.net.allow_hosts, local.net.allow_hosts);
             assert_eq!(branch.memory_mib, saved.memory_mib.min(local.memory_mib));
+            assert_eq!(branch.cpus, saved.cpus.min(local.cpus));
             assert_eq!(branch.offline, saved.offline || local.offline);
             assert_eq!(branch.sandbox, saved.sandbox || local.sandbox);
             assert_eq!(

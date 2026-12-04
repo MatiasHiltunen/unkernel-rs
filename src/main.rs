@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unkernel_rs::cache::{
-    DEFAULT_UNKERNEL_VERSION, default_cache_dir, list_cached_distro_images, prepare_artifacts,
+    DEFAULT_UNKERNEL_VERSION, default_cache_dir, list_cached_distro_images,
+    prepare_artifacts_for_cpus,
 };
 use unkernel_rs::{
     ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig,
@@ -33,6 +34,10 @@ struct CommonVmArgs {
     /// Guest Linux RAM in MiB (48..=2048)
     #[arg(long, default_value_t = 128)]
     mem: u32,
+
+    /// Guest virtual CPUs (1..=16)
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(unkernel_rs::host::MAX_VCPUS)))]
+    cpus: u32,
 
     /// Distro image name to boot (e.g. "alpine", "debian", or "none")
     #[arg(long, default_value = "alpine")]
@@ -237,6 +242,7 @@ impl CommonVmArgs {
 
         Ok(VmConfig {
             memory_mib: self.mem,
+            cpus: self.cpus,
             distro: if self.distro == "none" {
                 None
             } else {
@@ -560,7 +566,7 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
     } else {
         Some(args.distro.as_str())
     };
-    let art = prepare_artifacts(
+    let art = prepare_artifacts_for_cpus(
         &engine,
         args.bundle.as_deref(),
         distro,
@@ -570,6 +576,7 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
         args.offline,
         true,
         args.rebuild_cache,
+        args.cpus,
     )?;
 
     println!(
@@ -1375,7 +1382,7 @@ fn cmd_lab(
         wt_cfg.epoch_interruption(true);
         let engine = Engine::new(&wt_cfg)?;
         let cache_root = base_cfg.cache_dir.clone().unwrap_or_else(default_cache_dir);
-        let _ = prepare_artifacts(
+        let _ = prepare_artifacts_for_cpus(
             &engine,
             base_cfg.bundle_file.as_deref(),
             base_cfg.distro.as_deref(),
@@ -1383,8 +1390,9 @@ fn cmd_lab(
             &cache_root,
             &base_cfg.unkernel_version,
             base_cfg.offline,
+            true,
             base_cfg.rebuild_cache,
-            json_mode,
+            base_cfg.cpus,
         )?;
     }
 

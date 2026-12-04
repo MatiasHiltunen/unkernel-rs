@@ -7,6 +7,7 @@ pub mod disk;
 pub mod fs9p;
 pub mod host;
 pub mod jit;
+mod kernel_wait;
 pub mod kwpatch;
 pub mod kwtty;
 pub mod mcp;

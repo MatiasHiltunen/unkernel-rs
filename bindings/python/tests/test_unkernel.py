@@ -11,7 +11,9 @@ import unkernel_rs
 
 
 def test_exec_shell_env_stdin_and_vmi():
-    with unkernel_rs.Vm() as vm:
+    with unkernel_rs.Vm(cpus=2) as vm:
+        assert vm.timings.cpus == 2
+        assert vm.exec(["nproc"]).stdout_text.strip() == "2"
         res = vm.exec(["uname", "-a"])
         assert res.ok
         assert res.exit_code == 0

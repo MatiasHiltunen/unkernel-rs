@@ -20,6 +20,37 @@ fn test_vm_config() -> VmConfig {
 }
 
 #[test]
+fn smp_guest_runs_concurrent_jobs_with_jit() {
+    let vm = Vm::boot(VmConfig {
+        cpus: 4,
+        memory_mib: 256,
+        ..test_vm_config()
+    })
+    .expect("boot SMP guest");
+    let result = vm
+        .exec(&ExecOptions::shell(
+            r#"
+        set -e
+        nproc
+        cat /sys/devices/system/cpu/online
+        for i in 1 2 3 4; do
+            (seq "$((i * 1000))" | sort -nr | head -n 1 > /tmp/job-$i) &
+        done
+        wait
+        cat /tmp/job-*
+    "#,
+        ))
+        .expect("parallel guest jobs");
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
+    assert_eq!(result.stdout_lossy(), "4\n0-3\n1000\n2000\n3000\n4000\n");
+    assert_eq!(vm.timings().cpus, 4);
+    let jit = vm.jit_stats();
+    assert!(jit.compiled > 0);
+    assert_eq!(jit.failed, 0);
+    vm.shutdown();
+}
+
+#[test]
 fn cli_images_lists_configured_release_caches() {
     let temp = TempDir::new().expect("cache fixture");
     let cache = temp.path().join("local cache");

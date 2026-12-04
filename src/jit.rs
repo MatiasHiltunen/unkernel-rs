@@ -2,8 +2,8 @@
 //!
 //! Each compiled ARM64 basic block is emitted by the guest kernel as a tiny Wasm module
 //! importing `env.memory` and `env.table` and exporting function `f`. We compile each block
-//! ONCE via `wasmtime::Module::new` (which is `Send + Sync`) and share it across all per-task
-//! `Store`s using a lock-free `jit_epoch` check on task resume.
+//! once per vCPU via `wasmtime::Module::new` and share it across that CPU's per-task
+//! `Store`s using a lock-free epoch check on task resume.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -39,6 +39,24 @@ pub struct JitStats {
     pub bytes: u64,
 }
 
+impl std::iter::Sum for JitStats {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |mut all, cpu| {
+            all.enabled |= cpu.enabled;
+            all.requested |= cpu.requested;
+            all.compiled += cpu.compiled;
+            all.live += cpu.live;
+            all.max_live += cpu.max_live;
+            all.freed += cpu.freed;
+            all.failed += cpu.failed;
+            all.compile_ms += cpu.compile_ms;
+            all.max_compile_ms = all.max_compile_ms.max(cpu.max_compile_ms);
+            all.bytes += cpu.bytes;
+            all
+        })
+    }
+}
+
 struct JitSlotEntry {
     epoch: u64,
     module: Option<Module>, // None = freed, restore original table entry
@@ -50,7 +68,7 @@ struct JitInner {
     stats: JitStats,
 }
 
-/// VM-wide shared JIT table synchronized across all kernel task `Store`s via `epoch`.
+/// JIT table synchronized across one vCPU's kernel task `Store`s via `epoch`.
 pub struct SharedJitState {
     enabled: bool,
     epoch: AtomicU64,

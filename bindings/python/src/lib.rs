@@ -323,6 +323,11 @@ pub struct PyBootTimings {
 #[pymethods]
 impl PyBootTimings {
     #[getter]
+    fn cpus(&self) -> u32 {
+        self.inner.cpus
+    }
+
+    #[getter]
     fn module_load_ms(&self) -> u64 {
         self.inner.module_load_ms
     }
@@ -508,6 +513,7 @@ impl PyVm {
     #[pyo3(signature = (
         *,
         memory_mib=128,
+        cpus=1,
         distro="alpine",
         distro_file=None,
         bundle_file=None,
@@ -545,6 +551,7 @@ impl PyVm {
     fn new(
         py: Python<'_>,
         memory_mib: u32,
+        cpus: u32,
         distro: Option<&str>,
         distro_file: Option<String>,
         bundle_file: Option<String>,
@@ -613,6 +620,7 @@ impl PyVm {
 
         let cfg = VmConfig {
             memory_mib,
+            cpus,
             distro,
             distro_file: distro_file.map(PathBuf::from),
             bundle_file: bundle_file.map(PathBuf::from),
@@ -877,6 +885,7 @@ fn default_cache_dir() -> String {
 #[pyo3(signature = (
     *,
     memory_mib=128,
+    cpus=1,
     distro="alpine",
     distro_file=None,
     bundle_file=None,
@@ -903,6 +912,7 @@ fn default_cache_dir() -> String {
 fn run_mcp_stdio(
     py: Python<'_>,
     memory_mib: u32,
+    cpus: u32,
     distro: Option<&str>,
     distro_file: Option<String>,
     bundle_file: Option<String>,
@@ -947,6 +957,7 @@ fn run_mcp_stdio(
     };
     let cfg = VmConfig {
         memory_mib,
+        cpus,
         distro,
         distro_file: distro_file.map(PathBuf::from),
         bundle_file: bundle_file.map(PathBuf::from),

@@ -12,6 +12,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         description="Model Context Protocol (MCP) stdio server backed by a sandboxed Linux 7.x Wasm micro-VM",
     )
     parser.add_argument("--mem", type=int, default=128, help="Guest RAM in MiB (default: 128)")
+    parser.add_argument("--cpus", type=int, default=1, help="Guest virtual CPUs (1 to 16)")
     parser.add_argument("--distro", default="alpine", help='Distro image ("alpine", "debian", or "none")')
     parser.add_argument("--bundle", default=None, help="Custom unkernel.wasm bundle path")
     parser.add_argument(
@@ -47,6 +48,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
     run_mcp_stdio(
         memory_mib=args.mem,
+        cpus=args.cpus,
         distro=args.distro,
         bundle_file=args.bundle,
         mounts=args.mount or None,

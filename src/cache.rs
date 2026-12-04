@@ -42,7 +42,8 @@ struct CompiledBundle {
     cmdline: String,
 }
 
-static COMPILED_BUNDLE: Mutex<Option<Arc<CompiledBundle>>> = Mutex::new(None);
+// The two modes have different host imports and AOT cache keys.
+static COMPILED_BUNDLES: [Mutex<Option<Arc<CompiledBundle>>>; 2] = [const { Mutex::new(None) }; 2];
 
 #[derive(Debug, Clone, Deserialize)]
 struct DistroIndex {
@@ -460,6 +461,35 @@ pub fn prepare_artifacts(
     epoch_enabled: bool,
     rebuild_cache: bool,
 ) -> Result<ResolvedArtifacts> {
+    prepare_artifacts_for_cpus(
+        engine,
+        bundle_override,
+        distro_name,
+        distro_file_override,
+        cache_root,
+        version,
+        offline,
+        epoch_enabled,
+        rebuild_cache,
+        1,
+    )
+}
+
+/// Prepare the kernel for the requested CPU count. Multi-vCPU kernels expose
+/// their blocking waits to the host so all workers can be interrupted at exit.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_artifacts_for_cpus(
+    engine: &Engine,
+    bundle_override: Option<&Path>,
+    distro_name: Option<&str>,
+    distro_file_override: Option<&Path>,
+    cache_root: &Path,
+    version: &str,
+    offline: bool,
+    epoch_enabled: bool,
+    rebuild_cache: bool,
+    cpus: u32,
+) -> Result<ResolvedArtifacts> {
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
 
@@ -475,16 +505,19 @@ pub fn prepare_artifacts(
     let t0 = Instant::now();
     let bundle_bytes =
         fs::read(&bundle_path).with_context(|| format!("read {}", bundle_path.display()))?;
+    let smp = cpus > 1;
     let (module, compiled, from_cwasm_cache) = compile_bundle(
         engine,
         &bundle_bytes,
         rebuild_cache,
-        &mut COMPILED_BUNDLE.lock().unwrap(),
+        smp,
+        &mut COMPILED_BUNDLES[usize::from(smp)].lock().unwrap(),
     )?;
 
     let cwasm_name = format!(
-        "unkernel-smp-{}-wt48-mg1-{}-ep{}.cwasm",
+        "unkernel-smp-{}-wt48-mg1{}-{}-ep{}.cwasm",
         &compiled.smp_sha[..12],
+        if smp { "-wait1" } else { "" },
         std::env::consts::ARCH,
         if epoch_enabled { 1 } else { 0 }
     );
@@ -515,6 +548,7 @@ fn compile_bundle(
     engine: &Engine,
     bundle_bytes: &[u8],
     rebuild: bool,
+    smp: bool,
     slot: &mut Option<Arc<CompiledBundle>>,
 ) -> Result<(Module, Arc<CompiledBundle>, bool)> {
     let bundle_sha = sha256_hex(bundle_bytes);
@@ -532,7 +566,15 @@ fn compile_bundle(
     let unpacked = unpack_smp_bundle(bundle_bytes)?;
     let smp_sha = sha256_hex(&unpacked.smp_wasm);
     let smp_bytes = crate::kwpatch::ensure_mutable_globals_exported(&unpacked.smp_wasm)?;
-    let module = Module::new(engine, &smp_bytes)?;
+    let wasm = if smp {
+        crate::kernel_wait::interruptible_kernel(&smp_bytes)?
+    } else {
+        smp_bytes
+    };
+    let module = Module::new(engine, wasm)?;
+    if smp && module.get_export("kw_secondary_entry").is_none() {
+        bail!("multiple vCPUs require an SMP kernel exporting kw_secondary_entry");
+    }
     let compiled = Arc::new(CompiledBundle {
         bundle_sha,
         smp_sha,
@@ -571,9 +613,10 @@ mod tests {
     fn reuses_process_compiled_bytes_with_a_compatible_engine() -> Result<()> {
         let wasm = b"\0asm\x01\0\0\0";
         let mut slot = None;
-        let (_, compiled, reused) = compile_bundle(&Engine::default(), wasm, true, &mut slot)?;
+        let (_, compiled, reused) =
+            compile_bundle(&Engine::default(), wasm, true, false, &mut slot)?;
         assert!(!reused);
-        let (_, hit, reused) = compile_bundle(&Engine::default(), wasm, false, &mut slot)?;
+        let (_, hit, reused) = compile_bundle(&Engine::default(), wasm, false, false, &mut slot)?;
         assert!(reused && Arc::ptr_eq(&compiled, &hit));
         Ok(())
     }

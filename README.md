@@ -113,8 +113,8 @@ Upstream `unkernel` relies on V8/Node's experimental WebAssembly JSPI (`WebAssem
 |  |   SharedMemory (128 MiB guest RAM)   <-- shared by all tasks    |  |
 |  |   InstancePre<TaskStore>             <-- pre-linked once        |  |
 |  |                                                                 |  |
-|  |   [kthread 0]  <-- 5 globals + token via sync_channel(1) -->    |  |
-|  |   [kthread 1]      (single-CPU cooperative, wasm_cpu_count=1)   |  |
+|  |   vCPU 0: per-task Stores, parked stacks, JIT slots             |  |
+|  |   vCPU 1..N: same state per CPU, running in parallel           |  |
 |  |                                                                 |  |
 |  |   Drivers: Block RO (.erofs) | Vsock + IRQ | Cranelift JIT      |  |
 |  |   Services: kwtty (port 1022) | 9P2000.L (port 564)             |  |
@@ -123,14 +123,17 @@ Upstream `unkernel` relies on V8/Node's experimental WebAssembly JSPI (`WebAssem
 ```
 
 On `wasm_switch_to(prev, next, is_new, prev_dead)`:
-- The outgoing task saves the 5 mutable globals and transfers them + execution token to `next` over an `mpsc::sync_channel(1)`.
-- When `next` resumes, it restores the 5 globals and performs a single atomic `Acquire` check against `jit_epoch` (zero overhead when no new JIT block was compiled).
-- Dead tasks unwind immediately when `prev_dead != 0` or `wasm_stack_drop` is called.
-- Host interrupts (`vsock` packets, console input) atomically OR bits into the exported `wasm_host_irqs` linear-memory word and wake `poll_oneoff` via `Condvar`.
+- On each vCPU, the outgoing task transfers its 5 mutable globals and execution token to `next` over an `mpsc::sync_channel(1)`. Linux can restart a migrating task on another vCPU and discard its old stack.
+- When `next` resumes, it restores the globals and checks its vCPU's JIT epoch. It updates its Wasm function table only when that CPU has compiled or freed a slot.
+- A task exit unwinds its stack. A migration drops only the suspended stack on the former CPU.
+- Device interrupts arrive on CPU 0. The host and the guest wake idle CPUs with Wasmtime shared-memory atomic notifications.
+- For multi-vCPU boots, the host translates kernel `memory.atomic.wait32` instructions into calls to Wasmtime's equivalent shared-memory wait. This lets shutdown wake a stopped secondary even when Linux parks it indefinitely.
 
 ---
 
 ## Quick Start
+
+The CLI, Rust `VmConfig::cpus`, and Python `Vm(cpus=...)` accept 1 to 16 vCPUs and default to one. Each additional CPU reserves about 9 MiB of guest RAM for its ARM64 emulator. For parallel builds, give the guest enough RAM for the compiler processes as well. Linux reports the online CPUs in `/sys/devices/system/cpu/online`.
 
 ```bash
 # Build release binary
@@ -144,6 +147,9 @@ cargo build --release
 
 # Run an air-gapped, Landlock-sandboxed Linux command
 ./target/release/unkernel-rs exec --sandbox -- uname -a
+
+# Boot with four vCPUs and check the number available to guest programs
+./target/release/unkernel-rs exec --cpus 4 --mem 512 -- nproc
 
 # Mount a local directory read-write at /workspace (or append :ro for read-only, :cow for staged copy-on-write)
 ./target/release/unkernel-rs exec --sandbox -m ./work:/workspace -- sh -c 'ls -la /workspace'

@@ -1523,6 +1523,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "ureq",
+ "wasm-encoder",
+ "wasmparser",
  "wasmtime",
  "webpki-roots 0.26.11",
 ]

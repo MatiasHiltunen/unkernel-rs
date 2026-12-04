@@ -6,6 +6,7 @@ def default_cache_dir() -> str: ...
 def run_mcp_stdio(
     *,
     memory_mib: int = 128,
+    cpus: int = 1,
     distro: Optional[str] = "alpine",
     distro_file: Optional[str] = None,
     bundle_file: Optional[str] = None,
@@ -71,6 +72,8 @@ class ProcInfo:
 
 class BootTimings:
     @property
+    def cpus(self) -> int: ...
+    @property
     def module_load_ms(self) -> int: ...
     @property
     def from_cwasm_cache(self) -> bool: ...
@@ -114,6 +117,7 @@ class Vm:
         self,
         *,
         memory_mib: int = 128,
+        cpus: int = 1,
         distro: Optional[str] = "alpine",
         distro_file: Optional[str] = None,
         bundle_file: Optional[str] = None,
