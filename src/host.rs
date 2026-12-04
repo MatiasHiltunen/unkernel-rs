@@ -1636,7 +1636,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             else {
                 return -1;
             };
-            if range.is_empty() {
+            if !vm.cpus[caller.data().cpu_id].jit.accepts(range.len()) {
                 return -1;
             }
             let mut wasm_bytes = vec![0u8; range.len()];
@@ -2799,6 +2799,7 @@ impl Vm {
 
         let vm_deadline = cfg.vm_timeout.map(|d| Instant::now() + d);
         let (workers, workers_done) = mpsc::channel();
+        let jit_budget = Arc::default();
         let state = Arc::new(VmState {
             engine: engine.clone(),
             module: artifacts.module,
@@ -2825,7 +2826,7 @@ impl Vm {
                 .map(|id| Vcpu {
                     started: AtomicBool::new(id == 0),
                     resumers: Mutex::new(HashMap::new()),
-                    jit: SharedJitState::new(cfg.jit),
+                    jit: SharedJitState::with_budget(cfg.jit, Arc::clone(&jit_budget)),
                     wait_addr: AtomicU64::new(NO_WAIT),
                 })
                 .collect(),
