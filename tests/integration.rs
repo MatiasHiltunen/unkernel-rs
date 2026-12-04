@@ -2260,7 +2260,7 @@ fn oci_image_import_runs_alpine_without_docker() {
         "expected Alpine 3.21 from pulled OCI image, got: {out:?}"
     );
     cfg.offline = true;
-    let offline = Vm::boot(cfg).expect("boot cached OCI image offline");
+    let offline = Vm::boot(cfg.clone()).expect("boot cached OCI image offline");
     let result = offline
         .exec(&ExecOptions::shell(
             "readlink /bin/sh && cat /etc/alpine-release && echo from-image > /tmp/oci-note",
@@ -2273,7 +2273,7 @@ fn oci_image_import_runs_alpine_without_docker() {
     let archive = temp.path().join("alpine.uksnap");
     offline.snapshot().unwrap().save(&archive).unwrap();
     offline.shutdown();
-    let branch = unkernel_rs::VmSnapshot::load(&archive)
+    let branch = unkernel_rs::VmSnapshot::load_with_config(&archive, &cfg)
         .unwrap()
         .boot_branch(None, None)
         .unwrap();

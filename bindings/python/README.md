@@ -57,8 +57,8 @@ with unkernel_rs.Vm(mounts=["./repo:/work:cow"]) as vm:
         print(branch_a.workspace_diff("/work"))
         branch_a.commit_workspace("/work")  # commit winner, discard loser
 
-# Reload in any future Python process:
-reloaded = unkernel_rs.VmSnapshot.load("checkpoint.uksnap")
+# Choose the local directory that will back the saved guest workspace.
+reloaded = unkernel_rs.VmSnapshot.load("checkpoint.uksnap", mounts=["./repo:/work:cow"])
 with reloaded.branch() as vm:
     print(vm.shell("cat /work/state.txt").stdout_text)
 ```

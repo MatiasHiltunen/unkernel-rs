@@ -343,7 +343,6 @@ impl Serialize for SparseSnapshotBase<'_> {
 
 #[derive(Deserialize)]
 struct PortableDiskSnapshot {
-    base_path: PathBuf,
     size: u64,
     #[serde(deserialize_with = "deserialize_dirty_blocks")]
     dirty_blocks: DirtyBlocks,
@@ -520,7 +519,7 @@ impl<'de> Deserialize<'de> for DiskSnapshot {
             None
         };
         Ok(Self {
-            base_path: p.base_path,
+            base_path: PathBuf::new(),
             size: p.size,
             base_file,
             dirty_blocks: p.dirty_blocks,

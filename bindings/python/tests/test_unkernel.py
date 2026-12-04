@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
 import unkernel_rs
 
 
@@ -208,11 +209,27 @@ def test_portable_snapshot_save_load_and_branch():
         assert snap_file.exists() and snap_file.stat().st_size > 0
         assert not (host_dir / "saved.txt").exists()
 
-        reloaded = unkernel_rs.VmSnapshot.load(str(snap_file))
+        with pytest.raises(RuntimeError, match="configured :cow mount"):
+            unkernel_rs.VmSnapshot.load(str(snap_file))
+        reloaded = unkernel_rs.VmSnapshot.load(str(snap_file), mounts=[f"{host_dir}:/work:cow"])
         with reloaded.branch() as branch:
             r = branch.shell("cat /work/saved.txt")
             assert r.ok
             assert r.stdout_text.strip() == "portable_state"
+
+
+def test_ram_checkpoint_uses_local_resource_limits(tmp_path):
+    checkpoint = str(tmp_path / "state.ukram")
+    with unkernel_rs.Vm(memory_mib=128, offline=True) as vm:
+        assert vm.shell("echo checkpoint > /tmp/marker").ok
+        vm.ram_snapshot().save(checkpoint)
+
+    with pytest.raises(RuntimeError, match="configured CPU or memory limit"):
+        unkernel_rs.RamSnapshot.load(checkpoint, memory_mib=64)
+    with pytest.raises(RuntimeError, match="matching locally selected kernel"):
+        unkernel_rs.RamSnapshot.load(checkpoint, kernel_version="another-version")
+    with unkernel_rs.RamSnapshot.load(checkpoint, cpus=1, memory_mib=128).restore() as restored:
+        assert restored.shell("cat /tmp/marker").stdout_text.strip() == "checkpoint"
 
 
 def test_empty_allow_hosts_denies_all_egress():

@@ -389,9 +389,39 @@ impl PyVmSnapshot {
 
     /// Load a portable `.uksnap` file previously created by `VmSnapshot.save()`.
     #[staticmethod]
-    fn load(py: Python<'_>, path: String) -> PyResult<Self> {
+    #[pyo3(signature = (path, *, mounts=None, data_disk=None, bundle_file=None, distro_file=None, image=None, cpus=1, memory_mib=128, kernel_version=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        py: Python<'_>,
+        path: String,
+        mounts: Option<Vec<String>>,
+        data_disk: Option<PathBuf>,
+        bundle_file: Option<PathBuf>,
+        distro_file: Option<PathBuf>,
+        image: Option<String>,
+        cpus: u32,
+        memory_mib: u32,
+        kernel_version: Option<String>,
+    ) -> PyResult<Self> {
+        let mounts = mounts
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| MountSpec::parse(&s).map_err(to_py_err))
+            .collect::<PyResult<Vec<_>>>()?;
+        let local = VmConfig {
+            mounts,
+            data_disk,
+            bundle_file,
+            distro_file,
+            image,
+            cpus,
+            memory_mib,
+            unkernel_version: kernel_version.unwrap_or_else(|| DEFAULT_UNKERNEL_VERSION.into()),
+            offline: true,
+            ..VmConfig::default()
+        };
         let snap = py
-            .detach(move || RsVmSnapshot::load(&path))
+            .detach(move || RsVmSnapshot::load_with_config(&path, &local))
             .map_err(to_py_err)?;
         Ok(Self { inner: snap })
     }
@@ -1269,9 +1299,29 @@ impl PyRamSnapshot {
     }
 
     #[staticmethod]
-    fn load(py: Python<'_>, path: String) -> PyResult<Self> {
+    #[pyo3(signature = (path, *, bundle_file=None, distro_file=None, kernel_version=None, cpus=16, memory_mib=2048))]
+    fn load(
+        py: Python<'_>,
+        path: String,
+        bundle_file: Option<PathBuf>,
+        distro_file: Option<PathBuf>,
+        kernel_version: Option<String>,
+        cpus: u32,
+        memory_mib: u32,
+    ) -> PyResult<Self> {
+        let mut local = VmConfig {
+            bundle_file,
+            distro_file,
+            cpus,
+            memory_mib,
+            offline: true,
+            ..VmConfig::default()
+        };
+        if let Some(version) = kernel_version {
+            local.unkernel_version = version;
+        }
         let inner = py
-            .detach(move || RsRamSnapshot::load(path))
+            .detach(move || RsRamSnapshot::load_with_config(path, &local))
             .map_err(to_py_err)?;
         Ok(Self { inner })
     }

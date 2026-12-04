@@ -118,6 +118,7 @@ impl WorkspaceDiff {
 /// Cloneable in-memory snapshot of a `:cow` 9P workspace overlay anchored to `host_root`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceSnapshot {
+    #[serde(skip_deserializing)]
     pub host_root: PathBuf,
     #[serde(skip)]
     root: Option<Arc<Dir>>,
@@ -126,6 +127,18 @@ pub struct WorkspaceSnapshot {
 }
 
 impl WorkspaceSnapshot {
+    pub(crate) fn bind_local_root(&mut self) -> io::Result<()> {
+        self.root = if self.host_root.as_os_str().is_empty() {
+            None
+        } else {
+            Some(Arc::new(Dir::open_ambient_dir(
+                &self.host_root,
+                cap_tempfile::ambient_authority(),
+            )?))
+        };
+        Ok(())
+    }
+
     pub fn diff(&self) -> WorkspaceDiff {
         self.layer.diff(self.root.as_ref(), &self.guest_path)
     }

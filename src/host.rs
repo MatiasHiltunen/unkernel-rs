@@ -269,15 +269,23 @@ struct PortableVmSnapshot {
     memory_mib: u32,
     #[serde(default = "default_cpus")]
     cpus: u32,
+    #[serde(skip_deserializing)]
     distro: Option<String>,
-    #[serde(default)]
+    #[serde(skip_deserializing)]
     image: Option<String>,
+    #[serde(skip_deserializing)]
     distro_file: Option<PathBuf>,
+    #[serde(skip_deserializing)]
     bundle_file: Option<PathBuf>,
+    #[serde(skip_deserializing)]
     unkernel_version: String,
+    #[serde(skip_deserializing)]
     mounts: Vec<MountSpec>,
+    #[serde(skip_deserializing)]
     data_disk: Option<PathBuf>,
+    #[serde(skip_deserializing)]
     data_disk_ro: bool,
+    #[serde(skip_deserializing)]
     data_disk_snapshot: bool,
     disk: Option<DiskSnapshot>,
     #[serde(
@@ -294,10 +302,14 @@ struct PortableVmSnapshot {
 struct PortableVmPolicy {
     offline: bool,
     no_disk_cache: bool,
+    #[serde(skip_deserializing)]
     sandbox: bool,
+    #[serde(skip_deserializing)]
     require_sandbox: bool,
     vm_timeout: Option<Duration>,
+    #[serde(skip_deserializing)]
     net: NetConfig,
+    #[serde(skip_deserializing)]
     monitor: MonitorConfig,
 }
 
@@ -327,8 +339,6 @@ impl VmSnapshot {
         cfg.cpus = cfg.cpus.min(self.base_config.cpus);
         cfg.offline |= self.base_config.offline;
         cfg.no_disk_cache |= self.base_config.no_disk_cache;
-        cfg.sandbox |= self.base_config.sandbox;
-        cfg.require_sandbox |= self.base_config.require_sandbox;
         cfg.vm_timeout = cfg
             .vm_timeout
             .into_iter()
@@ -353,6 +363,15 @@ impl VmSnapshot {
                 .mounts
                 .iter()
                 .filter(|mount| mount.guest_path.trim_end_matches('/') == guest_path);
+            if guest_path == "/mnt/oci"
+                && cfg.image.is_some()
+                && candidates.clone().next().is_none()
+            {
+                let mut workspace = workspace.clone();
+                workspace.host_root.clear();
+                cfg.workspace_snapshots.push(workspace);
+                continue;
+            }
             let mount = candidates
                 .next()
                 .filter(|mount| mount.copy_on_write && !mount.read_only)
@@ -374,7 +393,6 @@ impl VmSnapshot {
         let mut cfg = self.base_config.clone();
         if let Some(disk) = &self.disk {
             cfg.data_disk = Some(disk.base_path.clone());
-            cfg.data_disk_ro = false;
             cfg.data_disk_snapshot = true;
             cfg.data_disk_snapshot_state = Some(disk.clone());
         }
@@ -423,8 +441,7 @@ impl VmSnapshot {
     /// Save this snapshot to a portable gzip-compressed `.uksnap` file on disk so it can be
     /// reloaded and branched in a later process or shared across machines.
     /// The archive embeds the captured data disk as sparse blocks.
-    /// The archive records runtime policy. Open logs, callbacks, and host port forwards
-    /// are supplied by the process that boots the branch.
+    /// A process loading the archive supplies the host resources and permissions for its branch.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent()
@@ -477,7 +494,25 @@ impl VmSnapshot {
 
     /// Load a portable `.uksnap` file previously created by [`VmSnapshot::save`].
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::read_archive(std::fs::File::open(path)?)
+        let mut snapshot = Self::read_archive(std::fs::File::open(path)?)?;
+        let defaults = VmConfig::default();
+        snapshot.base_config.memory_mib = snapshot.base_config.memory_mib.min(defaults.memory_mib);
+        snapshot.base_config.cpus = snapshot.base_config.cpus.min(defaults.cpus);
+        snapshot.base_config.offline = true;
+        Ok(snapshot)
+    }
+
+    /// Bind an imported snapshot to this process's mounts, artifacts and policy.
+    pub fn load_with_config(path: impl AsRef<std::path::Path>, local: &VmConfig) -> Result<Self> {
+        let mut snapshot = Self::read_archive(std::fs::File::open(path)?)?;
+        let mut config = snapshot.runtime_branch_config(local)?;
+        snapshot.workspaces = std::mem::take(&mut config.workspace_snapshots);
+        for workspace in &mut snapshot.workspaces {
+            workspace.bind_local_root()?;
+        }
+        snapshot.disk = config.data_disk_snapshot_state.take();
+        snapshot.base_config = config;
+        Ok(snapshot)
     }
 
     pub(crate) fn read_archive(mut file: std::fs::File) -> Result<Self> {
@@ -498,22 +533,14 @@ impl VmSnapshot {
         let base_config = VmConfig {
             memory_mib: portable.memory_mib,
             cpus: portable.cpus,
-            distro: portable.distro,
-            image: portable.image,
-            distro_file: portable.distro_file,
-            bundle_file: portable.bundle_file,
-            unkernel_version: portable.unkernel_version,
-            mounts: portable.mounts,
-            data_disk: portable.data_disk,
-            data_disk_ro: portable.data_disk_ro,
-            data_disk_snapshot: portable.data_disk_snapshot,
             offline: portable.policy.offline,
             no_disk_cache: portable.policy.no_disk_cache,
             sandbox: portable.policy.sandbox,
             require_sandbox: portable.policy.require_sandbox,
             vm_timeout: portable.policy.vm_timeout,
-            net: portable.policy.net,
-            monitor: portable.policy.monitor,
+            // Host I/O, network access, logs and approvals are local authorities.
+            net: NetConfig::default(),
+            monitor: MonitorConfig::default(),
             ..VmConfig::default()
         };
         Ok(Self {
@@ -548,8 +575,11 @@ struct PortableRamHeader {
     memory_bytes: usize,
     monotonic_ns: u64,
     vsock_init: Option<(u32, u32)>,
+    #[serde(skip_deserializing)]
     distro: Option<String>,
+    #[serde(skip_deserializing)]
     distro_file: Option<PathBuf>,
+    #[serde(skip_deserializing)]
     bundle_file: Option<PathBuf>,
     run_meta: Vec<(u64, usize)>,
 }
@@ -663,6 +693,19 @@ impl RamSnapshot {
 
     /// Load a portable `.ukram` live-RAM checkpoint previously written by [`RamSnapshot::save`].
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::load_with_config(
+            path,
+            &VmConfig {
+                offline: true,
+                cpus: MAX_VCPUS,
+                memory_mib: MAX_MEMORY_MIB,
+                ..VmConfig::default()
+            },
+        )
+    }
+
+    /// Restore host capabilities exclusively from the caller's configuration.
+    pub fn load_with_config(path: impl AsRef<std::path::Path>, local: &VmConfig) -> Result<Self> {
         use flate2::bufread::GzDecoder;
         use std::io::Read;
 
@@ -698,7 +741,13 @@ impl RamSnapshot {
             bail!("invalid CPU count {} for RAM snapshot format", header.cpus);
         }
 
+        if header.kernel_version != local.unkernel_version {
+            bail!("RAM checkpoint requires a matching locally selected kernel version");
+        }
         header.validate_pages()?;
+        if header.cpus > local.cpus || header.memory_bytes >> 20 > local.memory_mib as usize {
+            bail!("RAM checkpoint exceeds the configured CPU or memory limit");
+        }
         let mut pages = Vec::with_capacity(header.run_meta.len());
         for (off, len) in header.run_meta {
             let mut buf = Vec::new();
@@ -713,13 +762,9 @@ impl RamSnapshot {
 
         let base_config = VmConfig {
             cpus: header.cpus,
-            no_disk_cache: header.no_disk_cache,
+            no_disk_cache: local.no_disk_cache || header.no_disk_cache,
             memory_mib: (header.memory_bytes / (1024 * 1024)) as u32,
-            distro: header.distro,
-            distro_file: header.distro_file,
-            bundle_file: header.bundle_file,
-            unkernel_version: header.kernel_version,
-            ..VmConfig::default()
+            ..local.clone()
         };
         Ok(Self {
             base_config,
@@ -2802,7 +2847,14 @@ impl Vm {
         let vmi = VmiTracker::new(memory.clone(), memory_bytes);
         monitor.attach_vmi(vmi.clone());
 
-        let vm_deadline = cfg.vm_timeout.map(|d| Instant::now() + d);
+        let vm_deadline = cfg
+            .vm_timeout
+            .map(|d| {
+                Instant::now()
+                    .checked_add(d)
+                    .ok_or_else(|| format_err!("VM timeout exceeds clock range"))
+            })
+            .transpose()?;
         let (workers, workers_done) = mpsc::channel();
         let jit_budget = Arc::default();
         let state = Arc::new(VmState {
@@ -3344,6 +3396,13 @@ impl Vm {
         net: Option<NetConfig>,
         monitor: Option<MonitorConfig>,
     ) -> Result<Self> {
+        if snap.workspaces.iter().any(|w| {
+            w.host_root.as_os_str().is_empty()
+                && !(w.guest_path.trim_end_matches('/') == "/mnt/oci"
+                    && snap.base_config.image.is_some())
+        }) {
+            bail!("snapshot workspace requires an explicit local :cow mount (load_with_config)");
+        }
         let mut cfg = snap.branch_config();
         if let Some(n) = net {
             cfg.net = n;
@@ -3836,11 +3895,14 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_keeps_runtime_policy_across_save_and_load() -> Result<()> {
+    fn imported_snapshot_releases_only_locally_bound_capabilities() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("checkpoint.uksnap");
         let snapshot = VmSnapshot {
             base_config: VmConfig {
+                distro_file: Some("previous-rootfs".into()),
+                bundle_file: Some("previous-kernel".into()),
+                mounts: vec![MountSpec::parse("previous:/work:rw")?],
                 offline: true,
                 sandbox: true,
                 require_sandbox: true,
@@ -3863,11 +3925,15 @@ mod tests {
         };
         snapshot.save(&path)?;
         let config = VmSnapshot::load(&path)?.branch_config();
-        assert!(config.offline && config.sandbox && config.require_sandbox);
+        assert!(config.offline && !config.sandbox && !config.require_sandbox);
         assert_eq!(config.vm_timeout, Some(Duration::from_secs(8)));
-        assert_eq!(config.net.allow_hosts, ["example.org"]);
-        assert!(config.monitor.audit_enabled && config.monitor.ask_fs_write);
-        assert!(config.monitor.freeze_on_ask);
+        assert!(
+            config.mounts.is_empty()
+                && config.distro_file.is_none()
+                && config.bundle_file.is_none()
+        );
+        assert!(!config.net.enabled && config.net.allow_hosts.is_empty());
+        assert!(config.monitor.audit_file.is_none());
         Ok(())
     }
 
@@ -3983,7 +4049,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let archive = directory.path().join("checkpoint.uksnap");
             snapshot.save(&archive).unwrap();
-            let loaded = VmSnapshot::load(&archive).unwrap();
+            let loaded = VmSnapshot::read_archive(std::fs::File::open(&archive).unwrap()).unwrap();
             assert_eq!(loaded.branch_config().cpus, saved.cpus);
             let branch = loaded.runtime_branch_config(&local);
             if !copy_on_write {
@@ -4003,11 +4069,8 @@ mod tests {
                 branch.no_disk_cache,
                 saved.no_disk_cache || local.no_disk_cache
             );
-            assert_eq!(branch.sandbox, saved.sandbox || local.sandbox);
-            assert_eq!(
-                branch.require_sandbox,
-                saved.require_sandbox || local.require_sandbox
-            );
+            assert_eq!(branch.sandbox, local.sandbox);
+            assert_eq!(branch.require_sandbox, local.require_sandbox);
             let expected_timeout = match (saved.vm_timeout, local.vm_timeout) {
                 (Some(saved), Some(local)) => Some(saved.min(local)),
                 (saved, local) => saved.or(local),
