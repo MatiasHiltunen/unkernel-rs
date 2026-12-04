@@ -27,6 +27,7 @@ use crate::vsock::VsockHost;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
@@ -43,7 +44,9 @@ use wasmtime::{
 const ESUCCESS: i32 = 0;
 const EAGAIN: i32 = 6;
 const EBADF: i32 = 8;
+const EFAULT: i32 = 21;
 const EINVAL: i32 = 28;
+const EMFILE: i32 = 33;
 const ENOENT: i32 = 44;
 const ENOTDIR: i32 = 54;
 const EROFS: i32 = 69;
@@ -76,6 +79,21 @@ const OP_FLUSH: u32 = 2;
 const OP_DISCARD: u32 = 3;
 const OP_WRITE_ZEROES: u32 = 4;
 const REQ_SEGS: usize = 32;
+const MIN_MEMORY_MIB: u32 = 48;
+const MAX_MEMORY_MIB: u32 = 2048;
+const PAGE_BYTES: usize = 4096;
+const MAX_IO_BYTES: usize = 16 << 20;
+const MAX_IOVECS: usize = 1024;
+const MAX_PACKET_BYTES: usize = 65536;
+// Includes parked Linux tasks, secondary vCPUs and the boot and timer threads.
+const MAX_HOST_WORKERS: usize = 256;
+
+fn guest_range(memory: usize, addr: u64, len: u64, limit: usize) -> Option<Range<usize>> {
+    let start = usize::try_from(addr).ok()?;
+    let len = usize::try_from(len).ok()?;
+    let end = start.checked_add(len)?;
+    (len <= limit && end <= memory).then_some(start..end)
+}
 
 // Host IRQ bits (matching unkernel core.mjs)
 const IRQ_CONSOLE_BIT: u32 = 1 << 1;
@@ -499,6 +517,8 @@ impl VmSnapshot {
 const RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM1\0";
 // A single-CPU reader would silently discard the secondary CPUs' state.
 const SMP_RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM2\0";
+// Fits alternating used/free 4 KiB pages at the maximum supported VM size.
+const MAX_RAM_HEADER_BYTES: usize = 8 << 20;
 
 #[derive(Serialize, serde::Deserialize)]
 struct PortableRamHeader {
@@ -514,6 +534,32 @@ struct PortableRamHeader {
     distro_file: Option<PathBuf>,
     bundle_file: Option<PathBuf>,
     run_meta: Vec<(u64, usize)>,
+}
+
+impl PortableRamHeader {
+    fn validate_pages(&self) -> Result<()> {
+        let mib = self.memory_bytes >> 20;
+        if !(MIN_MEMORY_MIB as usize..=MAX_MEMORY_MIB as usize).contains(&mib)
+            || self.memory_bytes != mib << 20
+            || self.run_meta.len() > self.memory_bytes / PAGE_BYTES
+        {
+            bail!("invalid RAM snapshot memory size or page count");
+        }
+        let mut previous_end = 0;
+        for &(offset, len) in &self.run_meta {
+            let range = guest_range(self.memory_bytes, offset, len as u64, self.memory_bytes)
+                .ok_or_else(|| format_err!("RAM snapshot page run out of bounds"))?;
+            if range.start < previous_end
+                || range.is_empty()
+                || !range.start.is_multiple_of(PAGE_BYTES)
+                || !len.is_multiple_of(PAGE_BYTES)
+            {
+                bail!("invalid or overlapping RAM snapshot page runs");
+            }
+            previous_end = range.end;
+        }
+        Ok(())
+    }
 }
 
 /// Full live-RAM kernel checkpoint captured via `unkernel`'s cooperative `wasm_snapshot_point`
@@ -575,7 +621,11 @@ impl RamSnapshot {
             bundle_file: self.base_config.bundle_file.clone(),
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
+        header.validate_pages()?;
         let header_bytes = serde_json::to_vec(&header)?;
+        if header_bytes.len() > MAX_RAM_HEADER_BYTES {
+            bail!("RAM snapshot header exceeds format limit");
+        }
         let f = std::fs::File::create(path)
             .with_context(|| format!("create RAM snapshot file {}", path.display()))?;
         let mut gz = GzEncoder::new(std::io::BufWriter::new(f), Compression::fast());
@@ -595,13 +645,18 @@ impl RamSnapshot {
 
     /// Load a portable `.ukram` live-RAM checkpoint previously written by [`RamSnapshot::save`].
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        use flate2::read::GzDecoder;
+        use flate2::bufread::GzDecoder;
         use std::io::Read;
 
         let path = path.as_ref();
         let f = std::fs::File::open(path)
             .with_context(|| format!("open RAM snapshot file {}", path.display()))?;
-        let mut gz = GzDecoder::new(std::io::BufReader::new(f));
+        // Also bound the optional filename and comment in the outer gzip header.
+        let mut gz = GzDecoder::new(std::io::BufReader::new(f).take(1 << 20));
+        if gz.header().is_none() {
+            bail!("invalid or oversized gzip RAM snapshot header");
+        }
+        gz.get_mut().set_limit(u64::MAX);
         let mut magic = [0u8; 6];
         gz.read_exact(&mut magic)?;
         if &magic != RAM_SNAPSHOT_MAGIC && &magic != SMP_RAM_SNAPSHOT_MAGIC {
@@ -613,6 +668,9 @@ impl RamSnapshot {
         let mut len_buf = [0u8; 4];
         gz.read_exact(&mut len_buf)?;
         let header_len = u32::from_le_bytes(len_buf) as usize;
+        if header_len > MAX_RAM_HEADER_BYTES {
+            bail!("RAM snapshot header exceeds format limit");
+        }
         let mut header_bytes = vec![0u8; header_len];
         gz.read_exact(&mut header_bytes)?;
         let header: PortableRamHeader = serde_json::from_slice(&header_bytes)?;
@@ -622,14 +680,17 @@ impl RamSnapshot {
             bail!("invalid CPU count {} for RAM snapshot format", header.cpus);
         }
 
+        header.validate_pages()?;
         let mut pages = Vec::with_capacity(header.run_meta.len());
         for (off, len) in header.run_meta {
-            if (off as usize).saturating_add(len) > header.memory_bytes {
-                bail!("corrupt RAM snapshot: page run out of bounds");
+            let mut buf = Vec::new();
+            if gz.by_ref().take(len as u64).read_to_end(&mut buf)? != len {
+                bail!("truncated RAM snapshot page run");
             }
-            let mut buf = vec![0u8; len];
-            gz.read_exact(&mut buf)?;
             pages.push((off, buf));
+        }
+        if gz.read(&mut [0u8; 1])? != 0 || gz.into_inner().read(&mut [0u8; 1])? != 0 {
+            bail!("unexpected data after RAM snapshot page runs");
         }
 
         let base_config = VmConfig {
@@ -812,7 +873,7 @@ struct VmState {
     // Shutdown coordination
     // Each worker holds one sender until it has released its VM state.
     // Closing the original sender at exit makes disconnection a join barrier.
-    workers: Mutex<Option<mpsc::Sender<()>>>,
+    workers: Mutex<Option<Arc<mpsc::Sender<()>>>>,
     workers_done: Mutex<mpsc::Receiver<()>>,
     exited: AtomicBool,
     timed_out: AtomicBool,
@@ -829,18 +890,57 @@ struct TaskStore {
 }
 
 impl VmState {
+    fn buffer(&self, addr: u64, len: u64, limit: usize) -> Option<Range<usize>> {
+        guest_range(self.memory_bytes, addr, len, limit)
+    }
+
+    // Copy descriptors once, before making any changes to a disk or stream. Another
+    // vCPU can change guest memory at any time, including between validation and I/O.
+    fn io_vectors(
+        &self,
+        table: u64,
+        count: u32,
+        wide: bool,
+        budget: usize,
+    ) -> Option<(Vec<Range<usize>>, usize)> {
+        let count = count as usize;
+        if count > MAX_IOVECS {
+            return None;
+        }
+        let stride = if wide { 16 } else { 8 };
+        let table = self.buffer(table, (count * stride) as u64, MAX_IOVECS * stride)?;
+        let mut vectors = Vec::with_capacity(count);
+        let mut total = 0;
+        for row in table.step_by(stride) {
+            let (addr, len) = if wide {
+                (self.mem_read_u64(row), self.mem_read_u64(row + 8))
+            } else {
+                (
+                    self.mem_read_u32(row).into(),
+                    self.mem_read_u32(row + 4).into(),
+                )
+            };
+            let range = self.buffer(addr, len, budget - total)?;
+            total += range.len();
+            vectors.push(range);
+        }
+        Some((vectors, total))
+    }
+
     fn spawn_worker(
         self: &Arc<Self>,
         name: String,
         stack_bytes: usize,
         run: impl FnOnce(&Arc<Self>) -> Result<()> + Send + 'static,
     ) -> Result<()> {
-        let worker = self
-            .workers
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| format_err!("vm_exited"))?;
+        let worker = {
+            let workers = self.workers.lock().unwrap();
+            let sender = workers.as_ref().ok_or_else(|| format_err!("vm_exited"))?;
+            if Arc::strong_count(sender) > MAX_HOST_WORKERS {
+                bail!("guest reached its host worker limit");
+            }
+            Arc::clone(sender)
+        };
         let vm = self.clone();
         std::thread::Builder::new()
             .name(name)
@@ -1238,7 +1338,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 }
                 let _ = tx.send(Err(format_err!(
                     "snapshot park failed (errno={}, blocker={blocker_name:?})",
-                    -result
+                    -i64::from(result)
                 )));
                 return 0;
             }
@@ -1315,7 +1415,10 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(disk) = vm.disks.get(dev as usize) else {
                 return -ENODEV;
             };
-            let p = info_ptr as usize;
+            let Some(info) = vm.buffer(info_ptr as u64, 16, 16) else {
+                return -EIO;
+            };
+            let p = info.start;
             vm.mem_write_u64(p, disk.size);
             vm.mem_write_u32(p + 8, disk.flags());
             vm.mem_write_u32(p + 12, 512);
@@ -1327,11 +1430,14 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasm_driver_block_submit",
         |caller: Caller<'_, TaskStore>, req_ptr: i64| -> i32 {
             let vm = &caller.data().vm;
-            let p = req_ptr as usize;
+            let Some(header) = vm.buffer(req_ptr as u64, REQ_SEGS as u64, REQ_SEGS) else {
+                return -EIO;
+            };
+            let p = header.start;
             let dev = vm.mem_read_u32(p) as usize;
             let op = vm.mem_read_u32(p + 4);
             let bytes = vm.mem_read_u64(p + 16);
-            let nseg = vm.mem_read_u32(p + 24) as usize;
+            let nseg = vm.mem_read_u32(p + 24);
             let Some(disk) = vm.disks.get(dev) else {
                 return -ENODEV;
             };
@@ -1339,6 +1445,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let off = if op == OP_FLUSH {
                 0
             } else {
+                if bytes > MAX_IO_BYTES as u64 {
+                    return -EIO;
+                }
                 let Some(offset) = vm
                     .mem_read_u64(p + 8)
                     .checked_mul(512)
@@ -1349,36 +1458,36 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 offset
             };
             match op {
-                OP_READ => {
-                    let mut cur_off = off;
-                    let mut scratch = Vec::new();
-                    for i in 0..nseg {
-                        let a = vm.mem_read_u64(p + REQ_SEGS + 16 * i) as usize;
-                        let l = vm.mem_read_u64(p + REQ_SEGS + 16 * i + 8) as usize;
-                        scratch.resize(l, 0);
-                        if disk.read_at(cur_off, &mut scratch).is_err() {
-                            return -EIO;
-                        }
-                        vm.mem_write(a, &scratch);
-                        cur_off += l as u64;
-                    }
-                    0
-                }
-                OP_WRITE => {
-                    if disk.read_only {
+                OP_READ | OP_WRITE => {
+                    if op == OP_WRITE && disk.read_only {
                         return -EROFS_LINUX;
                     }
+                    let Some((segments, total)) =
+                        vm.io_vectors(header.end as u64, nseg, true, bytes as usize)
+                    else {
+                        return -EIO;
+                    };
+                    if total as u64 != bytes {
+                        return -EIO;
+                    }
                     let mut cur_off = off;
-                    let mut scratch = Vec::new();
-                    for i in 0..nseg {
-                        let a = vm.mem_read_u64(p + REQ_SEGS + 16 * i) as usize;
-                        let l = vm.mem_read_u64(p + REQ_SEGS + 16 * i + 8) as usize;
-                        scratch.resize(l, 0);
-                        vm.mem_read(a, &mut scratch);
-                        if disk.write_at(cur_off, &scratch).is_err() {
-                            return -EIO;
+                    let mut scratch = vec![0u8; total.min(65536)];
+                    for range in segments {
+                        for addr in range.clone().step_by(65536) {
+                            let chunk = &mut scratch[..(range.end - addr).min(65536)];
+                            if op == OP_READ {
+                                if disk.read_at(cur_off, chunk).is_err() {
+                                    return -EIO;
+                                }
+                                vm.mem_write(addr, chunk);
+                            } else {
+                                vm.mem_read(addr, chunk);
+                                if disk.write_at(cur_off, chunk).is_err() {
+                                    return -EIO;
+                                }
+                            }
+                            cur_off += chunk.len() as u64;
                         }
-                        cur_off += l as u64;
                     }
                     0
                 }
@@ -1436,11 +1545,17 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(vsock) = vsock else {
                 return -ENODEV;
             };
-            let n = len as u32 as usize;
-            let mut pkt = vec![0u8; 44 + n];
-            vm.mem_read(hdr_ptr as usize, &mut pkt[0..44]);
-            if n > 0 {
-                vm.mem_read(data_ptr as usize, &mut pkt[44..]);
+            let h = crate::vsock::VSOCK_HEADER_SIZE;
+            let Some(header) = vm.buffer(hdr_ptr as u64, h as u64, h) else {
+                return -EIO;
+            };
+            let Some(data) = vm.buffer(data_ptr as u64, len as u64, MAX_PACKET_BYTES) else {
+                return -EIO;
+            };
+            let mut pkt = vec![0u8; h + data.len()];
+            vm.mem_read(header.start, &mut pkt[..h]);
+            if !data.is_empty() {
+                vm.mem_read(data.start, &mut pkt[h..]);
             }
             let dst_port = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
             if dst_port == P9_VSOCK_PORT {
@@ -1462,6 +1577,15 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasm_driver_vsock_recv",
         |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i32| -> i32 {
             let vm = &caller.data().vm;
+            let limit = MAX_PACKET_BYTES + crate::vsock::VSOCK_HEADER_SIZE;
+            if max < 0
+                || (buf_ptr != 0
+                    && vm
+                        .buffer(buf_ptr as u64, (max as u64).min(limit as u64), limit)
+                        .is_none())
+            {
+                return -EIO;
+            }
             let pkt = {
                 let guard = vm.vsock.lock().unwrap();
                 guard.as_ref().and_then(|v| v.driver_recv())
@@ -1470,7 +1594,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 return 0;
             };
             if buf_ptr != 0 {
-                let n = pkt.len().min(max as u32 as usize);
+                let n = pkt.len().min(max as usize).min(limit);
                 vm.mem_write(buf_ptr as usize, &pkt[..n]);
             }
             pkt.len() as i32
@@ -1497,13 +1621,15 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "kw_host_jit_compile",
         |mut caller: Caller<'_, TaskStore>, ptr: i64, len: i64, slot: i32, flags: i32| -> i32 {
             let vm = caller.data().vm.clone();
-            let p = ptr as usize;
-            let n = len as usize;
-            if n == 0 || p.saturating_add(n) > vm.memory_bytes {
+            let Some(range) = vm.buffer(ptr as u64, len as u64, crate::jit::MAX_JIT_MODULE_BYTES)
+            else {
+                return -1;
+            };
+            if range.is_empty() {
                 return -1;
             }
-            let mut wasm_bytes = vec![0u8; n];
-            vm.mem_read(p, &mut wasm_bytes);
+            let mut wasm_bytes = vec![0u8; range.len()];
+            vm.mem_read(range.start, &mut wasm_bytes);
             let mut task_jit = std::mem::take(&mut caller.data_mut().jit);
             let rc = vm.cpus[caller.data().cpu_id].jit.compile(
                 &mut caller,
@@ -1617,12 +1743,24 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasm_driver_net_recv",
         |caller: Caller<'_, TaskStore>, buf_ptr: i64, max: i64| -> i64 {
             let vm = &caller.data().vm;
+            if max < 0
+                || (buf_ptr != 0
+                    && vm
+                        .buffer(
+                            buf_ptr as u64,
+                            (max as u64).min(MAX_PACKET_BYTES as u64),
+                            MAX_PACKET_BYTES,
+                        )
+                        .is_none())
+            {
+                return -i64::from(EIO);
+            }
             let frame = { vm.net.lock().unwrap().as_ref().and_then(|n| n.recv_frame()) };
             let Some(frame) = frame else {
                 return 0;
             };
             if buf_ptr != 0 {
-                let n = frame.len().min(max.max(0) as usize);
+                let n = frame.len().min(max as usize).min(MAX_PACKET_BYTES);
                 vm.mem_write(buf_ptr as usize, &frame[..n]);
             }
             frame.len() as i64
@@ -1637,9 +1775,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(net) = net else {
                 return -1;
             };
-            let n = len.max(0) as usize;
-            let mut frame = vec![0u8; n];
-            vm.mem_read(buf_ptr as usize, &mut frame);
+            let Some(range) = vm.buffer(buf_ptr as u64, len as u64, MAX_PACKET_BYTES) else {
+                return -EIO as i64;
+            };
+            let mut frame = vec![0u8; range.len()];
+            vm.mem_read(range.start, &mut frame);
             vm.vmi.record_net_tx(&vm.monitor);
             net.send_frame(&frame);
             len
@@ -1767,8 +1907,13 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "args_sizes_get",
-        |caller: Caller<'_, TaskStore>, argc_ptr: i32, size_ptr: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, argc_ptr: u32, size_ptr: u32| -> i32 {
             let vm = &caller.data().vm;
+            if vm.buffer(argc_ptr.into(), 4, 4).is_none()
+                || vm.buffer(size_ptr.into(), 4, 4).is_none()
+            {
+                return EFAULT;
+            }
             let total: usize = vm.args.iter().map(|a| a.len()).sum();
             vm.mem_write_u32(argc_ptr as usize, vm.args.len() as u32);
             vm.mem_write_u32(size_ptr as usize, total as u32);
@@ -1778,12 +1923,23 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "args_get",
-        |caller: Caller<'_, TaskStore>, argv_ptr: i32, mut buf_ptr: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, argv_ptr: u32, buf_ptr: u32| -> i32 {
             let vm = &caller.data().vm;
+            let total: usize = vm.args.iter().map(|arg| arg.len()).sum();
+            if vm
+                .buffer(argv_ptr.into(), (4 * vm.args.len()) as u64, vm.memory_bytes)
+                .is_none()
+                || vm
+                    .buffer(buf_ptr.into(), total as u64, vm.memory_bytes)
+                    .is_none()
+            {
+                return EFAULT;
+            }
+            let mut buf_ptr = buf_ptr as usize;
             for (i, a) in vm.args.iter().enumerate() {
                 vm.mem_write_u32(argv_ptr as usize + 4 * i, buf_ptr as u32);
-                vm.mem_write(buf_ptr as usize, a);
-                buf_ptr += a.len() as i32;
+                vm.mem_write(buf_ptr, a);
+                buf_ptr += a.len();
             }
             ESUCCESS
         },
@@ -1791,8 +1947,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "clock_time_get",
-        |caller: Caller<'_, TaskStore>, id: i32, _prec: i64, time_ptr: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, id: i32, _prec: i64, time_ptr: u32| -> i32 {
             let vm = &caller.data().vm;
+            if vm.buffer(time_ptr.into(), 8, 8).is_none() {
+                return EFAULT;
+            }
             let ns = match id {
                 0 => vm.realtime_ns(),
                 1..=3 => vm.monotonic_ns(),
@@ -1805,34 +1964,44 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "random_get",
-        |caller: Caller<'_, TaskStore>, buf: i32, len: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, buf: u32, len: u32| -> i32 {
             let vm = &caller.data().vm;
-            let mut tmp = vec![0u8; len as usize];
-            fill_random(&mut tmp);
-            vm.mem_write(buf as usize, &tmp);
+            let Some(range) = vm.buffer(buf.into(), len.into(), MAX_IO_BYTES) else {
+                return EFAULT;
+            };
+            let mut scratch = [0u8; 4096];
+            for addr in range.clone().step_by(4096) {
+                let chunk = &mut scratch[..(range.end - addr).min(4096)];
+                fill_random(chunk);
+                vm.mem_write(addr, chunk);
+            }
             ESUCCESS
         },
     )?;
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "fd_write",
-        |caller: Caller<'_, TaskStore>, fd: i32, iovs: i32, n: i32, nwritten: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, fd: i32, iovs: u32, n: u32, nwritten: u32| -> i32 {
             if fd != 1 && fd != 2 {
                 return EBADF;
             }
             let vm = &caller.data().vm;
-            let mut total = 0u32;
+            if vm.buffer(nwritten.into(), 4, 4).is_none() {
+                return EFAULT;
+            }
+            let Some((vectors, total)) = vm.io_vectors(iovs.into(), n, false, MAX_IO_BYTES) else {
+                return EFAULT;
+            };
             let mut chunk = Vec::new();
-            for i in 0..(n as usize) {
-                let ptr = vm.mem_read_u32(iovs as usize + 8 * i) as usize;
-                let len = vm.mem_read_u32(iovs as usize + 8 * i + 4) as usize;
+            for range in vectors {
+                let len = range.len();
                 if len == 0 {
                     continue;
                 }
                 let has_tcp_console = !vm.console_clients.lock().unwrap().is_empty();
                 if vm.forward_console || has_tcp_console {
                     chunk.resize(len, 0);
-                    vm.mem_read(ptr, &mut chunk);
+                    vm.mem_read(range.start, &mut chunk);
                     if vm.forward_console {
                         let mut err = std::io::stderr().lock();
                         let _ = err.write_all(&chunk);
@@ -1843,29 +2012,33 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                         clients.retain_mut(|stream| stream.write_all(&chunk).is_ok());
                     }
                 }
-                total += len as u32;
             }
-            vm.mem_write_u32(nwritten as usize, total);
+            vm.mem_write_u32(nwritten as usize, total as u32);
             ESUCCESS
         },
     )?;
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "fd_read",
-        |caller: Caller<'_, TaskStore>, fd: i32, iovs: i32, n: i32, nread: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, fd: i32, iovs: u32, n: u32, nread: u32| -> i32 {
             let vm = &caller.data().vm;
+            if vm.buffer(nread.into(), 4, 4).is_none() {
+                return EFAULT;
+            }
+            let Some((vectors, _)) = vm.io_vectors(iovs.into(), n, false, MAX_IO_BYTES) else {
+                return EFAULT;
+            };
             let mut total = 0u32;
             if fd == 0 {
                 let mut q = vm.wake_mu.lock().unwrap();
-                for i in 0..(n as usize) {
-                    let ptr = vm.mem_read_u32(iovs as usize + 8 * i) as usize;
-                    let len = vm.mem_read_u32(iovs as usize + 8 * i + 4) as usize;
+                for range in vectors {
+                    let len = range.len();
                     let take = len.min(q.len());
                     if take == 0 {
                         break;
                     }
                     let bytes: Vec<u8> = q.drain(..take).collect();
-                    vm.mem_write(ptr, &bytes);
+                    vm.mem_write(range.start, &bytes);
                     total += take as u32;
                     if take < len {
                         break;
@@ -1879,13 +2052,12 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 let Some(f) = files.get_mut(&(fd as u32)) else {
                     return EBADF;
                 };
-                for i in 0..(n as usize) {
-                    let ptr = vm.mem_read_u32(iovs as usize + 8 * i) as usize;
-                    let len = vm.mem_read_u32(iovs as usize + 8 * i + 4) as usize;
+                for range in vectors {
+                    let len = range.len();
                     let avail = f.data.len().saturating_sub(f.pos);
                     let take = len.min(avail);
                     if take > 0 {
-                        vm.mem_write(ptr, &f.data[f.pos..f.pos + take]);
+                        vm.mem_write(range.start, &f.data[f.pos..f.pos + take]);
                         f.pos += take;
                         total += take as u32;
                     }
@@ -1920,8 +2092,11 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "fd_filestat_get",
-        |caller: Caller<'_, TaskStore>, fd: i32, buf: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, fd: i32, buf: u32| -> i32 {
             let vm = &caller.data().vm;
+            if vm.buffer(buf.into(), 64, 64).is_none() {
+                return EFAULT;
+            }
             let (ftype, size) = match fd {
                 0..=2 => (FILETYPE_CHARACTER_DEVICE, 0u64),
                 3 => (FILETYPE_DIRECTORY, 0u64),
@@ -1944,13 +2119,16 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
     linker.func_wrap(
         "wasi_snapshot_preview1",
         "fd_prestat_get",
-        |caller: Caller<'_, TaskStore>, fd: i32, buf: i32| -> i32 {
+        |caller: Caller<'_, TaskStore>, fd: i32, buf: u32| -> i32 {
             if fd != 3 {
                 return EBADF;
             }
             let vm = &caller.data().vm;
-            vm.mem_write_u32(buf as usize, 0);
-            vm.mem_write_u32(buf as usize + 4, 1);
+            let Some(range) = vm.buffer(buf.into(), 8, 8) else {
+                return EFAULT;
+            };
+            vm.mem_write_u32(range.start, 0);
+            vm.mem_write_u32(range.start + 4, 1);
             ESUCCESS
         },
     )?;
@@ -1960,13 +2138,13 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         |caller: Caller<'_, TaskStore>,
          dirfd: i32,
          _dirflags: i32,
-         path_ptr: i32,
-         path_len: i32,
+         path_ptr: u32,
+         path_len: u32,
          oflags: i32,
          _rb: i64,
          _ri: i64,
          _fdflags: i32,
-         opened_ptr: i32|
+         opened_ptr: u32|
          -> i32 {
             if dirfd != 3 {
                 return EBADF;
@@ -1975,8 +2153,14 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 return EROFS;
             }
             let vm = &caller.data().vm;
-            let mut name_bytes = vec![0u8; path_len as usize];
-            vm.mem_read(path_ptr as usize, &mut name_bytes);
+            let Some(path) = vm.buffer(path_ptr.into(), path_len.into(), 4096) else {
+                return EFAULT;
+            };
+            if vm.buffer(opened_ptr.into(), 4, 4).is_none() {
+                return EFAULT;
+            }
+            let mut name_bytes = vec![0u8; path.len()];
+            vm.mem_read(path.start, &mut name_bytes);
             let name = String::from_utf8_lossy(&name_bytes);
             let clean = name.trim_start_matches(['/', '.']);
             if clean != "initrd" || vm.initrd.is_empty() {
@@ -1986,6 +2170,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 return ENOTDIR;
             }
             let mut files = vm.open_files.lock().unwrap();
+            if files.len() >= 1024 {
+                return EMFILE;
+            }
             let mut new_fd = 4u32;
             while files.contains_key(&new_fd) {
                 new_fd += 1;
@@ -2005,17 +2192,27 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         "wasi_snapshot_preview1",
         "poll_oneoff",
         |caller: Caller<'_, TaskStore>,
-         inp: i32,
-         out: i32,
+         inp: u32,
+         out: u32,
          nsubs: i32,
-         nevents: i32|
+         nevents: u32|
          -> Result<i32> {
             let vm = &caller.data().vm;
             if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
                 return Err(format_err!("vm_exited"));
             }
-            if nsubs <= 0 {
+            if !(1..=1024).contains(&nsubs) {
                 return Ok(EINVAL);
+            }
+            if vm
+                .buffer(inp.into(), 48 * nsubs as u64, 48 * 1024)
+                .is_none()
+                || vm
+                    .buffer(out.into(), 32 * nsubs as u64, 32 * 1024)
+                    .is_none()
+                || vm.buffer(nevents.into(), 4, 4).is_none()
+            {
+                return Ok(EFAULT);
             }
             struct Sub {
                 userdata: u64,
@@ -2421,7 +2618,7 @@ impl Vm {
         if !(1..=MAX_VCPUS).contains(&cfg.cpus) {
             bail!("cpus {} out of supported range (1..={MAX_VCPUS})", cfg.cpus);
         }
-        if cfg.memory_mib < 48 || cfg.memory_mib > 2048 {
+        if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&cfg.memory_mib) {
             bail!(
                 "memory_mib {} out of supported range (48..=2048)",
                 cfg.memory_mib
@@ -2614,7 +2811,7 @@ impl Vm {
             monitor: monitor.clone(),
             vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
-            workers: Mutex::new(Some(workers)),
+            workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),
             exited: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
@@ -3490,6 +3687,67 @@ impl Drop for VmPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guest_buffers_respect_memory_and_per_call_limits() {
+        assert_eq!(guest_range(128, 120, 8, 8), Some(120..128));
+        assert_eq!(guest_range(128, 128, 0, 8), Some(128..128));
+        for (addr, len) in [(121, 8), (0, 9), (u64::MAX, 1), (10, u64::MAX)] {
+            assert!(guest_range(128, addr, len, 8).is_none());
+        }
+    }
+
+    #[test]
+    fn ram_runs_must_fit_the_declared_guest_once() -> Result<()> {
+        let mut header: PortableRamHeader = serde_json::from_value(serde_json::json!({
+            "kernel_version": DEFAULT_UNKERNEL_VERSION, "memory_bytes": 48 << 20,
+            "monotonic_ns": 10, "run_meta": []
+        }))?;
+        header.run_meta = vec![
+            (0, PAGE_BYTES),
+            ((48 << 20) - PAGE_BYTES as u64, PAGE_BYTES),
+        ];
+        header.validate_pages()?;
+        for runs in [
+            vec![(0, 0)],
+            vec![(1, PAGE_BYTES)],
+            vec![(0, PAGE_BYTES + 1)],
+            vec![(48 << 20, PAGE_BYTES)],
+            vec![(0, PAGE_BYTES), (0, PAGE_BYTES)],
+        ] {
+            header.run_meta = runs;
+            assert!(header.validate_pages().is_err());
+        }
+        header.run_meta.clear();
+        for bytes in [0, (48 << 20) + 1, (MAX_MEMORY_MIB as usize + 1) << 20] {
+            header.memory_bytes = bytes;
+            assert!(header.validate_pages().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ram_archive_requires_one_complete_gzip_member() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("small.ukram");
+        let snap = RamSnapshot {
+            base_config: VmConfig::default(),
+            memory_bytes: 48 << 20,
+            monotonic_ns: 0,
+            vsock_init: None,
+            pages: vec![(0, vec![7; PAGE_BYTES])],
+        };
+        snap.save(&path)?;
+        assert_eq!(RamSnapshot::load(&path)?.pages, snap.pages);
+        let mut bytes = std::fs::read(&path)?;
+        let end = bytes.len();
+        bytes.extend_from_slice(b"trailing");
+        std::fs::write(&path, &bytes)?;
+        assert!(RamSnapshot::load(&path).is_err());
+        std::fs::write(&path, &bytes[..end - 1])?;
+        assert!(RamSnapshot::load(&path).is_err());
+        Ok(())
+    }
 
     #[test]
     fn state_is_released_after_vm_shutdown() -> Result<()> {

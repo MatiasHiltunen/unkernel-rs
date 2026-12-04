@@ -22,7 +22,7 @@ const CAP_SHARED: i32 = 8;
 const CAP_TABLE: i32 = 16;
 const CAP_SIMD: i32 = 32;
 const WARM_FLAG: i32 = 1;
-const MAX_JIT_MODULE_BYTES: usize = 1 << 20;
+pub(crate) const MAX_JIT_MODULE_BYTES: usize = 1 << 20;
 
 /// Runtime statistics for `kwemu` -> Cranelift dynamic guest block compilation.
 #[derive(Debug, Clone, Default, Serialize)]
