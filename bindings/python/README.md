@@ -137,6 +137,8 @@ Installing `unkernel-rs` also installs the `unkernel-mcp` stdio JSON-RPC 2.0 ser
 }
 ```
 
+Set `--snapshot-dir PATH` on `unkernel-mcp` to choose the directory for portable MCP snapshots. The save and load tools accept a filename such as `checkpoint.uksnap`, and saving requires a new filename. By default these files live in the artifact cache's `snapshots` directory.
+
 ## License
 
 Dual-licensed under **MIT OR Apache-2.0**. Upstream `unkernel` Linux kernel images (`GPL-2.0-only`) are fetched at runtime and never bundled in this wheel.

@@ -27,6 +27,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         help="Host directory mount HOST:GUEST[:ro|rw|cow] (repeatable)",
     )
     parser.add_argument("--disk", default=None, help="Persistent ext4 overlay disk path")
+    parser.add_argument("--snapshot-dir", help="Directory for portable MCP snapshot files")
     parser.add_argument("--disk-snapshot", action="store_true", help="Keep ext4 writes in-memory (CoW)")
     parser.add_argument("--net", action="store_true", help="Enable outbound user-space NAT networking")
     parser.add_argument("--allow-lan", action="store_true", help="Allow outbound LAN/loopback IPv4")
@@ -66,6 +67,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         port_forwards=args.publish or None,
         vmi_tls=args.vmi_tls,
         sandbox=args.sandbox,
+        snapshot_dir=args.snapshot_dir,
     )
 
 

@@ -222,6 +222,8 @@ On Windows, OCI imports preserve Linux symlinks and permissions in the image cac
 
 MCP snapshot branches use the server's configured kernel, distro, and host mounts. To restore a saved workspace, configure a `:cow` mount at its guest path. Portable filesystem snapshots support a 64 GiB logical data disk, up to 4 GiB of captured base data, 256 MiB of dirty blocks, and 256 MiB of staged workspace data in total.
 
+For `unkernel-rs mcp` and `unkernel-mcp`, set `--snapshot-dir PATH` to choose where `vm_save_snapshot` and `vm_load_snapshot` store archives. The default is the `snapshots` directory inside the artifact cache. Pass a filename such as `checkpoint.uksnap` to these tools. Each save requires a new filename.
+
 </details>
 
 <details>

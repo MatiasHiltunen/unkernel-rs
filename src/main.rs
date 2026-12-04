@@ -403,6 +403,9 @@ enum Commands {
     Mcp {
         #[command(flatten)]
         vm: CommonVmArgs,
+        /// Directory for MCP snapshot filenames (defaults to snapshots under the cache directory)
+        #[arg(long)]
+        snapshot_dir: Option<PathBuf>,
     },
 
     /// Sandbox any third-party stdio MCP server (npx/uvx/python/node) inside an isolated VM
@@ -581,9 +584,9 @@ fn run() -> Result<i32> {
         ),
         Commands::Shell { vm, user, cwd } => cmd_shell(vm, user, cwd),
         Commands::Serve { vm } => cmd_serve(vm),
-        Commands::Mcp { vm } => {
+        Commands::Mcp { vm, snapshot_dir } => {
             let cfg = vm.to_vm_config()?;
-            unkernel_rs::run_mcp_stdio(cfg)?;
+            unkernel_rs::mcp::run_mcp_stdio_in(cfg, snapshot_dir)?;
             Ok(0)
         }
         Commands::WrapMcp {

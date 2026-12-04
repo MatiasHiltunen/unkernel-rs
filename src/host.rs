@@ -313,8 +313,12 @@ impl VmSnapshot {
         Vm::branch_from_snapshot(self, net, monitor)
     }
 
-    pub(crate) fn boot_with_runtime_policy(&self, local: &VmConfig) -> Result<Vm> {
-        Vm::boot(self.runtime_branch_config(local)?)
+    pub(crate) fn boot_with_runtime_policy(
+        &self,
+        local: &VmConfig,
+        snapshot_dir: &std::path::Path,
+    ) -> Result<Vm> {
+        Vm::boot_for_mcp(self.runtime_branch_config(local)?, snapshot_dir)
     }
 
     fn runtime_branch_config(&self, local: &VmConfig) -> Result<VmConfig> {
@@ -422,16 +426,24 @@ impl VmSnapshot {
     /// The archive records runtime policy. Open logs, callbacks, and host port forwards
     /// are supplied by the process that boots the branch.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        use flate2::Compression;
-        use flate2::write::GzEncoder;
-        use std::io::Write;
-
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent)?;
         }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut out = tempfile::NamedTempFile::new_in(parent)?;
+        self.write_archive(&mut out)?;
+        out.persist(path)?;
+        Ok(())
+    }
+
+    pub(crate) fn write_archive(&self, out: &mut impl Write) -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
         let portable = PortableVmSnapshot {
             memory_mib: self.base_config.memory_mib,
             cpus: self.base_config.cpus,
@@ -456,24 +468,22 @@ impl VmSnapshot {
                 monitor: self.base_config.monitor.clone(),
             },
         };
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
-        let mut out = tempfile::NamedTempFile::new_in(parent)?;
         out.write_all(SNAPSHOT_MAGIC)?;
         let mut enc = GzEncoder::new(out, Compression::fast());
         serde_json::to_writer(SnapshotArchive::new(&mut enc), &portable)?;
-        enc.finish()?.persist(path)?;
+        enc.finish()?;
         Ok(())
     }
 
     /// Load a portable `.uksnap` file previously created by [`VmSnapshot::save`].
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::read_archive(std::fs::File::open(path)?)
+    }
+
+    pub(crate) fn read_archive(mut file: std::fs::File) -> Result<Self> {
         use flate2::read::GzDecoder;
         use std::io::Read;
 
-        let mut file = std::fs::File::open(path)?;
         let mut header = [0; SNAPSHOT_MAGIC.len()];
         if file.read_exact(&mut header).is_err() || &header != SNAPSHOT_MAGIC {
             bail!("invalid snapshot file (missing UKSP1 magic header)");
@@ -2593,7 +2603,11 @@ impl Vm {
     /// Boot an air-gapped Linux VM with the given [`VmConfig`], waiting until `kwtty` is ready
     /// and mounting any configured host directories over 9P2000.L.
     pub fn boot(cfg: VmConfig) -> Result<Self> {
-        Self::boot_internal(cfg, None)
+        Self::boot_internal(cfg, None, None)
+    }
+
+    pub(crate) fn boot_for_mcp(cfg: VmConfig, snapshot_dir: &std::path::Path) -> Result<Self> {
+        Self::boot_internal(cfg, None, Some(snapshot_dir))
     }
 
     /// Restore a live Linux VM from a [`RamSnapshot`] via `kw_resume`, skipping Linux kernel boot
@@ -2610,10 +2624,14 @@ impl Vm {
         if let Some(m) = monitor {
             cfg.monitor = m;
         }
-        Self::boot_internal(cfg, Some(snap))
+        Self::boot_internal(cfg, Some(snap), None)
     }
 
-    fn boot_internal(mut cfg: VmConfig, ram_restore: Option<&RamSnapshot>) -> Result<Self> {
+    fn boot_internal(
+        mut cfg: VmConfig,
+        ram_restore: Option<&RamSnapshot>,
+        snapshot_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
         let t_total = Instant::now();
         if !(1..=MAX_VCPUS).contains(&cfg.cpus) {
             bail!("cpus {} out of supported range (1..={MAX_VCPUS})", cfg.cpus);
@@ -2711,6 +2729,12 @@ impl Vm {
 
         // Ensure mounted host directories exist before Landlock locks down filesystem opens
         let mut grants = Vec::with_capacity(cfg.mounts.len());
+        if let Some(dir) = snapshot_dir {
+            grants.push(SandboxPathGrant {
+                path: dir.to_owned(),
+                read_only: false,
+            });
+        }
         for m in &cfg.mounts {
             if !m.host_path.exists() {
                 if !m.read_only && !m.copy_on_write {

@@ -1159,6 +1159,7 @@ fn default_cache_dir() -> String {
     mitm_insecure_upstream=false,
     sandbox=false,
     require_sandbox=false,
+    snapshot_dir=None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn run_mcp_stdio(
@@ -1187,6 +1188,7 @@ fn run_mcp_stdio(
     mitm_insecure_upstream: bool,
     sandbox: bool,
     require_sandbox: bool,
+    snapshot_dir: Option<PathBuf>,
 ) -> PyResult<()> {
     let mut parsed_mounts = Vec::new();
     if let Some(specs) = mounts {
@@ -1238,7 +1240,7 @@ fn run_mcp_stdio(
         forward_console: false,
         tcp_console: None,
     };
-    py.detach(move || unkernel_rs::run_mcp_stdio(cfg))
+    py.detach(move || unkernel_rs::mcp::run_mcp_stdio_in(cfg, snapshot_dir))
         .map_err(to_py_err)
 }
 

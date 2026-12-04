@@ -29,6 +29,7 @@ def run_mcp_stdio(
     mitm_insecure_upstream: bool = False,
     sandbox: bool = False,
     require_sandbox: bool = False,
+    snapshot_dir: Optional[str] = None,
 ) -> None: ...
 
 class ExecResult:

@@ -1668,6 +1668,8 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
     let mut child = Command::new(bin)
         .args([
             "mcp",
+            "--snapshot-dir",
+            dir.path().to_str().unwrap(),
             "--mount",
             &format!("{}:/work:cow", workspace.display()),
         ])
@@ -1763,7 +1765,7 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
     .unwrap();
     assert_eq!(snap_resp["result"]["isError"], false);
 
-    let snapshot_path = dir.path().join("s1.uksnap");
+    let snapshot_path = "s1.uksnap";
     for (id, tool, name) in [
         (9, "vm_save_snapshot", "s1"),
         (10, "vm_load_snapshot", "restored"),
@@ -1783,6 +1785,18 @@ fn cli_mcp_stdio_exec_snapshot_branch_cow_and_inspect() {
         .unwrap();
         assert_eq!(response["result"]["isError"], false, "{response}");
     }
+
+    // Both names point at a complete snapshot. A second save cannot replace it.
+    let saved = std::fs::read(dir.path().join(snapshot_path)).unwrap();
+    let duplicate = rpc(serde_json::json!({
+        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+        "params": {"name": "vm_save_snapshot", "arguments": {"name": "s1", "path": snapshot_path}}
+    }), true).unwrap();
+    assert_eq!(duplicate["result"]["isError"], true);
+    assert_eq!(
+        saved,
+        std::fs::read(dir.path().join(snapshot_path)).unwrap()
+    );
 
     let branch_resp = rpc(
         serde_json::json!({
