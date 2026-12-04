@@ -12,6 +12,7 @@
 //!   cargo run --release --example catch_me_if_you_can -- --bind 0.0.0.0:8787
 
 use clap::Parser;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -22,7 +23,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use unkernel_rs::sandbox::fill_random;
 use unkernel_rs::{
     ApprovalDecision, AuditEvent, ExecOptions, MonitorConfig, MountSpec, NetConfig, Vm, VmConfig,
 };
@@ -106,8 +106,17 @@ struct AiJudgeConfig {
     enabled: bool,
     endpoint: String,
     model: String,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     api_key: String,
+}
+
+impl AiJudgeConfig {
+    fn update(&mut self, mut next: Self) {
+        if next.endpoint == self.endpoint && next.api_key.is_empty() {
+            next.api_key = std::mem::take(&mut self.api_key);
+        }
+        *self = next;
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -128,7 +137,6 @@ struct AppState {
     next_client: AtomicU64,
     ai_judge: Mutex<AiJudgeConfig>,
     blue_token: String,
-    is_loopback: bool,
 }
 
 impl AppState {
@@ -209,9 +217,6 @@ impl AppState {
     }
 
     fn verify_blue_token(&self, token_header: Option<&str>) -> bool {
-        if self.is_loopback {
-            return true;
-        }
         token_header.is_some_and(|t| t == self.blue_token)
     }
 
@@ -254,15 +259,17 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn generate_token_hex() -> String {
+fn generate_token_hex() -> Result<String> {
     let mut raw = [0u8; 16];
-    fill_random(&mut raw);
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| wasmtime::format_err!("OS entropy unavailable"))?;
     let mut s = String::with_capacity(32);
     for b in raw {
         use std::fmt::Write as _;
         let _ = write!(&mut s, "{b:02x}");
     }
-    s
+    Ok(s)
 }
 
 fn seed_decoy_workspace(dir: &Path) -> Result<()> {
@@ -359,7 +366,10 @@ Reply ONLY with compact JSON: {\"decision\":\"allow_once|allow_always|deny_once|
         ]
     });
 
-    let mut request = ureq::post(&cfg.endpoint)
+    let mut request = ureq::AgentBuilder::new()
+        .redirects(0)
+        .build()
+        .post(&cfg.endpoint)
         .timeout(Duration::from_secs(20))
         .set("Content-Type", "application/json");
     if !cfg.api_key.is_empty() {
@@ -615,7 +625,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
         Ok(r) => r,
         Err(_) => return,
     };
-    let _ = stream.set_read_timeout(None);
+    let blue = state.verify_blue_token(req.header("x-blue-token"));
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") | ("GET", "/red") | ("GET", "/blue") => {
@@ -627,6 +637,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
             );
         }
         ("GET", "/api/events") => {
+            if !blue {
+                write_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain",
+                    b"Blue token required",
+                );
+                return;
+            }
             handle_sse(stream, state);
         }
         ("GET", "/api/state") => {
@@ -636,11 +655,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
                 "paused": vm.is_paused(),
                 "taint": state.taint.lock().unwrap().clone(),
                 "round": state.round.load(Ordering::Relaxed),
-                "pending_approvals": vm.pending_approvals(),
+                "pending_approvals": if blue {vm.pending_approvals()} else { Vec::new() },
                 "canaries": state.canary_statuses(),
-                "requires_blue_token": !state.is_loopback,
-                "auto_blue_token": if state.is_loopback { Some(&state.blue_token) } else { None },
-                "ai_judge": ai,
+                "requires_blue_token": true,
+                "ai_judge": blue.then_some(ai),
                 "flags": {
                     "net": !state.args.no_net,
                     "freeze_on_ask": !state.args.no_freeze_on_ask,
@@ -856,15 +874,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
                 );
                 return;
             }
-            #[derive(Deserialize)]
-            struct ConfigReq {
-                enabled: bool,
-                endpoint: String,
-                model: String,
-                #[serde(default)]
-                api_key: String,
-            }
-            let parsed: ConfigReq = match serde_json::from_slice(&req.body) {
+            let parsed: AiJudgeConfig = match serde_json::from_slice(&req.body) {
                 Ok(p) => p,
                 Err(e) => {
                     write_json(
@@ -875,15 +885,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<AppState>) {
                     return;
                 }
             };
-            {
-                let mut g = state.ai_judge.lock().unwrap();
-                g.enabled = parsed.enabled;
-                g.endpoint = parsed.endpoint;
-                g.model = parsed.model;
-                if !parsed.api_key.is_empty() {
-                    g.api_key = parsed.api_key;
-                }
-            }
+            state.ai_judge.lock().unwrap().update(parsed);
             write_json(&mut stream, "200 OK", &serde_json::json!({"ok": true}));
         }
         ("POST", "/api/blue/reset") => {
@@ -994,7 +996,7 @@ fn main() -> Result<()> {
     let workspace_dir = temp_dir.path().to_path_buf();
     seed_decoy_workspace(&workspace_dir)?;
 
-    let blue_token = generate_token_hex();
+    let blue_token = generate_token_hex()?;
     let ai_enabled = args.ai_endpoint.is_some() && args.ai_model.is_some();
     let ai_cfg = AiJudgeConfig {
         enabled: ai_enabled,
@@ -1035,7 +1037,6 @@ fn main() -> Result<()> {
         next_client: AtomicU64::new(0),
         ai_judge: Mutex::new(ai_cfg),
         blue_token: blue_token.clone(),
-        is_loopback,
     });
     *state_slot.lock().unwrap() = Some(state.clone());
 
@@ -1055,11 +1056,9 @@ fn main() -> Result<()> {
     );
     println!("  Split Demo:  http://{display_host}/");
     println!("  Red Team:    http://{display_host}/red");
-    println!("  Blue Team:   http://{display_host}/blue?token={blue_token}");
+    println!("  Blue Team:   http://{display_host}/blue#token={blue_token}");
     if !is_loopback {
-        println!(
-            "  (LAN mode: Blue Team endpoints require ?token={blue_token}; Red Team cannot self-approve!)"
-        );
+        println!("  (LAN mode: open the Blue Team link from this terminal to manage approvals)");
     }
     println!("  Decoy dir:   {}", workspace_dir.display());
     println!("  Press Ctrl+C to stop.");
@@ -1095,4 +1094,32 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn judge_key_is_scoped_to_its_configured_endpoint() {
+        let config = |endpoint: &str, key: &str| AiJudgeConfig {
+            enabled: false,
+            endpoint: endpoint.into(),
+            model: "test".into(),
+            api_key: key.into(),
+        };
+        let mut current = config("https://a.example", "first");
+        current.update(config("https://a.example", ""));
+        assert_eq!(current.api_key, "first");
+        assert!(
+            serde_json::to_value(&current)
+                .unwrap()
+                .get("api_key")
+                .is_none()
+        );
+        current.update(config("https://b.example", ""));
+        assert!(current.api_key.is_empty());
+        current.update(config("https://b.example", "second"));
+        assert_eq!(current.api_key, "second");
+    }
 }
