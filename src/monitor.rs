@@ -278,10 +278,10 @@ impl PauseController {
     /// Increment pause refcount and interrupt all running Wasmtime kthreads immediately.
     /// Returns `true` if this call transitioned the VM from running -> paused.
     pub fn pause(&self) -> bool {
+        let mut g = self.inner.lock().unwrap();
         if self.aborted.load(Ordering::SeqCst) {
             return false;
         }
-        let mut g = self.inner.lock().unwrap();
         g.depth += 1;
         if g.depth == 1 {
             g.paused_since = Some(Instant::now());
@@ -298,7 +298,7 @@ impl PauseController {
     /// Returns `Some(paused_ms)` if this call transitioned paused -> running.
     pub fn resume(&self) -> Option<u64> {
         let mut g = self.inner.lock().unwrap();
-        if g.depth == 0 {
+        if g.depth == 0 || self.aborted.load(Ordering::SeqCst) {
             return None;
         }
         g.depth -= 1;
@@ -504,11 +504,11 @@ impl Monitor {
             proc: proc_info.clone(),
         };
 
-        let froze = if self.cfg.freeze_on_ask {
-            self.pause_vm(format!("approval #{id}: {target}"))
-        } else {
-            false
-        };
+        // Every request takes a pause reference, including while another request
+        // or the host already holds one. Only the first emits a pause event.
+        if self.cfg.freeze_on_ask {
+            self.pause_vm(format!("approval #{id}: {target}"));
+        }
 
         let announce = || {
             self.emit(AuditEvent::ApprovalRequired {
@@ -530,7 +530,7 @@ impl Monitor {
                 let mut map = self.pending.lock().unwrap();
                 if self.closed.load(Ordering::SeqCst) {
                     drop(map);
-                    if froze {
+                    if self.cfg.freeze_on_ask {
                         self.resume_vm();
                     }
                     return ApprovalDecision::DenyOnce;
@@ -560,7 +560,7 @@ impl Monitor {
             decision,
         });
 
-        if froze {
+        if self.cfg.freeze_on_ask {
             self.resume_vm();
         }
         decision
@@ -831,6 +831,22 @@ pub fn format_net_target(domain: Option<&str>, ip: Ipv4Addr, port: u16) -> (Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_releases_only_its_own_pause() {
+        let cfg = MonitorConfig {
+            freeze_on_ask: true,
+            approval_callback: Some(Arc::new(|_| ApprovalDecision::DenyOnce)),
+            ..MonitorConfig::default()
+        };
+        let monitor = Monitor::new(cfg, PauseController::new(Engine::default()));
+        assert!(monitor.pause_vm("host request"));
+        let decision = monitor.request_approval(ApprovalKind::FsWrite, "note", "note".into(), None);
+        assert_eq!(decision, ApprovalDecision::DenyOnce);
+        assert!(monitor.pause.is_paused());
+        assert!(monitor.resume_vm().is_some());
+        assert!(!monitor.pause.is_paused());
+    }
 
     #[test]
     fn controller_can_answer_as_soon_as_approval_is_announced() {
