@@ -20,7 +20,7 @@ use crate::tls_inspect::{
 };
 use crate::vmi::ProcInfo;
 use preface::Preface;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
@@ -161,8 +161,8 @@ pub struct NetConfig {
     /// Allow connections to private/LAN/loopback IPv4 ranges (disabled by default for SSRF/homelab safety).
     pub allow_lan: bool,
     /// Optional domain allowlist (e.g. `["alpinelinux.org", "deb.debian.org"]`).
-    /// Matches exact domain or subdomains; when non-empty, raw-IP connections are blocked unless
-    /// resolved via an allowed DNS query.
+    /// An allowed name (or subdomain) needs a current DNS answer and a matching TLS SNI
+    /// or HTTP/1.x Host header before the host opens the upstream connection.
     pub allow_hosts: Vec<String>,
     /// Strictly deny all outbound DNS and TCP connections while keeping the virtual NIC + audit
     /// pipeline active so every attempted destination is recorded (`decision = "deny_allowlist"`).
@@ -259,10 +259,7 @@ struct NetInner {
     ip_id: u16,
     rx_queue: FrameQueue, // frames queued host -> guest
     tcp: HashMap<TcpKey, Arc<Mutex<TcpConn>>>,
-    /// IPs authorized via allowlisted DNS lookups (used when `allow_hosts` is non-empty).
-    allowed_ips: HashSet<u32>,
-    /// Reverse-lookup cache (IPv4 -> most recently queried hostname) for readable audit logs & approvals.
-    ip_to_domain: HashMap<u32, String>,
+    dns_names: VecDeque<(u32, String, Instant)>,
     closed: bool,
 }
 
@@ -387,8 +384,7 @@ impl NetStack {
                 ip_id: 1,
                 rx_queue: FrameQueue::default(),
                 tcp: HashMap::new(),
-                allowed_ips: HashSet::new(),
-                ip_to_domain: HashMap::new(),
+                dns_names: VecDeque::new(),
                 closed: false,
             }),
             raise_irq,
@@ -534,9 +530,29 @@ impl NetStack {
             return false;
         }
         if !self.cfg.allow_hosts.is_empty() {
-            return self.inner.lock().unwrap().allowed_ips.contains(&ip);
+            return self
+                .inner
+                .lock()
+                .unwrap()
+                .dns_names
+                .iter()
+                .any(|(addr, _, expires)| *addr == ip && *expires > Instant::now());
         }
         true
+    }
+
+    fn remember_dns(&self, ip: u32, name: &str, ttl: u32) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .dns_names
+            .retain(|(addr, n, e)| *e > now && !(*addr == ip && n == name));
+        if inner.dns_names.len() >= 512 {
+            inner.dns_names.pop_front();
+        }
+        inner
+            .dns_names
+            .push_back((ip, name.to_owned(), now + Duration::from_secs(ttl.into())));
     }
 
     fn is_domain_allowed(&self, name: &str) -> bool {
@@ -889,7 +905,11 @@ impl NetStack {
         let qtype = u16::from_be_bytes([q[i + 1], q[i + 2]]);
         let qclass = u16::from_be_bytes([q[i + 3], q[i + 4]]);
         let qend = i + 5;
-        let name = labels.join(".");
+        let name = labels.join(".").to_ascii_lowercase();
+        if name.len() > 253 {
+            return;
+        }
+        let mut ttl = 60;
 
         let (rcode, addrs, decision): (u16, Vec<Ipv4Addr>, &'static str) = if self.cfg.sinkhole {
             if qtype == 1 && qclass == 1 {
@@ -902,11 +922,7 @@ impl NetStack {
                 let oct2 = ((h >> 8) & 0xff) as u8;
                 let oct3 = ((h & 0xff) as u8).clamp(1, 254);
                 let syn_ip = Ipv4Addr::new(198, 18, oct2, oct3);
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .ip_to_domain
-                    .insert(u32::from(syn_ip), name.clone());
+                self.remember_dns(u32::from(syn_ip), &name, ttl);
                 (0, vec![syn_ip], "sinkhole")
             } else {
                 (0, Vec::new(), "no_ipv6")
@@ -915,7 +931,8 @@ impl NetStack {
             (5, Vec::new(), "deny_allowlist") // REFUSED by domain allowlist
         } else if qtype == 1 && qclass == 1 {
             match resolve_a_records(&name, &self.resolvers) {
-                Ok(raw_ips) => {
+                Ok((raw_ips, lifetime)) => {
+                    ttl = lifetime;
                     let had_any = !raw_ips.is_empty();
                     let filtered: Vec<Ipv4Addr> = raw_ips
                         .into_iter()
@@ -924,13 +941,8 @@ impl NetStack {
                     if filtered.is_empty() {
                         (3, Vec::new(), if had_any { "deny_lan" } else { "nxdomain" })
                     } else {
-                        let mut inner = self.inner.lock().unwrap();
                         for ip in &filtered {
-                            let raw = u32::from(*ip);
-                            inner.ip_to_domain.insert(raw, name.clone());
-                            if !self.cfg.allow_hosts.is_empty() {
-                                inner.allowed_ips.insert(raw);
-                            }
+                            self.remember_dns(u32::from(*ip), &name, ttl);
                         }
                         (0, filtered, "allow")
                     }
@@ -966,7 +978,7 @@ impl NetStack {
             r.extend_from_slice(&0xc00cu16.to_be_bytes()); // pointer to question name
             r.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
             r.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
-            r.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            r.extend_from_slice(&ttl.to_be_bytes()); // TTL
             r.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
             r.extend_from_slice(&ip.octets());
         }
@@ -1034,14 +1046,15 @@ impl NetStack {
                 i += olen;
             }
 
-            let domain = {
-                self.inner
-                    .lock()
-                    .unwrap()
-                    .ip_to_domain
-                    .get(&dst_ip)
-                    .cloned()
-            };
+            let domain = self
+                .inner
+                .lock()
+                .unwrap()
+                .dns_names
+                .iter()
+                .rev()
+                .find(|(ip, _, expires)| *ip == dst_ip && *expires > Instant::now())
+                .map(|(_, n, _)| n.clone());
 
             // Enforce SSRF / LAN block and static domain allowlist BEFORE opening any host socket!
             if !self.is_ip_allowed(dst_ip) {
@@ -1142,6 +1155,12 @@ impl NetStack {
                 inner.tcp.insert(key, conn.clone());
             }
 
+            if !self.cfg.allow_hosts.is_empty() && !self.cfg.sinkhole {
+                let mut c = conn.lock().unwrap();
+                c.state = TcpState::SynRcvd;
+                self.send_syn_ack_locked(&mut c);
+                return;
+            }
             let stack = self.clone();
             let worker = conn.clone();
             if std::thread::Builder::new()
@@ -1442,6 +1461,54 @@ impl NetStack {
             return;
         }
 
+        let Some(stream) = self.dial_upstream(&conn, key, domain, proc_info) else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let Ok(reader) = stream.try_clone() else {
+            self.close_conn(&conn);
+            return;
+        };
+
+        {
+            let mut c = conn.lock().unwrap();
+            if c.state != TcpState::Connecting {
+                let _ = stream.shutdown(Shutdown::Both);
+                return;
+            }
+            c.connected_ok = true;
+            c.stream = Some(stream);
+            c.state = TcpState::SynRcvd;
+            self.send_syn_ack_locked(&mut c);
+        }
+
+        self.drive_upstream_rx(conn, reader);
+    }
+
+    fn name_at_ip(&self, ip: u32, name: &str) -> bool {
+        self.is_domain_allowed(name)
+            && self
+                .inner
+                .lock()
+                .unwrap()
+                .dns_names
+                .iter()
+                .any(|(addr, n, expires)| {
+                    *addr == ip
+                        && *expires > Instant::now()
+                        && n.eq_ignore_ascii_case(name.trim_end_matches('.'))
+                })
+    }
+
+    fn dial_upstream(
+        &self,
+        conn: &Arc<Mutex<TcpConn>>,
+        key: TcpKey,
+        domain: Option<String>,
+        proc_info: Option<ProcInfo>,
+    ) -> Option<TcpStream> {
+        let ip_addr = Ipv4Addr::from(key.dst_ip);
         // Interactive approval gate (holds TCP SYN before any host socket is opened!)
         let connect_decision = if let Some(mon) = &self.monitor
             && mon.ask_net()
@@ -1475,8 +1542,8 @@ impl NetStack {
                     &[],
                     &[],
                 );
-                self.close_conn(&conn);
-                return;
+                self.close_conn(conn);
+                return None;
             }
             match decision {
                 crate::monitor::ApprovalDecision::AllowAlways => "allow_always",
@@ -1497,6 +1564,17 @@ impl NetStack {
             });
         }
 
+        if !self.cfg.allow_hosts.is_empty()
+            && !domain
+                .as_deref()
+                .is_some_and(|name| self.name_at_ip(key.dst_ip, name))
+        {
+            self.reject_conn(conn);
+            return None;
+        }
+        if conn.lock().unwrap().state == TcpState::Closed {
+            return None;
+        }
         let dial_ip = if key.dst_ip == GW_IP {
             Ipv4Addr::LOCALHOST
         } else {
@@ -1518,28 +1596,15 @@ impl NetStack {
                     &[],
                     &[],
                 );
-                self.close_conn(&conn);
-                return;
+                self.close_conn(conn);
+                return None;
             }
         };
-        let _ = stream.set_nodelay(true);
-        let Ok(mut reader) = stream.try_clone() else {
-            self.close_conn(&conn);
-            return;
-        };
+        Some(stream)
+    }
 
-        {
-            let mut c = conn.lock().unwrap();
-            if c.state != TcpState::Connecting {
-                let _ = stream.shutdown(Shutdown::Both);
-                return;
-            }
-            c.connected_ok = true;
-            c.stream = Some(stream);
-            c.state = TcpState::SynRcvd;
-            self.send_syn_ack_locked(&mut c);
-        }
-
+    fn drive_upstream_rx(&self, conn: Arc<Mutex<TcpConn>>, mut reader: TcpStream) {
+        let key = conn.lock().unwrap().key;
         let mut buf = [0u8; 16384];
         loop {
             // Simple backpressure if sendq is very full
@@ -1927,7 +1992,7 @@ impl NetStack {
     ) {
         let tx_lock = conn.lock().unwrap().tx_lock.clone();
         let _tx = tx_lock.lock().unwrap();
-        let mut to_write: Option<(TcpStream, Vec<u8>, bool)> = None;
+        let mut to_write: Option<(Vec<u8>, bool)> = None;
         let mut start_inbound_rx: Option<TcpStream> = None;
         let mut should_close = false;
 
@@ -2025,20 +2090,15 @@ impl NetStack {
                             let slice = &payload[start..];
                             if !slice.is_empty() && !c.guest_fin {
                                 c.rcv_nxt = c.rcv_nxt.wrapping_add(slice.len() as u32);
-                                if let Some(s) = c.stream.as_ref().and_then(|s| s.try_clone().ok())
-                                {
-                                    to_write = Some((s, slice.to_vec(), false));
-                                }
+                                to_write = Some((slice.to_vec(), false));
                             }
                             if has_fin && !c.guest_fin {
                                 c.guest_fin = true;
                                 c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
-                                if let Some((_, _, ref mut fin)) = to_write {
+                                if let Some((_, ref mut fin)) = to_write {
                                     *fin = true;
-                                } else if let Some(s) =
-                                    c.stream.as_ref().and_then(|s| s.try_clone().ok())
-                                {
-                                    to_write = Some((s, Vec::new(), true));
+                                } else {
+                                    to_write = Some((Vec::new(), true));
                                 }
                             }
                             need_ack = true;
@@ -2059,20 +2119,15 @@ impl NetStack {
                         } else {
                             if !payload.is_empty() && !c.guest_fin {
                                 c.rcv_nxt = c.rcv_nxt.wrapping_add(payload.len() as u32);
-                                if let Some(s) = c.stream.as_ref().and_then(|s| s.try_clone().ok())
-                                {
-                                    to_write = Some((s, payload.to_vec(), false));
-                                }
+                                to_write = Some((payload.to_vec(), false));
                             }
                             if has_fin && !c.guest_fin {
                                 c.guest_fin = true;
                                 c.rcv_nxt = c.rcv_nxt.wrapping_add(1);
-                                if let Some((_, _, ref mut fin)) = to_write {
+                                if let Some((_, ref mut fin)) = to_write {
                                     *fin = true;
-                                } else if let Some(s) =
-                                    c.stream.as_ref().and_then(|s| s.try_clone().ok())
-                                {
-                                    to_write = Some((s, Vec::new(), true));
+                                } else {
+                                    to_write = Some((Vec::new(), true));
                                 }
                             }
                             need_ack = true;
@@ -2115,10 +2170,11 @@ impl NetStack {
             }
         }
 
-        if let Some((mut s, data, fin)) = to_write {
+        if let Some((data, fin)) = to_write {
             let data = {
                 let mut c = conn.lock().unwrap();
-                if (self.mitm_ca.is_none() && self.vmi_tls.is_none())
+                let restricted = !self.cfg.allow_hosts.is_empty() && !self.cfg.sinkhole;
+                if (!restricted && self.mitm_ca.is_none() && self.vmi_tls.is_none())
                     || (c.key.dst_ip == GW_IP
                         && c.domain
                             .as_deref()
@@ -2127,7 +2183,9 @@ impl NetStack {
                     data
                 } else {
                     let key = c.key;
-                    let result = c.preface.filter(data, false, key.dst_port, |_| false);
+                    let result = c.preface.filter(data, restricted, key.dst_port, |name| {
+                        self.name_at_ip(key.dst_ip, name)
+                    });
                     match result {
                         Ok(data) if !(fin && c.preface.pending()) => data,
                         _ => {
@@ -2141,6 +2199,62 @@ impl NetStack {
             if data.is_empty() && !fin {
                 return;
             }
+            let (existing, key, domain, proc_info) = {
+                let c = conn.lock().unwrap();
+                if c.state == TcpState::Closed {
+                    return;
+                }
+                (
+                    c.stream.as_ref().and_then(|s| s.try_clone().ok()),
+                    c.key,
+                    c.preface
+                        .sni
+                        .clone()
+                        .or_else(|| c.preface.http_host.clone()),
+                    c.proc.clone(),
+                )
+            };
+            let mut s = match existing {
+                Some(stream) => stream,
+                None if domain.is_some()
+                    && !data.is_empty()
+                    && !self.cfg.allow_hosts.is_empty() =>
+                {
+                    let Some(stream) = self.dial_upstream(conn, key, domain.clone(), proc_info)
+                    else {
+                        return;
+                    };
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    let _ = stream.set_nodelay(true);
+                    let (Ok(reader), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
+                        self.reject_conn(conn);
+                        return;
+                    };
+                    {
+                        let mut c = conn.lock().unwrap();
+                        if c.state == TcpState::Closed {
+                            return;
+                        }
+                        c.stream = Some(stream);
+                        c.domain = domain;
+                        c.connected_ok = true;
+                    }
+                    let (stack, worker) = (self.clone(), conn.clone());
+                    if std::thread::Builder::new()
+                        .name("net-authorized-rx".into())
+                        .spawn(move || stack.drive_upstream_rx(worker, reader))
+                        .is_err()
+                    {
+                        self.reject_conn(conn);
+                        return;
+                    }
+                    writer
+                }
+                None => {
+                    self.reject_conn(conn);
+                    return;
+                }
+            };
             if !data.is_empty() {
                 // Track tx bytes, inspect first outbound packet, and lazily attach MITM or VMI TLS
                 let (dst_ip, dst_port, eff_domain, proc_info, mitm, vmi_tls) = {
@@ -2441,9 +2555,12 @@ pub fn load_host_resolvers() -> Vec<SocketAddrV4> {
 }
 
 /// Resolve IPv4 A records directly over UDP port 53 (requires zero `/etc` access after Landlock).
-fn resolve_a_records(name: &str, resolvers: &[SocketAddrV4]) -> std::io::Result<Vec<Ipv4Addr>> {
+fn resolve_a_records(
+    name: &str,
+    resolvers: &[SocketAddrV4],
+) -> std::io::Result<(Vec<Ipv4Addr>, u32)> {
     if let Ok(ip) = name.parse::<Ipv4Addr>() {
-        return Ok(vec![ip]);
+        return Ok((vec![ip], 60));
     }
     let mut txid = [0u8; 2];
     crate::sandbox::fill_random(&mut txid);
@@ -2456,7 +2573,7 @@ fn resolve_a_records(name: &str, resolvers: &[SocketAddrV4]) -> std::io::Result<
     for label in name.trim_end_matches('.').split('.') {
         let lb = label.as_bytes();
         if lb.is_empty() || lb.len() > 63 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         q.push(lb.len() as u8);
         q.extend_from_slice(lb);
@@ -2469,11 +2586,12 @@ fn resolve_a_records(name: &str, resolvers: &[SocketAddrV4]) -> std::io::Result<
     sock.set_read_timeout(Some(Duration::from_secs(3)))?;
     let mut resp = [0u8; 1500];
 
-    for resolver in resolvers {
+    for resolver in resolvers.iter().take(3) {
         if sock.send_to(&q, resolver).is_err() {
             continue;
         }
-        if let Ok((n, _)) = sock.recv_from(&mut resp)
+        if let Ok((n, source)) = sock.recv_from(&mut resp)
+            && source == (*resolver).into()
             && n >= 12
             && resp[0..2] == txid
         {
@@ -2509,20 +2627,21 @@ fn skip_dns_name(buf: &[u8], mut p: usize) -> Option<usize> {
     None
 }
 
-fn parse_dns_a_answers(resp: &[u8]) -> Vec<Ipv4Addr> {
+fn parse_dns_a_answers(resp: &[u8]) -> (Vec<Ipv4Addr>, u32) {
+    let mut ttl = 60;
     let mut out = Vec::new();
     if resp.len() < 12 {
-        return out;
+        return (out, 0);
     }
     let qd = u16::from_be_bytes([resp[4], resp[5]]) as usize;
     let an = u16::from_be_bytes([resp[6], resp[7]]) as usize;
     let mut p = 12usize;
     for _ in 0..qd {
         let Some(next) = skip_dns_name(resp, p) else {
-            return out;
+            return (out, 0);
         };
         if next + 4 > resp.len() {
-            return out;
+            return (out, 0);
         }
         p = next + 4;
     }
@@ -2533,6 +2652,9 @@ fn parse_dns_a_answers(resp: &[u8]) -> Vec<Ipv4Addr> {
         if next + 10 > resp.len() {
             break;
         }
+        ttl = ttl.min(u32::from_be_bytes(
+            resp[next + 4..next + 8].try_into().unwrap(),
+        ));
         let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
         let rclass = u16::from_be_bytes([resp[next + 2], resp[next + 3]]);
         let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
@@ -2550,7 +2672,7 @@ fn parse_dns_a_answers(resp: &[u8]) -> Vec<Ipv4Addr> {
         }
         p = rdata + rdlen;
     }
-    out
+    (out, ttl)
 }
 
 fn sum16(data: &[u8], mut acc: u32) -> u32 {
@@ -2727,6 +2849,53 @@ pub(crate) fn build_switch_dhcp_reply(frame: &[u8], assigned_ip: u32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authorized_http_connects_after_the_complete_header() -> std::io::Result<()> {
+        // A loopback service stands in for an allowed virtual host.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let stack = NetStack::new_with_resolvers(
+            NetConfig {
+                enabled: true,
+                allow_lan: true,
+                allow_hosts: vec!["service.test".into()],
+                ..Default::default()
+            },
+            vec![],
+            None,
+            Arc::new(|| {}),
+        )?;
+        let ip = u32::from(Ipv4Addr::LOCALHOST);
+        stack.remember_dns(ip, "service.test", 30);
+        let key = TcpKey {
+            gport: 50001,
+            dst_ip: ip,
+            dst_port: port,
+        };
+        let mut syn = [0; 20];
+        syn[0..2].copy_from_slice(&key.gport.to_be_bytes());
+        syn[2..4].copy_from_slice(&port.to_be_bytes());
+        syn[12] = 5 << 4;
+        syn[13] = TCP_SYN;
+        stack.handle_tcp(&syn, ip, 0, syn.len());
+        let conn = stack.inner.lock().unwrap().tcp[&key].clone();
+        let ack = conn.lock().unwrap().snd_nxt;
+        let head = b"GET / HTTP/1.1\r\n";
+        stack.tcp_segment(&conn, 1, ack, TCP_ACK, 4096, head);
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        let tail = b"Host: service.test\r\n\r\n";
+        stack.tcp_segment(&conn, 1 + head.len() as u32, ack, TCP_ACK, 4096, tail);
+        let (mut peer, _) = listener.accept()?;
+        peer.set_nonblocking(false)?;
+        peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut received = vec![0; head.len() + tail.len()];
+        peer.read_exact(&mut received)?;
+        assert_eq!(received, [head.as_slice(), tail.as_slice()].concat());
+        stack.shutdown();
+        Ok(())
+    }
 
     #[test]
     fn guest_and_registry_egress_share_special_address_policy() {
