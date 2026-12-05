@@ -549,20 +549,15 @@ impl DiskSnapshot {
         out.write_all(&(self.dirty_blocks.len() as u32).to_le_bytes())?;
         if let Some(file) = &self.base_file {
             let mut remaining = MAX_SNAPSHOT_BASE_BYTES;
-            visit_disk_data(
-                file,
-                self.size,
-                wasmtime::Error::from,
-                |offset, bytes| {
-                    remaining = remaining
-                        .checked_sub(bytes.len() as u64)
-                        .ok_or_else(|| wasmtime::format_err!("snapshot base disk exceeds its archive budget"))?;
-                    out.write_all(&offset.to_le_bytes())?;
-                    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
-                    out.write_all(bytes)?;
-                    Ok(())
-                },
-            )?;
+            visit_disk_data(file, self.size, wasmtime::Error::from, |offset, bytes| {
+                remaining = remaining.checked_sub(bytes.len() as u64).ok_or_else(|| {
+                    wasmtime::format_err!("snapshot base disk exceeds its archive budget")
+                })?;
+                out.write_all(&offset.to_le_bytes())?;
+                out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                out.write_all(bytes)?;
+                Ok(())
+            })?;
             out.write_all(&u64::MAX.to_le_bytes())?;
             out.write_all(&0u32.to_le_bytes())?;
         }
@@ -573,10 +568,7 @@ impl DiskSnapshot {
             .collect();
         dirty.sort_by_key(|(idx, _)| *idx);
         for (idx, blk) in dirty {
-            let trimmed = blk
-                .iter()
-                .rposition(|&b| b != 0)
-                .map_or(0, |end| end + 1);
+            let trimmed = blk.iter().rposition(|&b| b != 0).map_or(0, |end| end + 1);
             out.write_all(&idx.to_le_bytes())?;
             out.write_all(&(trimmed as u16).to_le_bytes())?;
             out.write_all(&blk[..trimmed])?;
@@ -633,9 +625,9 @@ impl DiskSnapshot {
                     .checked_add(len as u64)
                     .filter(|&end| end <= size)
                     .ok_or_else(|| wasmtime::format_err!("snapshot base data exceeds disk size"))?;
-                remaining = remaining
-                    .checked_sub(len as u64)
-                    .ok_or_else(|| wasmtime::format_err!("snapshot base disk exceeds its archive budget"))?;
+                remaining = remaining.checked_sub(len as u64).ok_or_else(|| {
+                    wasmtime::format_err!("snapshot base disk exceeds its archive budget")
+                })?;
                 chunk_buf.resize(len, 0);
                 reader.read_exact(&mut chunk_buf)?;
                 file_write_all_at(&file, &chunk_buf, offset)?;

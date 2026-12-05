@@ -2348,6 +2348,91 @@ fn ram_snapshot_resumes_all_secondary_cpus_after_file_roundtrip() {
     check_ram_snapshot_roundtrip(4);
 }
 
+#[test]
+fn ram_restore_preserves_open_framebuffer_and_kwshm_export() -> wasmtime::Result<()> {
+    let cfg = VmConfig {
+        display: Some(DisplaySize {
+            width: 320,
+            height: 240,
+            dpi: Some(96),
+        }),
+        ..test_vm_config()
+    };
+    let vm = Vm::boot(cfg)?;
+    let mut open_fb = ExecOptions::shell(
+        r#"
+        (
+            set -e
+            exec 3<>/dev/fb0
+            printf ABCD >&3
+            touch /tmp/fb-ready
+            while [ ! -e /tmp/update-fb ]; do sleep 0.1; done
+            printf EFGH >&3
+            touch /tmp/fb-updated
+            exec sleep 600
+        ) </dev/null >/dev/null 2>&1 &
+        while [ ! -e /tmp/fb-ready ]; do sleep 0.05; done
+        "#,
+    );
+    open_fb.user = Some("root".into());
+    open_fb.timeout_ms = Some(10_000);
+    assert_eq!(vm.exec(&open_fb)?.exit_code, Some(0));
+    assert_eq!(&vm.capture_frame().unwrap().pixels[..4], b"ABCD");
+
+    let timeout = Duration::from_secs(5);
+    let export = vm.shm().create("restore-test", 8192, 0o600, timeout)?;
+    vm.shm().write(export.id, 4094, b"orig")?;
+    let checkpoint = vm.ram_snapshot()?;
+    vm.shm().write(export.id, 4094, b"late")?;
+    vm.shm().close(export.id, timeout)?;
+    vm.terminate();
+
+    let dir = TempDir::new()?;
+    let path = dir.path().join("devices.ukram");
+    checkpoint.save(&path)?;
+    let loaded = unkernel_rs::RamSnapshot::load(&path)?;
+    for snapshot in [&checkpoint, &loaded] {
+        let restored = snapshot.restore(None, None)?;
+        let frame = restored.capture_frame().expect("restored open framebuffer");
+        assert_eq!(frame.meta.source, DisplaySourceKind::Framebuffer);
+        assert_eq!((frame.meta.width, frame.meta.height), (320, 240));
+        assert_eq!(&frame.pixels[..4], b"ABCD");
+
+        let shm = restored.shm();
+        assert_eq!(shm.info(export.id), Some(export));
+        let mut bytes = [0; 4];
+        shm.read(export.id, 4094, &mut bytes)?;
+        assert_eq!(&bytes, b"orig");
+        shm.write(export.id, 4094, b"host")?;
+        let mut cmd = ExecOptions::shell(
+            r#"
+            set -e
+            touch /tmp/update-fb
+            while [ ! -e /tmp/fb-updated ]; do sleep 0.05; done
+            dd if=/dev/shm/restore-test bs=1 skip=4094 count=4 2>/dev/null
+            printf done | dd of=/dev/shm/restore-test bs=1 seek=4094 conv=notrunc 2>/dev/null
+        "#,
+        );
+        cmd.user = Some("root".into());
+        cmd.timeout_ms = Some(10_000);
+        let reply = restored.exec(&cmd)?;
+        assert_eq!(reply.exit_code, Some(0));
+        assert_eq!(reply.stdout, b"host");
+        assert_eq!(&restored.capture_frame().unwrap().pixels[..8], b"ABCDEFGH");
+        shm.read(export.id, 4094, &mut bytes)?;
+        assert_eq!(&bytes, b"done");
+        shm.close(export.id, timeout)?;
+        assert_eq!(shm.info(export.id), None);
+        restored.terminate();
+    }
+    let headless = unkernel_rs::RamSnapshot::load_with_config(&path, &test_vm_config())?
+        .restore(None, None)?;
+    assert!(headless.capture_frame().is_none());
+    assert!(headless.shm().info(export.id).is_none());
+    headless.terminate();
+    Ok(())
+}
+
 fn check_ram_snapshot_roundtrip(cpus: u32) {
     let vm = Vm::boot(VmConfig {
         cpus,
@@ -2585,9 +2670,11 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
         probe.stdout_lossy().contains("320x240"),
         "expected 320x240 EDID mode from virtio-gpu, got: {:?} (dmesg={:?})",
         probe.stdout_lossy(),
-        vm.exec(&ExecOptions::shell("dmesg | grep -iE 'drm|virtio|kwfb|kwinput'"))
-            .map(|r| r.stdout_lossy())
-            .unwrap_or_default()
+        vm.exec(&ExecOptions::shell(
+            "dmesg | grep -iE 'drm|virtio|kwfb|kwinput'"
+        ))
+        .map(|r| r.stdout_lossy())
+        .unwrap_or_default()
     );
     assert!(vm.display().stats().probed);
     assert!(vm.input().stats().probed);
@@ -2622,13 +2709,21 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
         std::thread::sleep(Duration::from_millis(25));
     }
     let fb_res = fb_thread.join().expect("join fb0 writer");
-    assert_eq!(fb_res.exit_code, Some(0), "stderr={}", fb_res.stderr_lossy());
+    assert_eq!(
+        fb_res.exit_code,
+        Some(0),
+        "stderr={}",
+        fb_res.stderr_lossy()
+    );
     let frame = captured.expect("host should capture /dev/fb0 pixels written by guest");
     assert_eq!(frame.meta.width, 320);
     assert_eq!(frame.meta.height, 240);
     assert_eq!(frame.meta.source, DisplaySourceKind::Framebuffer);
     let rgba = frame.to_rgba();
-    assert_eq!(&rgba[0..8], &[0x33, 0x22, 0x11, 0xff, 0xcc, 0xbb, 0xaa, 0xff]);
+    assert_eq!(
+        &rgba[0..8],
+        &[0x33, 0x22, 0x11, 0xff, 0xcc, 0xbb, 0xaa, 0xff]
+    );
 
     // 3. Verify live virtio-gpu EDID hotplug when host resizes the display.
     vm.resize_display(DisplaySize {
@@ -2650,12 +2745,16 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(saw_640, "expected virtio-gpu EDID hotplug to expose 640x480");
+    assert!(
+        saw_640,
+        "expected virtio-gpu EDID hotplug to expose 640x480"
+    );
 
     // 4. Verify kwinput evdev event injection reaches /dev/input/event0 via IRQ_INPUT.
     let vm_in = vm.clone();
     let in_thread = std::thread::spawn(move || {
-        let mut cmd = ExecOptions::shell("dd if=/dev/input/event0 bs=24 count=2 2>/dev/null | wc -c");
+        let mut cmd =
+            ExecOptions::shell("dd if=/dev/input/event0 bs=24 count=2 2>/dev/null | wc -c");
         cmd.user = Some("root".to_string());
         cmd.timeout_ms = Some(10_000);
         vm_in.exec(&cmd).expect("guest evdev reader")
@@ -2664,11 +2763,19 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
     while Instant::now() < open_deadline && !vm.input().state().keyboard {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(vm.input().state().keyboard, "guest should open kwinput keyboard");
+    assert!(
+        vm.input().state().keyboard,
+        "guest should open kwinput keyboard"
+    );
     assert!(vm.input().key(30, true));
     assert!(vm.input().key(30, false));
     let in_res = in_thread.join().expect("join evdev reader");
-    assert_eq!(in_res.exit_code, Some(0), "stderr={}", in_res.stderr_lossy());
+    assert_eq!(
+        in_res.exit_code,
+        Some(0),
+        "stderr={}",
+        in_res.stderr_lossy()
+    );
     assert_eq!(in_res.stdout_lossy().trim(), "48");
     assert!(vm.input().stats().delivered >= 2);
 
@@ -2676,7 +2783,12 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
     let shm = vm.shm();
     assert!(shm.stats().probed, "kwshm should be probed by kernel");
     let info = shm
-        .create("unkernel_zero_copy_test", 4096, 0o600, Duration::from_secs(5))
+        .create(
+            "unkernel_zero_copy_test",
+            4096,
+            0o600,
+            Duration::from_secs(5),
+        )
         .expect("host kwshm create /dev/shm/unkernel_zero_copy_test");
     assert!(info.writable);
     assert_eq!(info.size, 4096);
@@ -2688,7 +2800,12 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
     );
     shm_cmd.user = Some("root".to_string());
     let shm_res = vm.exec(&shm_cmd).expect("guest read/write /dev/shm");
-    assert_eq!(shm_res.exit_code, Some(0), "stderr={}", shm_res.stderr_lossy());
+    assert_eq!(
+        shm_res.exit_code,
+        Some(0),
+        "stderr={}",
+        shm_res.stderr_lossy()
+    );
     assert_eq!(shm_res.stdout_lossy(), "HELLO_KWSHM_ZERO_COPY");
 
     let mut reply = [0u8; 14];

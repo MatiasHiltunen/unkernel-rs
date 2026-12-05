@@ -255,7 +255,8 @@ impl GuestTexturePipeline {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
@@ -470,6 +471,44 @@ impl GpuState {
     }
 }
 
+struct RestoredVm {
+    label: String,
+    vm: Arc<Vm>,
+}
+
+#[derive(Clone, Copy)]
+struct GuestCanvas {
+    layer: egui::LayerId,
+    rect: egui::Rect,
+}
+
+impl GuestCanvas {
+    fn fit(ui: &egui::Ui, width: u32, height: u32) -> Self {
+        let bounds = ui.available_rect_before_wrap();
+        let size = egui::vec2(width as f32, height as f32);
+        let scale = (bounds.width() / size.x).min(bounds.height() / size.y);
+        Self {
+            layer: ui.layer_id(),
+            rect: egui::Align2::CENTER_CENTER.align_size_within_rect(size * scale, bounds),
+        }
+    }
+
+    fn pointer_at(self, ctx: &egui::Context, (x, y): (f64, f64)) -> Option<(f32, f32)> {
+        let pos = egui::pos2(x as f32, y as f32) / ctx.pixels_per_point();
+        if !self.rect.is_positive()
+            || !self.rect.contains(pos)
+            || ctx.layer_id_at(pos) != Some(self.layer)
+            || egui::Popup::is_any_open(ctx)
+        {
+            return None;
+        }
+        Some((
+            (pos.x - self.rect.left()) / self.rect.width(),
+            (pos.y - self.rect.top()) / self.rect.height(),
+        ))
+    }
+}
+
 struct UiApp {
     vm: Arc<Vm>,
     config: UiConfig,
@@ -477,8 +516,10 @@ struct UiApp {
     show_inspector: bool,
     staging: Vec<u8>,
     last_meta: Option<FrameMeta>,
-    guest_canvas_rect: Option<egui::Rect>,
+    guest_canvas: Option<GuestCanvas>,
     last_cursor: Option<(f64, f64)>,
+    last_window_size: Option<(u32, u32)>,
+    window_resize_at: Option<Instant>,
     frame_times: VecDeque<Instant>,
     fps: f32,
     procs: Vec<ProcInfo>,
@@ -491,7 +532,7 @@ struct UiApp {
     cmd_running: Arc<Mutex<bool>>,
     status_banner: Arc<Mutex<String>>,
     ram_snapshots: Arc<Mutex<Vec<(String, usize, RamSnapshot)>>>,
-    restored_vm: Arc<Mutex<Option<(String, Arc<Vm>)>>>,
+    restored_vm: Arc<Mutex<Option<RestoredVm>>>,
     #[cfg(feature = "vulkan")]
     vk_demo: Option<(crate::vulkan::VulkanPlasmaDemo, Instant)>,
 }
@@ -506,8 +547,10 @@ impl UiApp {
             show_inspector,
             staging: Vec::with_capacity(1024 * 768 * 4),
             last_meta: None,
-            guest_canvas_rect: None,
+            guest_canvas: None,
             last_cursor: None,
+            last_window_size: None,
+            window_resize_at: None,
             frame_times: VecDeque::with_capacity(120),
             fps: 0.0,
             procs: Vec::new(),
@@ -644,7 +687,10 @@ exec 3>&-
                 match snap.restore(None, None) {
                     Ok(new_vm) => {
                         let ms = t0.elapsed().as_millis();
-                        *slot.lock().unwrap() = Some((format!("{name} ({ms} ms)"), Arc::new(new_vm)));
+                        *slot.lock().unwrap() = Some(RestoredVm {
+                            label: format!("{name} ({ms} ms)"),
+                            vm: Arc::new(new_vm),
+                        });
                     }
                     Err(e) => {
                         *banner.lock().unwrap() = format!("Restore {name} failed: {e:#}");
@@ -656,7 +702,7 @@ exec 3>&-
 
     fn render_frame(&mut self) {
         // Hot-swap restored VM if a background RAM snapshot restore just completed.
-        if let Some((label, new_vm)) = self.restored_vm.lock().unwrap().take() {
+        if let Some(RestoredVm { label, vm: new_vm }) = self.restored_vm.lock().unwrap().take() {
             #[cfg(feature = "vulkan")]
             {
                 self.vk_demo = None;
@@ -669,11 +715,11 @@ exec 3>&-
 
         // Advance native Tier-3 ash Vulkan SPIR-V compute demo frame if toggled on.
         #[cfg(feature = "vulkan")]
-        if let Some((ref mut demo, started)) = self.vk_demo {
-            if let Err(e) = demo.render_frame(started.elapsed().as_secs_f32()) {
-                *self.status_banner.lock().unwrap() = format!("Vulkan demo stopped: {e:#}");
-                self.vk_demo = None;
-            }
+        if let Some((ref mut demo, started)) = self.vk_demo
+            && let Err(e) = demo.render_frame(started.elapsed().as_secs_f32())
+        {
+            *self.status_banner.lock().unwrap() = format!("Vulkan demo stopped: {e:#}");
+            self.vk_demo = None;
         }
 
         let Some(gpu) = self.gpu.as_mut() else {
@@ -716,6 +762,16 @@ exec 3>&-
         let surface_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        // Window creation can enqueue several transient sizes. Preserve the boot mode
+        // until the size of an actually drawable window changes.
+        let size = (frame.texture.width(), frame.texture.height());
+        if self
+            .last_window_size
+            .replace(size)
+            .is_some_and(|s| s != size)
+        {
+            self.window_resize_at = Some(now);
+        }
 
         let mut encoder = gpu
             .device
@@ -770,7 +826,12 @@ exec 3>&-
         let mut action_snapshot = false;
         let mut action_restore_snap: Option<usize> = None;
         let mut action_resize: Option<(u32, u32)> = None;
-        let mut new_canvas_rect: Option<egui::Rect> = None;
+        // A window drag can generate dozens of sizes. Negotiate the settled drawable area once.
+        let fit_window = self
+            .window_resize_at
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(200));
+        let mut window_mode = None;
+        let mut new_canvas = None;
 
         let full_output = gpu.egui_ctx.run_ui(raw_input, |ui| {
             // Top HUD bar
@@ -1037,14 +1098,16 @@ exec 3>&-
 
             // Central guest display / fallback console canvas
             egui::CentralPanel::default().show(ui, |ui| {
+                if fit_window {
+                    let pixels = ui.available_size() * ui.ctx().pixels_per_point();
+                    if pixels.x >= 64.0 && pixels.y >= 64.0 {
+                        window_mode = Some((pixels.x.round() as u32, pixels.y.round() as u32));
+                    }
+                }
                 if let Some((tex_id, [w, h])) = guest_tex {
-                    let avail = ui.available_size();
-                    let scale = (avail.x / w as f32).min(avail.y / h as f32).max(0.05);
-                    let draw_size = egui::vec2(w as f32 * scale, h as f32 * scale);
-                    let resp = ui.centered_and_justified(|ui| {
-                        ui.image(egui::load::SizedTexture::new(tex_id, draw_size))
-                    });
-                    new_canvas_rect = Some(resp.inner.rect);
+                    let canvas = GuestCanvas::fit(ui, w, h);
+                    egui::Image::new((tex_id, canvas.rect.size())).paint_at(ui, canvas.rect);
+                    new_canvas = Some(canvas);
                 } else {
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
@@ -1100,7 +1163,7 @@ exec 3>&-
             });
         });
 
-        self.guest_canvas_rect = new_canvas_rect;
+        self.guest_canvas = new_canvas;
         gpu.egui_winit
             .handle_platform_output(&gpu.window, full_output.platform_output);
 
@@ -1155,8 +1218,11 @@ exec 3>&-
             gpu.egui_renderer.free_texture(id);
         }
 
-        gpu.queue
-            .submit(extra_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+        gpu.queue.submit(
+            extra_cmds
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
         gpu.queue.present(frame);
 
         // Execute deferred UI actions outside borrow of `self.gpu`.
@@ -1201,14 +1267,21 @@ exec 3>&-
         if let Some(idx) = action_restore_snap {
             self.spawn_restore_snapshot(idx);
         }
-        if let Some((w, h)) = action_resize {
+        if fit_window || action_resize.is_some() {
+            self.window_resize_at = None;
+        }
+        if let Some((w, h)) = action_resize.or(window_mode) {
             self.vm.resize_display(DisplaySize {
                 width: w,
                 height: h,
                 dpi: Some(96),
             });
-            *self.status_banner.lock().unwrap() = format!("Display size set to {w}x{h}");
         }
+    }
+
+    fn guest_pointer(&self) -> Option<(f32, f32)> {
+        self.guest_canvas?
+            .pointer_at(&self.gpu.as_ref()?.egui_ctx, self.last_cursor?)
     }
 }
 
@@ -1249,14 +1322,10 @@ impl ApplicationHandler for UiApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        let mut consumed = false;
         let mut egui_wants_kb = false;
-        let mut scale_factor = 1.0f64;
         if let Some(gpu) = self.gpu.as_mut() {
-            let resp = gpu.egui_winit.on_window_event(&gpu.window, &event);
-            consumed = resp.consumed;
+            let _ = gpu.egui_winit.on_window_event(&gpu.window, &event);
             egui_wants_kb = gpu.egui_ctx.egui_wants_keyboard_input();
-            scale_factor = gpu.window.scale_factor();
         }
 
         match event {
@@ -1266,9 +1335,16 @@ impl ApplicationHandler for UiApp {
             }
             WindowEvent::Focused(false) => {
                 self.vm.input().release_all();
+                self.last_cursor = None;
             }
+            WindowEvent::CursorLeft { .. } => self.last_cursor = None,
             WindowEvent::Resized(new_size) => {
-                if let Some(gpu) = self.gpu.as_mut() {
+                if let Some(gpu) = self.gpu.as_mut()
+                    && new_size.width > 0
+                    && new_size.height > 0
+                    && (new_size.width, new_size.height)
+                        != (gpu.surface_config.width, gpu.surface_config.height)
+                {
                     gpu.resize(new_size.width, new_size.height);
                 }
             }
@@ -1290,31 +1366,20 @@ impl ApplicationHandler for UiApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let (dx, dy) = match self.last_cursor {
-                    Some((lx, ly)) => (
-                        (position.x - lx).round() as i32,
-                        (position.y - ly).round() as i32,
-                    ),
-                    None => (0, 0),
-                };
-                self.last_cursor = Some((position.x, position.y));
-                let pt = egui::pos2(
-                    (position.x / scale_factor) as f32,
-                    (position.y / scale_factor) as f32,
-                );
-                if let Some(rect) = self.guest_canvas_rect
-                    && rect.contains(pt)
-                {
-                    let nx = (pt.x - rect.left()) / rect.width().max(1.0);
-                    let ny = (pt.y - rect.top()) / rect.height().max(1.0);
+                let previous = self.last_cursor.replace((position.x, position.y));
+                if let Some((nx, ny)) = self.guest_pointer() {
                     let inp = self.vm.input();
-                    inp.move_abs(nx, ny);
-                    if dx != 0 || dy != 0 {
-                        inp.move_rel(dx, dy);
+                    if inp.state().tablet {
+                        inp.move_abs(nx, ny);
+                    } else if let Some((lx, ly)) = previous {
+                        inp.move_rel(
+                            (position.x - lx).round() as i32,
+                            (position.y - ly).round() as i32,
+                        );
                     }
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } if !consumed => {
+            WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
                 let btn = match button {
                     MouseButton::Left => Some(BTN_LEFT),
@@ -1324,11 +1389,22 @@ impl ApplicationHandler for UiApp {
                 };
                 if let Some(b) = btn {
                     let inp = self.vm.input();
-                    inp.tablet_button(b, down);
-                    inp.mouse_button(b, down);
+                    if !down {
+                        // Finish a guest drag even if the pointer was released over the HUD.
+                        // Each device only releases buttons it actually pressed.
+                        inp.tablet_button(b, false);
+                        inp.mouse_button(b, false);
+                    } else if let Some((nx, ny)) = self.guest_pointer() {
+                        if inp.state().tablet {
+                            inp.move_abs(nx, ny);
+                            inp.tablet_button(b, true);
+                        } else {
+                            inp.mouse_button(b, true);
+                        }
+                    }
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } if !consumed => {
+            WindowEvent::MouseWheel { delta, .. } if self.guest_pointer().is_some() => {
                 let clicks = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
                     MouseScrollDelta::PixelDelta(p) => (p.y / 32.0).round() as i32,
@@ -1800,6 +1876,36 @@ fn ansi_to_layout_job(raw: &str) -> egui::text::LayoutJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_hits_the_guest_image_and_skips_letterboxing_and_menus() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(2.0);
+        let mut canvas = None;
+        let _ = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                canvas = Some(GuestCanvas::fit(ui, 100, 100));
+            });
+        });
+        let canvas = canvas.unwrap();
+        assert_eq!(ctx.pixels_per_point(), 2.0);
+        let (x, y) = (400.0, 200.0);
+        assert_eq!(canvas.pointer_at(&ctx, (x, y)), Some((0.5, 0.5)));
+        assert_eq!(canvas.pointer_at(&ctx, (20.0, y)), None);
+        egui::Popup::open_id(&ctx, egui::Id::unique("resolution menu"));
+        assert_eq!(canvas.pointer_at(&ctx, (x, y)), None);
+    }
 
     #[test]
     fn system_fonts_register_proportional_and_monospace() {

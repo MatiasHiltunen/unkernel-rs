@@ -6,7 +6,7 @@ use crate::cache::{
     DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus,
 };
 use crate::disk::{BlockDevice, DiskSnapshot, ReadOnlyBacking, create_disk_from_kwsparse};
-use crate::display::{DisplayFrame, DisplayHost, DisplaySize, FrameMeta};
+use crate::display::{DisplayFrame, DisplayHost, DisplaySize, FrameMeta, FramebufferSnapshot};
 use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::input::InputHost;
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
@@ -21,7 +21,7 @@ use crate::net::{
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
-use crate::shm::ShmHost;
+use crate::shm::{ShmHost, ShmSnapshot};
 use crate::snapshot::{MAX_ARCHIVE_BYTES, MAX_QUOTED_BYTES, SnapshotArchive};
 use crate::switch::SwitchAttachment;
 use crate::tls_inspect::{MitmCa, VmiTlsContext};
@@ -222,6 +222,12 @@ pub struct VmConfig {
     pub vulkan: bool,
     /// Enable the `kwshm` zero-copy shared-memory driver (`/dev/kwshm` + host `/dev/shm` pinning).
     pub shm: bool,
+}
+
+impl VmConfig {
+    fn display_enabled(&self) -> bool {
+        self.display.is_some() || self.virtio_gpu || self.vulkan
+    }
 }
 
 impl Default for VmConfig {
@@ -648,6 +654,24 @@ const SMP_RAM_SNAPSHOT_MAGIC: &[u8; 6] = b"UKRM2\0";
 // Fits alternating used/free 4 KiB pages at the maximum supported VM size.
 const MAX_RAM_HEADER_BYTES: usize = 8 << 20;
 
+#[derive(Clone, Default, Serialize, serde::Deserialize)]
+struct RamDevices {
+    framebuffer: Option<FramebufferSnapshot>,
+    shm: Option<ShmSnapshot>,
+}
+
+impl RamDevices {
+    fn validate(&self, memory_bytes: usize) -> Result<()> {
+        if let Some(fb) = self.framebuffer {
+            fb.validate(memory_bytes)?;
+        }
+        if let Some(shm) = &self.shm {
+            shm.validate(memory_bytes)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, serde::Deserialize)]
 struct PortableRamHeader {
     #[serde(default)]
@@ -658,6 +682,8 @@ struct PortableRamHeader {
     memory_bytes: usize,
     monotonic_ns: u64,
     vsock_init: Option<(u32, u32)>,
+    #[serde(default)]
+    devices: RamDevices,
     #[serde(skip_deserializing)]
     distro: Option<String>,
     #[serde(skip_deserializing)]
@@ -701,6 +727,7 @@ impl PortableRamHeader {
 #[derive(Clone)]
 pub struct RamSnapshot {
     base_config: VmConfig,
+    devices: RamDevices,
     pub memory_bytes: usize,
     pub monotonic_ns: u64,
     pub vsock_init: Option<(u32, u32)>,
@@ -757,12 +784,14 @@ impl RamSnapshot {
             memory_bytes: self.memory_bytes,
             monotonic_ns: self.monotonic_ns,
             vsock_init: self.vsock_init,
+            devices: self.devices.clone(),
             distro: self.base_config.distro.clone(),
             distro_file: self.base_config.distro_file.clone(),
             bundle_file: self.base_config.bundle_file.clone(),
             run_meta: self.pages.iter().map(|(off, b)| (*off, b.len())).collect(),
         };
         header.validate_pages()?;
+        header.devices.validate(header.memory_bytes)?;
         let header_bytes = serde_json::to_vec(&header)?;
         if header_bytes.len() > MAX_RAM_HEADER_BYTES {
             bail!("RAM snapshot header exceeds format limit");
@@ -784,25 +813,38 @@ impl RamSnapshot {
         Ok(())
     }
 
-    /// Load a portable `.ukram` live-RAM checkpoint previously written by [`RamSnapshot::save`].
+    /// Load a portable `.ukram` checkpoint, including its guest-memory framebuffer and shmem exports.
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        Self::load_with_config(
-            path,
+        let mut snapshot = Self::read_file(
+            path.as_ref(),
             &VmConfig {
                 offline: true,
                 cpus: MAX_VCPUS,
                 memory_mib: MAX_MEMORY_MIB,
                 ..VmConfig::default()
             },
-        )
+        )?;
+        snapshot.base_config.display = snapshot.devices.framebuffer.map(|fb| fb.wanted);
+        snapshot.base_config.shm = snapshot.devices.shm.is_some();
+        Ok(snapshot)
     }
 
     /// Restore host capabilities exclusively from the caller's configuration.
     pub fn load_with_config(path: impl AsRef<std::path::Path>, local: &VmConfig) -> Result<Self> {
+        let mut snapshot = Self::read_file(path.as_ref(), local)?;
+        if !local.display_enabled() {
+            snapshot.devices.framebuffer = None;
+            if !local.shm {
+                snapshot.devices.shm = None;
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn read_file(path: &std::path::Path, local: &VmConfig) -> Result<Self> {
         use flate2::bufread::GzDecoder;
         use std::io::Read;
 
-        let path = path.as_ref();
         let f = std::fs::File::open(path)
             .with_context(|| format!("open RAM snapshot file {}", path.display()))?;
         // Also bound the optional filename and comment in the outer gzip header.
@@ -838,6 +880,7 @@ impl RamSnapshot {
             bail!("RAM checkpoint requires a matching locally selected kernel version");
         }
         header.validate_pages()?;
+        header.devices.validate(header.memory_bytes)?;
         if header.cpus > local.cpus || header.memory_bytes >> 20 > local.memory_mib as usize {
             bail!("RAM checkpoint exceeds the configured CPU or memory limit");
         }
@@ -860,6 +903,7 @@ impl RamSnapshot {
         };
         Ok(Self {
             base_config,
+            devices: header.devices,
             memory_bytes: header.memory_bytes,
             monotonic_ns: header.monotonic_ns,
             vsock_init: header.vsock_init,
@@ -925,7 +969,10 @@ impl Default for CpuGlobals {
 
 #[derive(Clone)]
 enum GlobalHandles {
-    Inline { globals: [Option<Global>; 8], len: u8 },
+    Inline {
+        globals: [Option<Global>; 8],
+        len: u8,
+    },
     Heap(Arc<[Global]>),
 }
 
@@ -1203,6 +1250,7 @@ const NO_WAIT: u64 = u64::MAX;
 struct CapturedRam {
     memory_bytes: usize,
     monotonic_ns: u64,
+    devices: RamDevices,
     pages: Vec<(u64, Vec<u8>)>,
 }
 
@@ -1391,6 +1439,32 @@ pub(crate) fn shared_mem_write(data: &[std::cell::UnsafeCell<u8>], addr: usize, 
 }
 
 impl VmState {
+    fn capture_ram_pages(&self, free_map: i64, free_bits: i64) -> Vec<(u64, Vec<u8>)> {
+        let total_pages = self.memory_bytes / PAGE_BYTES;
+        let bits = (free_bits.max(0) as usize).min(total_pages);
+        let mut bitmap = vec![0; bits.div_ceil(8)];
+        if !bitmap.is_empty() && free_map > 0 {
+            self.mem_read(free_map as usize, &mut bitmap);
+        }
+
+        let mut pages = Vec::new();
+        let mut run_start = 0;
+        // The extra iteration closes a used run at the end of RAM.
+        for page in 0..=total_pages {
+            let free = page < bits && bitmap[page / 8] & (1 << (page % 8)) != 0;
+            if free || page == total_pages {
+                if run_start < page {
+                    let offset = run_start * PAGE_BYTES;
+                    let mut data = vec![0; (page - run_start) * PAGE_BYTES];
+                    self.mem_read(offset, &mut data);
+                    pages.push((offset as u64, data));
+                }
+                run_start = page + 1;
+            }
+        }
+        pages
+    }
+
     fn buffer(&self, addr: u64, len: u64, limit: usize) -> Option<Range<usize>> {
         guest_range(self.memory_bytes, addr, len, limit)
     }
@@ -1593,7 +1667,8 @@ impl VmState {
                 for slot in parked {
                     slot.kill();
                 }
-                let idle: Vec<Arc<IdleSlot>> = { cpu.idle_workers.lock().unwrap().drain(..).collect() };
+                let idle: Vec<Arc<IdleSlot>> =
+                    { cpu.idle_workers.lock().unwrap().drain(..).collect() };
                 for slot in idle {
                     slot.close();
                 }
@@ -1877,50 +1952,22 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 return 0;
             }
 
-            const PAGE_SIZE: usize = 4096;
-            let total_pages = vm.memory_bytes / PAGE_SIZE;
-            let bits = (free_bits.max(0) as usize).min(total_pages);
-            let mut bitmap = vec![0u8; bits.div_ceil(8)];
-            if !bitmap.is_empty() && free_map > 0 {
-                vm.mem_read(free_map as usize, &mut bitmap);
-            }
-
-            let is_free = |p: usize| -> bool {
-                if p < bits {
-                    (bitmap[p / 8] & (1u8 << (p % 8))) != 0
-                } else {
-                    false
-                }
-            };
-
-            let mut pages: Vec<(u64, Vec<u8>)> = Vec::new();
-            let mut run_start: Option<usize> = None;
-            for p in 0..total_pages {
-                if is_free(p) {
-                    if let Some(s) = run_start.take() {
-                        let off = s * PAGE_SIZE;
-                        let len = (p - s) * PAGE_SIZE;
-                        let mut data = vec![0u8; len];
-                        vm.mem_read(off, &mut data);
-                        pages.push((off as u64, data));
-                    }
-                } else if run_start.is_none() {
-                    run_start = Some(p);
-                }
-            }
-            if let Some(s) = run_start {
-                let off = s * PAGE_SIZE;
-                let len = (total_pages - s) * PAGE_SIZE;
-                let mut data = vec![0u8; len];
-                vm.mem_read(off, &mut data);
-                pages.push((off as u64, data));
-            }
-
-            let _ = tx.send(Ok(CapturedRam {
+            let shm = vm
+                .shm
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("shm initialized before boot");
+            let snapshot = shm.with_snapshot(|shm| CapturedRam {
                 memory_bytes: vm.memory_bytes,
                 monotonic_ns: vm.monotonic_ns(),
-                pages,
-            }));
+                devices: RamDevices {
+                    framebuffer: vm.display.framebuffer_snapshot(),
+                    shm,
+                },
+                pages: vm.capture_ram_pages(free_map, free_bits),
+            });
+            let _ = tx.send(snapshot);
             0
         },
     )?;
@@ -2721,7 +2768,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                             ring.clear();
                             ring.extend(&chunk[chunk.len() - MAX_CONSOLE_RING..]);
                         } else {
-                            let overflow = (ring.len() + chunk.len()).saturating_sub(MAX_CONSOLE_RING);
+                            let overflow =
+                                (ring.len() + chunk.len()).saturating_sub(MAX_CONSOLE_RING);
                             if overflow > 0 {
                                 ring.drain(..overflow);
                             }
@@ -3554,9 +3602,12 @@ impl Vm {
             .transpose()?;
         let (workers, workers_done) = mpsc::channel();
         let jit_budget = Arc::default();
-        let display_enabled = cfg.display.is_some() || cfg.virtio_gpu || cfg.vulkan;
+        let display_enabled = boot_config.display_enabled();
         let display_size = cfg.display.unwrap_or_default();
         let display = DisplayHost::new(display_enabled, display_size);
+        if let Some(fb) = ram_restore.and_then(|snap| snap.devices.framebuffer) {
+            display.restore_framebuffer(fb);
+        }
         let state = Arc::new(VmState {
             engine: engine.clone(),
             module: artifacts.module,
@@ -3623,6 +3674,9 @@ impl Vm {
             state.memory.clone(),
             state.irq_callback(IRQ_SHM_BIT),
         );
+        if let Some(shm) = ram_restore.and_then(|snap| snap.devices.shm.as_ref()) {
+            shm_host.restore_exports(shm);
+        }
         *state.shm.lock().unwrap() = Some(shm_host);
 
         if cfg.virtio_gpu {
@@ -4052,6 +4106,7 @@ impl Vm {
                 Ok(Ok(captured)) => {
                     return Ok(RamSnapshot {
                         base_config: self.boot_config.clone(),
+                        devices: captured.devices,
                         memory_bytes: captured.memory_bytes,
                         monotonic_ns: captured.monotonic_ns,
                         vsock_init: self.vsock.driver_params(),
@@ -4697,6 +4752,7 @@ mod tests {
         let path = temp.path().join("small.ukram");
         let snap = RamSnapshot {
             base_config: VmConfig::default(),
+            devices: RamDevices::default(),
             memory_bytes: 48 << 20,
             monotonic_ns: 0,
             vsock_init: None,
@@ -4763,6 +4819,8 @@ mod tests {
             "monotonic_ns": 10, "run_meta": []
         }))?;
         assert_eq!(legacy_ram.cpus, 1);
+        assert!(legacy_ram.devices.framebuffer.is_none());
+        assert!(legacy_ram.devices.shm.is_none());
         Ok(())
     }
 
@@ -5013,8 +5071,9 @@ mod tests {
         let mem = SharedMemory::new(&engine, MemoryType::shared(1, 1)).unwrap();
         let data = mem.data();
         for addr in 0..16usize {
-            for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 95, 128, 4096]
-            {
+            for len in [
+                0usize, 1, 3, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 95, 128, 4096,
+            ] {
                 let src: Vec<u8> = (0..len)
                     .map(|i| ((i.wrapping_mul(37).wrapping_add(addr * 13 + 7)) & 0xff) as u8)
                     .collect();

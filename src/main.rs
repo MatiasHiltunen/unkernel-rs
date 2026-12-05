@@ -709,9 +709,8 @@ fn cmd_ui(
     #[cfg(feature = "ui")]
     {
         let mut cfg = vm_args.to_vm_config()?;
-        let persistent_writable_disk = cfg.data_disk.is_some()
-            && !cfg.data_disk_ro
-            && !cfg.data_disk_snapshot;
+        let persistent_writable_disk =
+            cfg.data_disk.is_some() && !cfg.data_disk_ro && !cfg.data_disk_snapshot;
         cfg.display = Some(unkernel_rs::DisplaySize {
             width,
             height,
@@ -746,7 +745,9 @@ fn cmd_ui(
                 "unkernel-rs — {} ({} vCPU, {} MiB)",
                 vm_args.distro, vm_args.cpus, vm_args.mem
             ),
-            window_width: width.saturating_add(if no_inspector { 40 } else { 380 }).max(960),
+            window_width: width
+                .saturating_add(if no_inspector { 40 } else { 380 })
+                .max(960),
             window_height: height.saturating_add(72).max(600),
             show_inspector: !no_inspector,
             target_fps: fps,

@@ -167,7 +167,10 @@ impl Virtqueue {
             let next = u16::from_le_bytes(raw_desc[14..16].try_into().unwrap());
 
             if (flags & VIRTQ_DESC_F_INDIRECT) != 0 {
-                return Err(format!("queue {}: unnegotiated indirect descriptor", self.index));
+                return Err(format!(
+                    "queue {}: unnegotiated indirect descriptor",
+                    self.index
+                ));
             }
             let addr = usize::try_from(addr_u64).map_err(|_| "descriptor address overflow")?;
             let end = addr

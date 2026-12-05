@@ -1643,9 +1643,7 @@ impl NetStack {
             {
                 let mut c = conn.lock().unwrap();
                 while c.state != TcpState::Closed && c.sendq.len() >= SNDBUF_HIGH {
-                    let (g, _) = sendq_cv
-                        .wait_timeout(c, Duration::from_millis(50))
-                        .unwrap();
+                    let (g, _) = sendq_cv.wait_timeout(c, Duration::from_millis(50)).unwrap();
                     c = g;
                 }
                 if c.state == TcpState::Closed {
@@ -1864,11 +1862,7 @@ impl NetStack {
         c.deadline = Some(Instant::now() + c.rto);
     }
 
-    fn drive_tcp_inbound_rx(
-        self: Arc<Self>,
-        conn: Arc<Mutex<TcpConn>>,
-        reader: Arc<TcpStream>,
-    ) {
+    fn drive_tcp_inbound_rx(self: Arc<Self>, conn: Arc<Mutex<TcpConn>>, reader: Arc<TcpStream>) {
         let (key, sendq_cv) = {
             let c = conn.lock().unwrap();
             (c.key, c.sendq_cv.clone())
@@ -1885,9 +1879,7 @@ impl NetStack {
                     && c.sendq.len() > SNDBUF_HIGH
                     && !self.stop.load(Ordering::Relaxed)
                 {
-                    let (g, _) = sendq_cv
-                        .wait_timeout(c, Duration::from_millis(50))
-                        .unwrap();
+                    let (g, _) = sendq_cv.wait_timeout(c, Duration::from_millis(50)).unwrap();
                     c = g;
                 }
                 if c.state == TcpState::Closed {

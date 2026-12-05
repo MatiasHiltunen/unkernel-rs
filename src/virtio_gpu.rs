@@ -8,12 +8,15 @@
 //! - Cursor queue draining (`UPDATE_CURSOR` / `MOVE_CURSOR`)
 //! - Forwarding of 3D / capset / blob commands to an optional [`Gpu3dBackend`].
 
-use crate::display::{DisplayHost, DisplayMode, DisplaySize, DisplaySourceKind, ExternalScanout, FOURCC_XRGB8888};
+use crate::display::{
+    DisplayHost, DisplayMode, DisplaySize, DisplaySourceKind, ExternalScanout, FOURCC_XRGB8888,
+};
 use crate::host::shared_mem_read;
 use crate::virtio::{VirtioDeviceModel, VirtqBuffer, Virtqueue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use wasmtime::SharedMemory;
 
 pub const VIRTIO_ID_GPU: u32 = 16;
@@ -110,19 +113,46 @@ struct ActiveScanout {
     rect: Rect,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Connector {
+    Connected,
+    UnplugRequested,
+    UnplugReported,
+    WaitingForRelease(u64),
+}
+
 struct GpuInner {
     resources: HashMap<u32, Resource2d>,
     scanout: Option<ActiveScanout>,
     events_read: u32,
     told_size: Option<DisplaySize>,
+    connector: Connector,
+    replug_id: u64,
     stats: VirtioGpuStats,
     /// Scratch buffers reused across `notify()` calls.
     req_buf: Vec<u8>,
     row_tmp: Vec<u8>,
 }
 
+impl GpuInner {
+    fn reconnect(&mut self) {
+        self.connector = Connector::Connected;
+        self.events_read |= EVENT_DISPLAY;
+    }
+
+    fn release_scanout(&mut self, display: &DisplayHost) {
+        if self.scanout.take().is_some() {
+            display.set_virtio_scanout(None);
+            if matches!(self.connector, Connector::WaitingForRelease(_)) {
+                self.reconnect();
+            }
+        }
+    }
+}
+
 /// Host Virtio-GPU device feeding scanout frames into [`DisplayHost`].
 pub struct VirtioGpu {
+    weak: Weak<Self>,
     display: Arc<DisplayHost>,
     backend: Option<Arc<dyn Gpu3dBackend>>,
     config_notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -131,7 +161,8 @@ pub struct VirtioGpu {
 
 impl VirtioGpu {
     pub fn new(display: Arc<DisplayHost>, backend: Option<Arc<dyn Gpu3dBackend>>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
+            weak: weak.clone(),
             display,
             backend,
             config_notify: Mutex::new(None),
@@ -140,6 +171,8 @@ impl VirtioGpu {
                 scanout: None,
                 events_read: 0,
                 told_size: None,
+                connector: Connector::Connected,
+                replug_id: 0,
                 stats: VirtioGpuStats::default(),
                 req_buf: Vec::with_capacity(4096),
                 row_tmp: Vec::new(),
@@ -155,34 +188,57 @@ impl VirtioGpu {
         self.inner.lock().unwrap().stats
     }
 
+    fn notify_config(&self) {
+        let cb = self.config_notify.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn reconnect_if_still_waiting(&self, id: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.connector == Connector::WaitingForRelease(id) {
+            inner.reconnect();
+            drop(inner);
+            self.notify_config();
+        }
+    }
+
     /// Notify the guest DRM driver that the host window size changed (`VIRTIO_GPU_EVENT_DISPLAY`).
     pub fn display_changed(&self, force: bool) -> bool {
         let wanted = fit_gpu_size(self.display.wanted_size());
         let notify = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.connector != Connector::Connected {
+                // The reconnect advertises the latest requested size.
+                return false;
+            }
             let should = match inner.told_size {
                 Some(prev) => force || prev != wanted,
                 None => force,
             };
             if should {
+                // Some KMS compositors enumerate modes only when a monitor is connected.
+                // An active scanout needs a disconnect followed by the new preferred mode.
+                if inner.scanout.is_some()
+                    && inner
+                        .told_size
+                        .is_some_and(|s| (s.width, s.height) != (wanted.width, wanted.height))
+                {
+                    inner.connector = Connector::UnplugRequested;
+                    inner.replug_id = inner.replug_id.wrapping_add(1);
+                }
                 inner.events_read |= EVENT_DISPLAY;
             }
             should
         };
-        if notify
-            && let Some(cb) = self.config_notify.lock().unwrap().as_ref().cloned()
-        {
-            cb();
+        if notify {
+            self.notify_config();
         }
         notify
     }
 
-    fn handle_command(
-        &self,
-        inner: &mut GpuInner,
-        req: &[u8],
-        memory: &SharedMemory,
-    ) -> Vec<u8> {
+    fn handle_command(&self, inner: &mut GpuInner, req: &[u8], memory: &SharedMemory) -> Vec<u8> {
         if req.len() < HDR_LEN {
             inner.stats.errors += 1;
             return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
@@ -190,9 +246,15 @@ impl VirtioGpu {
         let cmd_type = read_u32(req, 0);
         match cmd_type {
             CMD_GET_DISPLAY_INFO => {
+                let mut out = make_resp(RESP_OK_DISPLAY_INFO, HDR_LEN + MAX_SCANOUTS * 24);
+                if inner.connector != Connector::Connected {
+                    if inner.connector == Connector::UnplugRequested {
+                        inner.connector = Connector::UnplugReported;
+                    }
+                    return out;
+                }
                 let s = fit_gpu_size(self.display.wanted_size());
                 inner.told_size = Some(s);
-                let mut out = make_resp(RESP_OK_DISPLAY_INFO, HDR_LEN + MAX_SCANOUTS * 24);
                 write_u32(&mut out, HDR_LEN + 8, s.width);
                 write_u32(&mut out, HDR_LEN + 12, s.height);
                 write_u32(&mut out, HDR_LEN + 16, 1); // enabled
@@ -208,8 +270,11 @@ impl VirtioGpu {
                     inner.stats.errors += 1;
                     return make_resp(RESP_ERR_INVALID_SCANOUT_ID, HDR_LEN);
                 }
-                let edid = make_edid(fit_gpu_size(self.display.wanted_size()));
                 let mut out = make_resp(RESP_OK_EDID, HDR_LEN + 8 + 1024);
+                if inner.connector != Connector::Connected {
+                    return out;
+                }
+                let edid = make_edid(fit_gpu_size(self.display.wanted_size()));
                 write_u32(&mut out, HDR_LEN, edid.len() as u32);
                 out[HDR_LEN + 8..HDR_LEN + 8 + edid.len()].copy_from_slice(&edid);
                 out
@@ -352,9 +417,7 @@ impl VirtioGpu {
                     return make_resp(RESP_ERR_INVALID_SCANOUT_ID, HDR_LEN);
                 }
                 if res_id == 0 || r.width == 0 || r.height == 0 {
-                    if inner.scanout.take().is_some() {
-                        self.display.set_virtio_scanout(None);
-                    }
+                    inner.release_scanout(&self.display);
                     return make_resp(RESP_OK_NODATA, HDR_LEN);
                 }
                 if format_channel_order(format).is_none()
@@ -381,7 +444,9 @@ impl VirtioGpu {
                 if size_changed {
                     res.host = Some(Arc::new(Mutex::new(vec![
                         0u8;
-                        (width as usize) * (height as usize) * 4
+                        (width as usize)
+                            * (height as usize)
+                            * 4
                     ])));
                 }
                 let host_buf = res.host.as_ref().unwrap().clone();
@@ -427,16 +492,11 @@ impl VirtioGpu {
                     return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
                 }
                 let id = read_u32(req, HDR_LEN);
-                if inner.resources.remove(&id).is_none() {
-                    if inner.scanout.as_ref().is_some_and(|s| s.resource_id == id) {
-                        inner.scanout = None;
-                        self.display.set_virtio_scanout(None);
-                    }
-                    return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_RESOURCE_ID);
-                }
                 if inner.scanout.as_ref().is_some_and(|s| s.resource_id == id) {
-                    inner.scanout = None;
-                    self.display.set_virtio_scanout(None);
+                    inner.release_scanout(&self.display);
+                }
+                if inner.resources.remove(&id).is_none() {
+                    return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_RESOURCE_ID);
                 }
                 make_resp(RESP_OK_NODATA, HDR_LEN)
             }
@@ -508,9 +568,7 @@ impl VirtioGpu {
                     return make_resp(RESP_ERR_INVALID_SCANOUT_ID, HDR_LEN);
                 }
                 if res_id == 0 || r.width == 0 || r.height == 0 {
-                    if inner.scanout.take().is_some() {
-                        self.display.set_virtio_scanout(None);
-                    }
+                    inner.release_scanout(&self.display);
                     return if self.backend.is_some() {
                         self.forward_backend(inner, req, memory, RESP_OK_NODATA)
                     } else {
@@ -518,7 +576,8 @@ impl VirtioGpu {
                     };
                 }
                 if !inner.resources.contains_key(&res_id) {
-                    if let Some((bw, bh)) = self.backend.as_ref().and_then(|b| b.resource_size(res_id))
+                    if let Some((bw, bh)) =
+                        self.backend.as_ref().and_then(|b| b.resource_size(res_id))
                     {
                         if r.x.saturating_add(r.width) > bw || r.y.saturating_add(r.height) > bh {
                             inner.stats.errors += 1;
@@ -552,7 +611,9 @@ impl VirtioGpu {
                         .get_or_insert_with(|| {
                             Arc::new(Mutex::new(vec![
                                 0u8;
-                                (res.width as usize) * (res.height as usize) * 4
+                                (res.width as usize)
+                                    * (res.height as usize)
+                                    * 4
                             ]))
                         })
                         .clone();
@@ -660,7 +721,8 @@ impl VirtioGpu {
                         .blob_offset
                         .saturating_add((flush_rect.y as usize) * src_stride)
                         .saturating_add((flush_rect.x as usize) * 4);
-                    let copied = transfer_2d(res, flush_rect, start_off, memory, &mut inner.row_tmp);
+                    let copied =
+                        transfer_2d(res, flush_rect, start_off, memory, &mut inner.row_tmp);
                     inner.stats.transfer_bytes += copied as u64;
                 }
                 if inner
@@ -709,11 +771,7 @@ impl VirtioDeviceModel for VirtioGpu {
     fn features(&self) -> u64 {
         VIRTIO_GPU_F_EDID
             | VIRTIO_GPU_F_RESOURCE_BLOB
-            | self
-                .backend
-                .as_ref()
-                .map(|b| b.features())
-                .unwrap_or(0)
+            | self.backend.as_ref().map(|b| b.features()).unwrap_or(0)
     }
 
     fn queue_sizes(&self) -> &'static [u16] {
@@ -732,10 +790,41 @@ impl VirtioDeviceModel for VirtioGpu {
     }
 
     fn config_write(&self, offset: usize, data: &[u8]) {
-        if offset == 4 && data.len() >= 4 {
-            let clear = read_u32(data, 0);
-            self.inner.lock().unwrap().events_read &= !clear;
+        if offset != 4 || data.len() < 4 || read_u32(data, 0) & EVENT_DISPLAY == 0 {
+            return;
         }
+        let mut inner = self.inner.lock().unwrap();
+        inner.events_read &= !EVENT_DISPLAY;
+        match inner.connector {
+            Connector::UnplugRequested => {
+                // The driver cleared an earlier event before it read the disconnect.
+                inner.events_read |= EVENT_DISPLAY;
+            }
+            Connector::UnplugReported if inner.scanout.is_none() => inner.reconnect(),
+            Connector::UnplugReported => {
+                let id = inner.replug_id;
+                inner.connector = Connector::WaitingForRelease(id);
+                drop(inner);
+                // A raw KMS client may keep its scanout even after hot-unplug.
+                let weak = self.weak.clone();
+                if std::thread::Builder::new()
+                    .name("unkernel-gpu-replug".into())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        if let Some(gpu) = weak.upgrade() {
+                            gpu.reconnect_if_still_waiting(id);
+                        }
+                    })
+                    .is_err()
+                {
+                    self.reconnect_if_still_waiting(id);
+                }
+                return;
+            }
+            _ => return,
+        }
+        drop(inner);
+        self.notify_config();
     }
 
     fn reset(&self) {
@@ -744,6 +833,8 @@ impl VirtioDeviceModel for VirtioGpu {
             inner.resources.clear();
             inner.scanout = None;
             inner.events_read = 0;
+            inner.connector = Connector::Connected;
+            inner.told_size = None;
         }
         self.display.set_virtio_scanout(None);
         if let Some(backend) = &self.backend {
@@ -762,17 +853,19 @@ impl VirtioDeviceModel for VirtioGpu {
         }
 
         while let Some(chain) = q.pop()? {
-            let mut resp = {
+            let (mut resp, reconnect) = {
                 let mut inner = self.inner.lock().unwrap();
                 inner.stats.commands += 1;
                 let mut req = std::mem::take(&mut inner.req_buf);
                 q.read_into(&chain, &mut req);
+                let waiting = matches!(inner.connector, Connector::WaitingForRelease(_));
                 let mut out = self.handle_command(&mut inner, &req, q.memory());
                 // Mirror fence fields from request header to response header per Virtio-GPU spec.
                 if out.len() >= HDR_LEN && req.len() >= HDR_LEN {
                     let flags = read_u32(&req, 4);
                     if (flags & FLAG_FENCE) != 0 {
-                        let out_flags = read_u32(&out, 4) | (flags & (FLAG_FENCE | FLAG_INFO_RING_IDX));
+                        let out_flags =
+                            read_u32(&out, 4) | (flags & (FLAG_FENCE | FLAG_INFO_RING_IDX));
                         write_u32(&mut out, 4, out_flags);
                         out[8..16].copy_from_slice(&req[8..16]); // fence_id
                         out[16..20].copy_from_slice(&req[16..20]); // ctx_id
@@ -780,11 +873,15 @@ impl VirtioDeviceModel for VirtioGpu {
                     }
                 }
                 inner.req_buf = req;
-                out
+                let reconnect = waiting && inner.connector == Connector::Connected;
+                (out, reconnect)
             };
             let written = q.write(&chain, &resp);
             resp.clear();
             q.push(&chain, written);
+            if reconnect {
+                self.notify_config();
+            }
         }
         Ok(())
     }
@@ -793,10 +890,10 @@ impl VirtioDeviceModel for VirtioGpu {
 /// Byte offsets `(B, G, R)` inside a 4-byte pixel for each supported `virtio_gpu_formats` value.
 fn format_channel_order(format: u32) -> Option<[usize; 3]> {
     match format {
-        1 | 2 => Some([0, 1, 2]),     // B8G8R8A8 / B8G8R8X8 (already XRGB8888 little-endian)
-        3 | 4 => Some([3, 2, 1]),     // A8R8G8B8 / X8R8G8B8
-        67 | 134 => Some([2, 1, 0]),  // R8G8B8A8 / R8G8B8X8
-        68 | 121 => Some([1, 2, 3]),  // X8B8G8R8 / A8B8G8R8
+        1 | 2 => Some([0, 1, 2]), // B8G8R8A8 / B8G8R8X8 (already XRGB8888 little-endian)
+        3 | 4 => Some([3, 2, 1]), // A8R8G8B8 / X8R8G8B8
+        67 | 134 => Some([2, 1, 0]), // R8G8B8A8 / R8G8B8X8
+        68 | 121 => Some([1, 2, 3]), // X8B8G8R8 / A8B8G8R8
         _ => None,
     }
 }
@@ -838,10 +935,8 @@ fn transfer_2d(
         } else {
             gather_backing(res, data, src_off, &mut row_tmp[..row_bytes]);
             let dst_slice = &mut host[dst_off..dst_off + row_bytes];
-            for (src_px, dst_px) in row_tmp[..row_bytes]
-                .chunks_exact(4)
-                .zip(dst_slice.chunks_exact_mut(4))
-            {
+            let (src_pixels, _) = row_tmp[..row_bytes].as_chunks::<4>();
+            for (src_px, dst_px) in src_pixels.iter().zip(dst_slice.as_chunks_mut::<4>().0) {
                 dst_px[0] = src_px[order[0]];
                 dst_px[1] = src_px[order[1]];
                 dst_px[2] = src_px[order[2]];
@@ -1020,6 +1115,88 @@ pub fn make_edid(s: DisplaySize) -> [u8; 128] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wasmtime::{Config, Engine, MemoryType};
+
+    #[test]
+    fn active_scanout_resize_reconnects_with_the_latest_preferred_mode() {
+        let mut cfg = Config::new();
+        cfg.wasm_threads(true).shared_memory(true);
+        let memory =
+            SharedMemory::new(&Engine::new(&cfg).unwrap(), MemoryType::shared(1, 1)).unwrap();
+        let initial = DisplaySize {
+            width: 800,
+            height: 600,
+            dpi: Some(96),
+        };
+        let latest = DisplaySize {
+            width: 1280,
+            height: 720,
+            ..initial
+        };
+        // The KMS client may release the old buffer on either side of the driver's event ack.
+        for release_first in [false, true] {
+            let display = DisplayHost::new(true, initial);
+            let gpu = VirtioGpu::new(display.clone(), None);
+            let command = |opcode, body: &[u32]| {
+                let mut req = make_resp(opcode, HDR_LEN);
+                for word in body {
+                    req.extend_from_slice(&word.to_le_bytes());
+                }
+                gpu.handle_command(&mut gpu.inner.lock().unwrap(), &req, &memory)
+            };
+            let mode = || {
+                let info = command(CMD_GET_DISPLAY_INFO, &[]);
+                assert_eq!(read_u32(&info, 0), RESP_OK_DISPLAY_INFO);
+                (
+                    read_u32(&info, HDR_LEN + 8),
+                    read_u32(&info, HDR_LEN + 12),
+                    read_u32(&info, HDR_LEN + 16),
+                )
+            };
+            let clear_event = || gpu.config_write(4, &EVENT_DISPLAY.to_le_bytes());
+            let release = || {
+                assert_eq!(
+                    read_u32(&command(CMD_SET_SCANOUT, &[0; 6]), 0),
+                    RESP_OK_NODATA
+                );
+            };
+
+            assert_eq!(mode(), (800, 600, 1));
+            assert_eq!(
+                read_u32(&command(CMD_RESOURCE_CREATE_2D, &[1, 2, 800, 600]), 0),
+                RESP_OK_NODATA
+            );
+            assert_eq!(
+                read_u32(&command(CMD_SET_SCANOUT, &[0, 0, 800, 600, 0, 1]), 0),
+                RESP_OK_NODATA
+            );
+            display.set_wanted_size(DisplaySize::default());
+            assert!(gpu.display_changed(false));
+            clear_event(); // An early ack must not lose the disconnect.
+            assert_eq!(read_u32(&gpu.config(), 0), EVENT_DISPLAY);
+            assert_eq!(mode(), (0, 0, 0));
+            assert_eq!(read_u32(&command(CMD_GET_EDID, &[0, 0]), HDR_LEN), 0);
+
+            display.set_wanted_size(latest);
+            assert!(!gpu.display_changed(false));
+            if release_first {
+                release();
+                assert_eq!(mode(), (0, 0, 0));
+                clear_event();
+            } else {
+                clear_event();
+                assert_eq!(read_u32(&gpu.config(), 0), 0);
+                release();
+            }
+            assert_eq!(read_u32(&gpu.config(), 0), EVENT_DISPLAY);
+            assert_eq!(mode(), (1280, 720, 1));
+            let edid = command(CMD_GET_EDID, &[0, 0]);
+            assert_eq!(&edid[HDR_LEN + 8..HDR_LEN + 8 + 128], &make_edid(latest));
+            clear_event();
+            assert_eq!(read_u32(&gpu.config(), 0), 0);
+            assert!(!gpu.display_changed(false));
+        }
+    }
 
     #[test]
     fn edid_checksum_and_dimensions_are_valid() {

@@ -10,7 +10,7 @@
 
 use crate::host::{shared_mem_read, shared_mem_write};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use wasmtime::{Result, SharedMemory, bail, format_err};
@@ -32,6 +32,7 @@ const FLAG_GUEST: u32 = 2;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
 const MAX_SHM_PAGES: usize = 262_144; // 1 GiB cap per export
+const MAX_SHM_EXPORTS: usize = 4096; // KWSHM_MAX_EXPORTS in the guest driver
 
 /// Metadata describing an active pinned guest `shmem` export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,83 @@ struct ShmRun {
 struct ExportRec {
     info: ShmInfo,
     runs: Vec<ShmRun>,
+}
+
+fn valid_mapping(
+    info: ShmInfo,
+    mut pages: impl ExactSizeIterator<Item = u32>,
+    memory_bytes: usize,
+) -> bool {
+    pages.len() == info.pages as usize
+        && pages.len() <= MAX_SHM_PAGES
+        && info.size.div_ceil(SHM_PAGE_SIZE as u64) == info.pages as u64
+        && pages.all(|addr| {
+            (addr as usize).is_multiple_of(SHM_PAGE_SIZE)
+                && (addr as usize)
+                    .checked_add(SHM_PAGE_SIZE)
+                    .is_some_and(|end| end <= memory_bytes)
+        })
+}
+
+impl ExportRec {
+    fn from_pages(info: ShmInfo, pages: impl Iterator<Item = u32>) -> Self {
+        let mut runs: Vec<ShmRun> = Vec::new();
+        for (idx, addr) in pages.enumerate() {
+            let mem_addr = addr as usize;
+            if let Some(last) = runs.last_mut()
+                && last.mem_addr + last.len == mem_addr
+            {
+                last.len += SHM_PAGE_SIZE;
+            } else {
+                runs.push(ShmRun {
+                    file_off: (idx * SHM_PAGE_SIZE) as u64,
+                    mem_addr,
+                    len: SHM_PAGE_SIZE,
+                });
+            }
+        }
+        Self { info, runs }
+    }
+
+    fn page_addresses(&self) -> Vec<u32> {
+        self.runs
+            .iter()
+            .flat_map(|run| {
+                (run.mem_addr..run.mem_addr + run.len)
+                    .step_by(SHM_PAGE_SIZE)
+                    .map(|addr| addr as u32)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct ShmSnapshot {
+    probed: bool,
+    next_tag: u32,
+    // Guest linear addresses refer to the pinned pages in this checkpoint.
+    exports: Vec<(ShmInfo, Vec<u32>)>,
+}
+
+impl ShmSnapshot {
+    pub(crate) fn validate(&self, memory_bytes: usize) -> Result<()> {
+        if self.next_tag == 0 || self.exports.len() > MAX_SHM_EXPORTS {
+            bail!("invalid RAM snapshot kwshm export table");
+        }
+        let mut ids = HashSet::new();
+        // The guest driver accounts every pin, including aliases, against half of guest RAM.
+        let mut pages_left = memory_bytes / SHM_PAGE_SIZE / 2;
+        for (info, pages) in &self.exports {
+            if pages.len() > pages_left
+                || !ids.insert(info.id)
+                || !valid_mapping(*info, pages.iter().copied(), memory_bytes)
+            {
+                bail!("invalid RAM snapshot kwshm export {}", info.id);
+            }
+            pages_left -= pages.len();
+        }
+        Ok(())
+    }
 }
 
 struct ShmInner {
@@ -109,6 +187,45 @@ impl ShmHost {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Keep host writes to pinned pages out of the guest RAM copy while the kernel is parked.
+    pub(crate) fn with_snapshot<T>(
+        &self,
+        capture: impl FnOnce(Option<ShmSnapshot>) -> T,
+    ) -> Result<T> {
+        if !self.enabled {
+            return Ok(capture(None));
+        }
+        let inner = self.inner.lock().unwrap();
+        if !inner.pending.is_empty() || !inner.queue.is_empty() {
+            bail!("kwshm request in progress at RAM checkpoint");
+        }
+        let mut exports: Vec<_> = inner
+            .exports
+            .values()
+            .map(|rec| (rec.info, rec.page_addresses()))
+            .collect();
+        exports.sort_unstable_by_key(|(info, _)| info.id);
+        let result = capture(Some(ShmSnapshot {
+            probed: inner.stats.probed,
+            next_tag: inner.next_tag,
+            exports,
+        }));
+        drop(inner);
+        Ok(result)
+    }
+
+    pub(crate) fn restore_exports(&self, saved: &ShmSnapshot) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.exports = saved
+            .exports
+            .iter()
+            .map(|(info, pages)| (info.id, ExportRec::from_pages(*info, pages.iter().copied())))
+            .collect();
+        inner.stats.exports = inner.exports.len() as u64;
+        inner.stats.probed = saved.probed;
+        inner.next_tag = saved.next_tag;
     }
 
     pub fn stats(&self) -> ShmStats {
@@ -178,42 +295,22 @@ impl ShmHost {
         let id = id as u32;
         let flags = flags as u32;
         let generation = generation as u32;
-        let size = size.max(0) as u64;
-        let npages = (npages.max(0) as usize).min(MAX_SHM_PAGES);
-
+        let (Ok(size), Ok(npages), Ok(paddr)) = (
+            u64::try_from(size),
+            usize::try_from(npages),
+            usize::try_from(pages_ptr),
+        ) else {
+            return;
+        };
         let data = self.memory.data();
-        let mem_len = data.len();
-        let mut runs: Vec<ShmRun> = Vec::new();
-        if npages > 0
-            && let Ok(paddr) = usize::try_from(pages_ptr)
-            && paddr
+        if !self.enabled
+            || npages > MAX_SHM_PAGES
+            || paddr
                 .checked_add(npages * 4)
-                .is_some_and(|end| end <= mem_len)
+                .is_none_or(|end| end > data.len())
         {
-            let mut raw = vec![0u8; npages * 4];
-            shared_mem_read(data, paddr, &mut raw);
-            for (idx, chunk) in raw.chunks_exact(4).enumerate() {
-                let page_addr = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
-                if page_addr
-                    .checked_add(SHM_PAGE_SIZE)
-                    .is_none_or(|end| end > mem_len)
-                {
-                    return;
-                }
-                if let Some(last) = runs.last_mut()
-                    && last.mem_addr + last.len == page_addr
-                {
-                    last.len += SHM_PAGE_SIZE;
-                } else {
-                    runs.push(ShmRun {
-                        file_off: (idx as u64) * (SHM_PAGE_SIZE as u64),
-                        mem_addr: page_addr,
-                        len: SHM_PAGE_SIZE,
-                    });
-                }
-            }
+            return;
         }
-
         let info = ShmInfo {
             id,
             size,
@@ -222,12 +319,15 @@ impl ShmHost {
             writable: (flags & FLAG_WRITABLE) != 0,
             guest: (flags & FLAG_GUEST) != 0,
         };
+        let mut raw = vec![[0u8; 4]; npages];
+        shared_mem_read(data, paddr, raw.as_flattened_mut());
+        let pages = raw.iter().copied().map(u32::from_le_bytes);
+        if !valid_mapping(info, pages.clone(), data.len()) {
+            return;
+        }
+        let rec = ExportRec::from_pages(info, pages);
         let mut inner = self.inner.lock().unwrap();
-        if inner
-            .exports
-            .insert(id, ExportRec { info, runs })
-            .is_none()
-        {
+        if inner.exports.insert(id, rec).is_none() {
             inner.stats.exports += 1;
         }
         inner.stats.attaches += 1;
@@ -442,7 +542,14 @@ mod tests {
             raw.extend_from_slice(&p.to_le_bytes());
         }
         shared_mem_write(mem.data(), 0x1000, &raw);
-        shm.driver_attach(7, FLAG_WRITABLE as i32, 1, (3 * SHM_PAGE_SIZE) as i64, 0x1000, 3);
+        shm.driver_attach(
+            7,
+            FLAG_WRITABLE as i32,
+            1,
+            (3 * SHM_PAGE_SIZE) as i64,
+            0x1000,
+            3,
+        );
 
         // Write spanning across page 1 -> page 2 boundary (0x3ff0 -> 0x5010).
         let payload: Vec<u8> = (0u8..64).collect();
@@ -450,6 +557,19 @@ mod tests {
         let mut got = vec![0u8; 64];
         shm.read(7, 8192 - 16, &mut got).unwrap();
         assert_eq!(got, payload);
+        let mut saved = shm.with_snapshot(|s| s.unwrap()).unwrap();
+        saved.validate(mem.data_size()).unwrap();
+        let restored_memory = SharedMemory::new(&engine, MemoryType::shared(2, 2)).unwrap();
+        let restored = ShmHost::new(true, restored_memory.clone(), Arc::new(|| {}));
+        restored.restore_exports(&saved);
+        restored.write(7, 8192 - 16, &[9; 64]).unwrap();
+        let mut tail = [0; 48];
+        shared_mem_read(restored_memory.data(), 0x5000, &mut tail);
+        assert_eq!(tail, [9; 48]);
+        shm.read(7, 8192 - 16, &mut got).unwrap();
+        assert_eq!(got, payload);
+        saved.exports[0].1[2] = mem.data_size() as u32;
+        assert!(saved.validate(mem.data_size()).is_err());
         shm.driver_detach(7);
         assert!(shm.info(7).is_none());
     }

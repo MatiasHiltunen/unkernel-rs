@@ -786,58 +786,57 @@ impl CowLayer {
             }
         }
 
-        let apply_cow_entry = |by_name: &mut BTreeMap<String, DirCacheEntry>,
-                               k: &str,
-                               entry: &CowEntry| {
-            if k.is_empty() || parent_key(k) != dir_key {
-                return;
-            }
-            let name = k.rsplit('/').next().unwrap_or(k).to_string();
-            match entry {
-                CowEntry::Whiteout => {
-                    by_name.remove(&name);
+        let apply_cow_entry =
+            |by_name: &mut BTreeMap<String, DirCacheEntry>, k: &str, entry: &CowEntry| {
+                if k.is_empty() || parent_key(k) != dir_key {
+                    return;
                 }
-                CowEntry::File { .. } => {
-                    let child_rel = dir_rel.join(&name);
-                    by_name.insert(
-                        name.clone(),
-                        DirCacheEntry {
-                            ino: self.ino_for(&child_rel),
-                            rel_path: child_rel,
-                            name,
-                            qtype: QTFILE,
-                            dtype: DT_REG,
-                        },
-                    );
+                let name = k.rsplit('/').next().unwrap_or(k).to_string();
+                match entry {
+                    CowEntry::Whiteout => {
+                        by_name.remove(&name);
+                    }
+                    CowEntry::File { .. } => {
+                        let child_rel = dir_rel.join(&name);
+                        by_name.insert(
+                            name.clone(),
+                            DirCacheEntry {
+                                ino: self.ino_for(&child_rel),
+                                rel_path: child_rel,
+                                name,
+                                qtype: QTFILE,
+                                dtype: DT_REG,
+                            },
+                        );
+                    }
+                    CowEntry::Dir { .. } => {
+                        let child_rel = dir_rel.join(&name);
+                        by_name.insert(
+                            name.clone(),
+                            DirCacheEntry {
+                                ino: self.ino_for(&child_rel),
+                                rel_path: child_rel,
+                                name,
+                                qtype: QTDIR,
+                                dtype: DT_DIR,
+                            },
+                        );
+                    }
+                    CowEntry::Symlink { .. } => {
+                        let child_rel = dir_rel.join(&name);
+                        by_name.insert(
+                            name.clone(),
+                            DirCacheEntry {
+                                ino: self.ino_for(&child_rel),
+                                rel_path: child_rel,
+                                name,
+                                qtype: QTSYMLINK,
+                                dtype: DT_LNK,
+                            },
+                        );
+                    }
                 }
-                CowEntry::Dir { .. } => {
-                    let child_rel = dir_rel.join(&name);
-                    by_name.insert(
-                        name.clone(),
-                        DirCacheEntry {
-                            ino: self.ino_for(&child_rel),
-                            rel_path: child_rel,
-                            name,
-                            qtype: QTDIR,
-                            dtype: DT_DIR,
-                        },
-                    );
-                }
-                CowEntry::Symlink { .. } => {
-                    let child_rel = dir_rel.join(&name);
-                    by_name.insert(
-                        name.clone(),
-                        DirCacheEntry {
-                            ino: self.ino_for(&child_rel),
-                            rel_path: child_rel,
-                            name,
-                            qtype: QTSYMLINK,
-                            dtype: DT_LNK,
-                        },
-                    );
-                }
-            }
-        };
+            };
 
         if dir_key.is_empty() {
             for (k, entry) in &self.entries {

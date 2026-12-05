@@ -72,9 +72,8 @@ impl GlobalJitCache {
             ages.select_nth_unstable_by_key(target_evict - 1, |&(ts, _)| ts);
             for &(_, k) in &ages[..target_evict] {
                 if let Some(evicted) = self.entries.remove(&k) {
-                    self.total_native_bytes = self
-                        .total_native_bytes
-                        .saturating_sub(evicted.native_bytes);
+                    self.total_native_bytes =
+                        self.total_native_bytes.saturating_sub(evicted.native_bytes);
                 }
             }
         }
@@ -389,17 +388,19 @@ impl SharedJitState {
             // Content-addressed process-wide JIT Module cache (always charging per-VM JitBudget).
             let digest = sha256_digest(&SHA256, wasm_bytes);
             let cache_key: [u8; 32] = digest.as_ref().try_into().unwrap();
-            let (module, bytes) = if let Some(hit) = global_jit_cache().lock().unwrap().get(&cache_key, engine) {
-                hit
-            } else {
-                let compiled = Module::new(engine, wasm_bytes)?;
-                let native_bytes = module_native_bytes(&compiled);
-                global_jit_cache()
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key, compiled.clone(), native_bytes);
-                (compiled, native_bytes)
-            };
+            let (module, bytes) =
+                if let Some(hit) = global_jit_cache().lock().unwrap().get(&cache_key, engine) {
+                    hit
+                } else {
+                    let compiled = Module::new(engine, wasm_bytes)?;
+                    let native_bytes = module_native_bytes(&compiled);
+                    global_jit_cache().lock().unwrap().insert(
+                        cache_key,
+                        compiled.clone(),
+                        native_bytes,
+                    );
+                    (compiled, native_bytes)
+                };
             {
                 let mut budget = self.budget.lock().unwrap();
                 if bytes > (128 << 20) - budget.native_bytes || !budget.instance() {

@@ -28,9 +28,11 @@ impl InlineComm {
         // SAFETY: constructed only from validated ASCII bytes 0x20..=0x7e.
         std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
     }
+}
 
-    fn to_string(&self) -> String {
-        self.as_str().to_owned()
+impl std::fmt::Display for InlineComm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 

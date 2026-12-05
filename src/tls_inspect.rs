@@ -288,7 +288,12 @@ struct TrafficKey {
 }
 
 impl TrafficKey {
-    fn from_raw_key(cipher: CipherKind, is_tls13: bool, key_bytes: &[u8], iv: [u8; 12]) -> Option<Self> {
+    fn from_raw_key(
+        cipher: CipherKind,
+        is_tls13: bool,
+        key_bytes: &[u8],
+        iv: [u8; 12],
+    ) -> Option<Self> {
         let unbound = UnboundKey::new(cipher.aead_alg(), key_bytes).ok()?;
         Some(Self {
             cipher,
@@ -1043,7 +1048,9 @@ impl VmiTlsInspector {
             let schedules = scan_aes_key_schedules(&mem, key_len);
             let iv_len = if sinfo.is_tls13 { 12 } else { 4 };
             for (k_off, key_bytes) in schedules {
-                let Some(base_tk) = TrafficKey::from_raw_key(cipher, sinfo.is_tls13, &key_bytes, [0u8; 12]) else {
+                let Some(base_tk) =
+                    TrafficKey::from_raw_key(cipher, sinfo.is_tls13, &key_bytes, [0u8; 12])
+                else {
                     continue;
                 };
                 let win_start = k_off.saturating_sub(1024) & !3;
@@ -1379,12 +1386,11 @@ fn scan_high_entropy_tls13_secret(
                     let mut scratch = Vec::with_capacity(2048);
                     while pos <= end {
                         iter_count = iter_count.wrapping_add(1);
-                        if (iter_count & 1023) == 1 {
-                            if found_ref.load(Ordering::Relaxed)
-                                || ((iter_count & 4095) == 1 && Instant::now() >= deadline)
-                            {
-                                return;
-                            }
+                        if (iter_count & 1023) == 1
+                            && (found_ref.load(Ordering::Relaxed)
+                                || ((iter_count & 4095) == 1 && Instant::now() >= deadline))
+                        {
+                            return;
                         }
                         let cand = &mem[pos..pos + sec_len];
                         if is_high_entropy_secret(cand) {

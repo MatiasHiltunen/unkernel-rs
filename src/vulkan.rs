@@ -204,8 +204,8 @@ impl VulkanDevice {
             bail!("no Vulkan physical device with graphics+compute queue found");
         };
 
-        let exts = unsafe { instance.enumerate_device_extension_properties(physical) }
-            .unwrap_or_default();
+        let exts =
+            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
         let has_ext = |target: &CStr| {
             exts.iter().any(|e| {
                 let raw = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) };
@@ -456,9 +456,7 @@ impl VulkanDevice {
         let rec_res = f(&self.device, cmd, &mut exec);
         unsafe {
             let end_res = self.device.end_command_buffer(cmd);
-            if let Err(e) = rec_res {
-                return Err(e);
-            }
+            rec_res?;
             end_res.map_err(|e| format_err!("vkEndCommandBuffer: {e}"))?;
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
@@ -472,7 +470,12 @@ impl VulkanDevice {
         Ok(())
     }
 
-    fn query_hello_formats(&self) -> (serde_json::Map<String, Value>, serde_json::Map<String, Value>) {
+    fn query_hello_formats(
+        &self,
+    ) -> (
+        serde_json::Map<String, Value>,
+        serde_json::Map<String, Value>,
+    ) {
         // Standard Vulkan formats checked against the real host physical device.
         const FORMATS: &[vk::Format] = &[
             vk::Format::R8_UNORM,
@@ -550,7 +553,10 @@ impl VulkanDevice {
         let mut img_formats = serde_json::Map::new();
         let mut texel_formats = serde_json::Map::new();
         for &fmt in FORMATS {
-            let fp = unsafe { self.instance.get_physical_device_format_properties(self.physical, fmt) };
+            let fp = unsafe {
+                self.instance
+                    .get_physical_device_format_properties(self.physical, fmt)
+            };
             let opt = fp.optimal_tiling_features;
             let buf = fp.buffer_features;
             let mut caps: u32 = 0;
@@ -765,7 +771,9 @@ impl VulkanSession {
             "vkCreateImageView" => self
                 .op_create_image_view(msg)
                 .map(|()| (json!({}), Vec::new())),
-            "vkCreateSampler" => self.op_create_sampler(msg).map(|()| (json!({}), Vec::new())),
+            "vkCreateSampler" => self
+                .op_create_sampler(msg)
+                .map(|()| (json!({}), Vec::new())),
             "vkCreateShaderModule" => self
                 .op_create_shader_module(msg, binary)
                 .map(|()| (json!({}), Vec::new())),
@@ -800,16 +808,16 @@ impl VulkanSession {
                 .op_reset_query_pool(msg)
                 .map(|()| (json!({}), Vec::new())),
             "getQueryPoolResults" => self.op_get_query_pool_results(msg),
-            "vkQueueSubmit" => self
-                .op_queue_submit(msg)
-                .map(|()| (json!({}), Vec::new())),
+            "vkQueueSubmit" => self.op_queue_submit(msg).map(|()| (json!({}), Vec::new())),
             "present" => self.op_present(msg),
             "sync" => self.op_sync().map(|()| (json!({}), Vec::new())),
             "destroy" => {
                 self.op_destroy(msg);
                 Ok((json!({}), Vec::new()))
             }
-            "exportImages" => Err(format_err!("external Wayland export not enabled on native host")),
+            "exportImages" => Err(format_err!(
+                "external Wayland export not enabled on native host"
+            )),
             other => Err(format_err!("unsupported kwvk op {other:?}")),
         };
 
@@ -1108,7 +1116,11 @@ impl VulkanSession {
                 })?;
                 let exec = self.dev.exec.lock().unwrap();
                 unsafe {
-                    std::ptr::copy_nonoverlapping(exec.staging_ptr, out.as_mut_ptr(), size as usize);
+                    std::ptr::copy_nonoverlapping(
+                        exec.staging_ptr,
+                        out.as_mut_ptr(),
+                        size as usize,
+                    );
                 }
             }
         }
@@ -1123,9 +1135,18 @@ impl VulkanSession {
         let format = vk::Format::from_raw(req_i32(msg, "format")?);
         let ext_obj = msg.get("extent");
         let extent = vk::Extent3D {
-            width: ext_obj.and_then(|e| opt_u32(e, "width")).unwrap_or(1).max(1),
-            height: ext_obj.and_then(|e| opt_u32(e, "height")).unwrap_or(1).max(1),
-            depth: ext_obj.and_then(|e| opt_u32(e, "depth")).unwrap_or(1).max(1),
+            width: ext_obj
+                .and_then(|e| opt_u32(e, "width"))
+                .unwrap_or(1)
+                .max(1),
+            height: ext_obj
+                .and_then(|e| opt_u32(e, "height"))
+                .unwrap_or(1)
+                .max(1),
+            depth: ext_obj
+                .and_then(|e| opt_u32(e, "depth"))
+                .unwrap_or(1)
+                .max(1),
         };
         let mip_levels = opt_u32(msg, "mipLevels").unwrap_or(1).max(1);
         let array_layers = opt_u32(msg, "arrayLayers").unwrap_or(1).max(1);
@@ -1213,13 +1234,8 @@ impl VulkanSession {
             .subresource_range(subresource_range);
         let view = unsafe { self.dev.device.create_image_view(&ci, None) }
             .map_err(|e| format_err!("vkCreateImageView({id}): {e}"))?;
-        self.image_views.insert(
-            id,
-            VkImageViewObj {
-                view,
-                image_id,
-            },
-        );
+        self.image_views
+            .insert(id, VkImageViewObj { view, image_id });
         Ok(())
     }
 
@@ -1267,8 +1283,11 @@ impl VulkanSession {
             bail!("invalid SPIR-V byte length {}", binary.len());
         }
         let words: Vec<u32> = binary
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect();
         let ci = vk::ShaderModuleCreateInfo::default().code(&words);
         let module = unsafe { self.dev.device.create_shader_module(&ci, None) }
@@ -1286,8 +1305,7 @@ impl VulkanSession {
         if let Some(arr) = field(msg, "bindings").and_then(|v| v.as_array()) {
             for b in arr {
                 let binding = opt_u32(b, "binding").unwrap_or(0);
-                let dtype =
-                    vk::DescriptorType::from_raw(opt_i32(b, "descriptorType").unwrap_or(0));
+                let dtype = vk::DescriptorType::from_raw(opt_i32(b, "descriptorType").unwrap_or(0));
                 let count = opt_u32(b, "descriptorCount").unwrap_or(1);
                 let stage_flags =
                     vk::ShaderStageFlags::from_raw(opt_u32(b, "stageFlags").unwrap_or(0x7fff_ffff));
@@ -1654,7 +1672,10 @@ impl VulkanSession {
             .topology(vk::PrimitiveTopology::from_raw(
                 ia.and_then(|x| opt_i32(x, "topology")).unwrap_or(3),
             ))
-            .primitive_restart_enable(ia.map(|x| opt_bool(x, "primitiveRestartEnable")).unwrap_or(false));
+            .primitive_restart_enable(
+                ia.map(|x| opt_bool(x, "primitiveRestartEnable"))
+                    .unwrap_or(false),
+            );
 
         // Viewport & scissor
         let mut viewports = Vec::new();
@@ -1714,7 +1735,11 @@ impl VulkanSession {
                 rs.and_then(|x| opt_f32(x, "depthBiasSlopeFactor"))
                     .unwrap_or(0.0),
             )
-            .line_width(rs.and_then(|x| opt_f32(x, "lineWidth")).unwrap_or(1.0).max(1.0));
+            .line_width(
+                rs.and_then(|x| opt_f32(x, "lineWidth"))
+                    .unwrap_or(1.0)
+                    .max(1.0),
+            );
 
         // Multisample
         let ms = field(msg, "multisampleState");
@@ -1728,7 +1753,10 @@ impl VulkanSession {
                 ms.map(|x| opt_bool(x, "sampleShadingEnable"))
                     .unwrap_or(false),
             )
-            .min_sample_shading(ms.and_then(|x| opt_f32(x, "minSampleShading")).unwrap_or(1.0))
+            .min_sample_shading(
+                ms.and_then(|x| opt_f32(x, "minSampleShading"))
+                    .unwrap_or(1.0),
+            )
             .alpha_to_coverage_enable(
                 ms.map(|x| opt_bool(x, "alphaToCoverageEnable"))
                     .unwrap_or(false),
@@ -1747,7 +1775,10 @@ impl VulkanSession {
                 ds.map(|x| opt_bool(x, "depthBoundsTestEnable"))
                     .unwrap_or(false),
             )
-            .stencil_test_enable(ds.map(|x| opt_bool(x, "stencilTestEnable")).unwrap_or(false))
+            .stencil_test_enable(
+                ds.map(|x| opt_bool(x, "stencilTestEnable"))
+                    .unwrap_or(false),
+            )
             .front(parse_stencil_op(ds.and_then(|x| x.get("front"))))
             .back(parse_stencil_op(ds.and_then(|x| x.get("back"))))
             .min_depth_bounds(ds.and_then(|x| opt_f32(x, "minDepthBounds")).unwrap_or(0.0))
@@ -1835,7 +1866,8 @@ impl VulkanSession {
                 }
             }
             let view_mask = opt_u32(rend, "viewMask").unwrap_or(0);
-            let depth_fmt = vk::Format::from_raw(opt_i32(rend, "depthAttachmentFormat").unwrap_or(0));
+            let depth_fmt =
+                vk::Format::from_raw(opt_i32(rend, "depthAttachmentFormat").unwrap_or(0));
             let stencil_fmt =
                 vk::Format::from_raw(opt_i32(rend, "stencilAttachmentFormat").unwrap_or(0));
             dyn_rendering_ci = Some(
@@ -1996,8 +2028,7 @@ impl VulkanSession {
                     .ok_or_else(|| format_err!("unknown descriptorSet {dst_id}"))?;
                 let dst_binding = opt_u32(w, "dstBinding").unwrap_or(0);
                 let dst_array_element = opt_u32(w, "dstArrayElement").unwrap_or(0);
-                let dtype =
-                    vk::DescriptorType::from_raw(opt_i32(w, "descriptorType").unwrap_or(0));
+                let dtype = vk::DescriptorType::from_raw(opt_i32(w, "descriptorType").unwrap_or(0));
 
                 let mut buffers = Vec::new();
                 if let Some(arr) = field(w, "bufferInfo").and_then(|v| v.as_array()) {
@@ -2323,16 +2354,13 @@ impl VulkanSession {
                     .framebuffers
                     .get(&fb_id)
                     .ok_or_else(|| format_err!("unknown framebuffer {fb_id}"))?;
-                let render_area = c
-                    .get("renderArea")
-                    .map(parse_rect2d)
-                    .unwrap_or(vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D {
-                            width: fb.width,
-                            height: fb.height,
-                        },
-                    });
+                let render_area = c.get("renderArea").map(parse_rect2d).unwrap_or(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: fb.width,
+                        height: fb.height,
+                    },
+                });
                 let clears: Vec<vk::ClearValue> = field(c, "clearValues")
                     .and_then(|v| v.as_array())
                     .map(|arr| arr.iter().map(parse_clear_value).collect())
@@ -2356,10 +2384,7 @@ impl VulkanSession {
                 if !self.dev.info.dynamic_rendering {
                     bail!("host Vulkan driver lacks dynamicRendering");
                 }
-                let area = c
-                    .get("renderArea")
-                    .map(parse_rect2d)
-                    .unwrap_or_default();
+                let area = c.get("renderArea").map(parse_rect2d).unwrap_or_default();
                 let layer_count = opt_u32(c, "layerCount").unwrap_or(1).max(1);
                 let view_mask = opt_u32(c, "viewMask").unwrap_or(0);
                 let mut color_atts = Vec::new();
@@ -2416,7 +2441,8 @@ impl VulkanSession {
                 unsafe { device.cmd_bind_pipeline(cmd, bp, pipe.pipeline) };
             }
             "vkCmdBindDescriptorSets" => {
-                let bp = vk::PipelineBindPoint::from_raw(opt_i32(c, "pipelineBindPoint").unwrap_or(0));
+                let bp =
+                    vk::PipelineBindPoint::from_raw(opt_i32(c, "pipelineBindPoint").unwrap_or(0));
                 let layout_id = req_u32(c, "layout")?;
                 let layout = *self
                     .pipeline_layouts
@@ -2436,11 +2462,16 @@ impl VulkanSession {
                 }
                 let dyn_offs: Vec<u32> = field(c, "dynamicOffsets")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_u64().map(|u| u as u32))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if !sets.is_empty() {
                     unsafe {
-                        device.cmd_bind_descriptor_sets(cmd, bp, layout, first_set, &sets, &dyn_offs);
+                        device
+                            .cmd_bind_descriptor_sets(cmd, bp, layout, first_set, &sets, &dyn_offs);
                     }
                 }
             }
@@ -2493,16 +2524,14 @@ impl VulkanSession {
                 let w = opt_f32(c, "lineWidth").unwrap_or(1.0);
                 unsafe { device.cmd_set_line_width(cmd, w) };
             }
-            "vkCmdSetDepthBias" => {
-                unsafe {
-                    device.cmd_set_depth_bias(
-                        cmd,
-                        opt_f32(c, "depthBiasConstantFactor").unwrap_or(0.0),
-                        opt_f32(c, "depthBiasClamp").unwrap_or(0.0),
-                        opt_f32(c, "depthBiasSlopeFactor").unwrap_or(0.0),
-                    );
-                }
-            }
+            "vkCmdSetDepthBias" => unsafe {
+                device.cmd_set_depth_bias(
+                    cmd,
+                    opt_f32(c, "depthBiasConstantFactor").unwrap_or(0.0),
+                    opt_f32(c, "depthBiasClamp").unwrap_or(0.0),
+                    opt_f32(c, "depthBiasSlopeFactor").unwrap_or(0.0),
+                );
+            },
             "vkCmdSetBlendConstants" => {
                 let arr = field(c, "blendConstants")
                     .and_then(|v| v.as_array())
@@ -2543,7 +2572,11 @@ impl VulkanSession {
                 let offset = opt_u32(c, "offset").unwrap_or(0);
                 let bytes: Vec<u8> = field(c, "values")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u8)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_u64().map(|u| u as u8))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if !bytes.is_empty() {
                     unsafe { device.cmd_push_constants(cmd, layout, stage_flags, offset, &bytes) };
@@ -2654,7 +2687,11 @@ impl VulkanSession {
                 let offset = opt_u64(c, "dstOffset").unwrap_or(0);
                 let data: Vec<u8> = field(c, "data")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u8)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_u64().map(|u| u as u8))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 if !data.is_empty() {
                     unsafe { device.cmd_update_buffer(cmd, dst, offset, &data) };
@@ -2848,10 +2885,16 @@ impl VulkanSession {
                     .get(&qp_id)
                     .ok_or_else(|| format_err!("unknown queryPool {qp_id}"))?;
                 let stage = vk::PipelineStageFlags::from_raw(
-                    opt_u32(c, "pipelineStage").unwrap_or(vk::PipelineStageFlags::ALL_COMMANDS.as_raw()),
+                    opt_u32(c, "pipelineStage")
+                        .unwrap_or(vk::PipelineStageFlags::ALL_COMMANDS.as_raw()),
                 );
                 unsafe {
-                    device.cmd_write_timestamp(cmd, stage, qp.pool, opt_u32(c, "query").unwrap_or(0));
+                    device.cmd_write_timestamp(
+                        cmd,
+                        stage,
+                        qp.pool,
+                        opt_u32(c, "query").unwrap_or(0),
+                    );
                 }
             }
             "vkCmdCopyQueryPoolResults" => {
@@ -3027,7 +3070,9 @@ impl VulkanSession {
                 } else if let Some(pl) = self.pipeline_layouts.remove(&id) {
                     self.dev.device.destroy_pipeline_layout(pl, None);
                 } else if let Some(sl) = self.set_layouts.remove(&id) {
-                    self.dev.device.destroy_descriptor_set_layout(sl.layout, None);
+                    self.dev
+                        .device
+                        .destroy_descriptor_set_layout(sl.layout, None);
                 } else if let Some(sm) = self.shaders.remove(&id) {
                     self.dev.device.destroy_shader_module(sm, None);
                 } else if let Some(smp) = self.samplers.remove(&id) {
@@ -3082,9 +3127,7 @@ impl VulkanSession {
             .shaders
             .get(&mod_id)
             .ok_or_else(|| format_err!("unknown shaderModule {mod_id}"))?;
-        let name = field(sv, "name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("main");
+        let name = field(sv, "name").and_then(|v| v.as_str()).unwrap_or("main");
         let entry = CString::new(name).unwrap_or_else(|_| CString::new("main").unwrap());
         let mut map_entries = Vec::new();
         let mut data = Vec::new();
@@ -3111,7 +3154,10 @@ impl VulkanSession {
         })
     }
 
-    fn parse_rendering_attachment(&self, a: &Value) -> Result<vk::RenderingAttachmentInfo<'static>> {
+    fn parse_rendering_attachment(
+        &self,
+        a: &Value,
+    ) -> Result<vk::RenderingAttachmentInfo<'static>> {
         let vid = opt_u32(a, "imageView").unwrap_or(0);
         let view = if vid == 0 {
             vk::ImageView::null()
@@ -3179,7 +3225,9 @@ impl Drop for VulkanSession {
                 self.dev.device.destroy_descriptor_pool(pool, None);
             }
             for (_, sl) in self.set_layouts.drain() {
-                self.dev.device.destroy_descriptor_set_layout(sl.layout, None);
+                self.dev
+                    .device
+                    .destroy_descriptor_set_layout(sl.layout, None);
             }
             for (_, sm) in self.shaders.drain() {
                 self.dev.device.destroy_shader_module(sm, None);
@@ -3624,14 +3672,18 @@ fn field<'a>(obj: &'a Value, name: &str) -> Option<&'a Value> {
     let mut chars = name.chars();
     let first = chars.next()?;
     let cap = format!("{}{}", first.to_ascii_uppercase(), chars.as_str());
-    if let Some(v) = obj.get(&format!("p{cap}")) {
+    if let Some(v) = obj.get(format!("p{cap}")) {
         return Some(v);
     }
-    obj.get(&format!("pp{cap}"))
+    obj.get(format!("pp{cap}"))
 }
 
 fn opt_u32(obj: &Value, name: &str) -> Option<u32> {
-    field(obj, name).and_then(|v| v.as_u64().map(|u| u as u32).or_else(|| v.as_i64().map(|i| i as u32)))
+    field(obj, name).and_then(|v| {
+        v.as_u64()
+            .map(|u| u as u32)
+            .or_else(|| v.as_i64().map(|i| i as u32))
+    })
 }
 
 fn req_u32(obj: &Value, name: &str) -> Result<u32> {
@@ -3660,10 +3712,7 @@ fn opt_f32(obj: &Value, name: &str) -> Option<f32> {
 
 fn opt_bool(obj: &Value, name: &str) -> bool {
     field(obj, name)
-        .map(|v| {
-            v.as_bool()
-                .unwrap_or_else(|| v.as_u64().unwrap_or(0) != 0)
-        })
+        .map(|v| v.as_bool().unwrap_or_else(|| v.as_u64().unwrap_or(0) != 0))
         .unwrap_or(false)
 }
 
@@ -4000,12 +4049,18 @@ mod tests {
         assert!(clr_reply.get("err").is_none(), "clear failed: {clr_reply}");
 
         let (pres_reply, pixels) = sess
-            .handle_message(&json!({"op": "present", "r": 5, "image": 20, "readback": 1}), &[])
+            .handle_message(
+                &json!({"op": "present", "r": 5, "image": 20, "readback": 1}),
+                &[],
+            )
             .expect("present reply");
-        assert!(pres_reply.get("err").is_none(), "present failed: {pres_reply}");
+        assert!(
+            pres_reply.get("err").is_none(),
+            "present failed: {pres_reply}"
+        );
         assert_eq!(pixels.len(), 4 * 4 * 4);
         assert_eq!(pixels[0], 255); // R
-        assert_eq!(pixels[1], 0);   // G
+        assert_eq!(pixels[1], 0); // G
         assert!((pixels[2] as i32 - 128).abs() <= 1); // B ~= 0.5
         assert_eq!(pixels[3], 255); // A
         assert_eq!(display.stats().vulkan_presents, 1);

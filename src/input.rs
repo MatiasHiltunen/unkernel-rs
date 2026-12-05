@@ -182,7 +182,8 @@ impl InputHost {
             if (closed & (1 << INPUT_KEYBOARD)) != 0 {
                 let down: Vec<u16> = inner.keys_down.drain().collect();
                 for code in down {
-                    queued_any |= push_frame(&mut inner, INPUT_KEYBOARD, &[(EV_KEY, code, 0)], true);
+                    queued_any |=
+                        push_frame(&mut inner, INPUT_KEYBOARD, &[(EV_KEY, code, 0)], true);
                 }
             }
             if (closed & (1 << INPUT_MOUSE)) != 0 {
@@ -224,7 +225,12 @@ impl InputHost {
                 } else {
                     2 // auto-repeat
                 };
-                push_frame(&mut inner, INPUT_KEYBOARD, &[(EV_KEY, linux_code, val)], false)
+                push_frame(
+                    &mut inner,
+                    INPUT_KEYBOARD,
+                    &[(EV_KEY, linux_code, val)],
+                    false,
+                )
             } else if inner.keys_down.remove(&linux_code) {
                 push_frame(&mut inner, INPUT_KEYBOARD, &[(EV_KEY, linux_code, 0)], true)
             } else {

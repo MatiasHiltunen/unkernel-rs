@@ -54,6 +54,50 @@ pub struct DisplayMode {
     pub format: u32,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct FramebufferAttachment {
+    addr: usize,
+    mode: DisplayMode,
+}
+
+impl FramebufferAttachment {
+    fn fits(self, memory_bytes: usize) -> bool {
+        let mode = self.mode;
+        (1..=MAX_FB_DIM).contains(&mode.width)
+            && (1..=MAX_FB_DIM).contains(&mode.height)
+            && mode.format == FOURCC_XRGB8888
+            && mode.stride >= mode.width * 4
+            && self.addr != 0
+            && self.addr.is_multiple_of(4)
+            && (mode.stride as usize)
+                .checked_mul(mode.height as usize)
+                .is_some_and(|len| {
+                    len <= MAX_FB_BYTES
+                        && self
+                            .addr
+                            .checked_add(len)
+                            .is_some_and(|end| end <= memory_bytes)
+                })
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct FramebufferSnapshot {
+    pub(crate) wanted: DisplaySize,
+    offered: Option<DisplaySize>,
+    attachment: Option<FramebufferAttachment>,
+    probed: bool,
+}
+
+impl FramebufferSnapshot {
+    pub(crate) fn validate(&self, memory_bytes: usize) -> wasmtime::Result<()> {
+        if self.attachment.is_some_and(|fb| !fb.fits(memory_bytes)) {
+            wasmtime::bail!("invalid RAM snapshot framebuffer mapping");
+        }
+        Ok(())
+    }
+}
+
 /// Which guest video source currently owns the display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplaySourceKind {
@@ -97,11 +141,9 @@ impl DisplayFrame {
             }
             _ => {
                 // XRGB8888 little-endian memory order: [B, G, R, X] -> [R, G, B, 255]
-                for (src, dst) in self.pixels.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-                    dst[0] = src[2];
-                    dst[1] = src[1];
-                    dst[2] = src[0];
-                    dst[3] = 0xff;
+                let (pixels, _) = self.pixels.as_chunks::<4>();
+                for (&[b, g, r, _], dst) in pixels.iter().zip(out.as_chunks_mut::<4>().0) {
+                    *dst = [r, g, b, 0xff];
                 }
             }
         }
@@ -116,17 +158,13 @@ impl DisplayFrame {
         out.extend_from_slice(header.as_bytes());
         match self.meta.format {
             FOURCC_ABGR8888 => {
-                for px in self.pixels.chunks_exact(4) {
-                    out.push(px[0]);
-                    out.push(px[1]);
-                    out.push(px[2]);
+                for &[r, g, b, _] in self.pixels.as_chunks::<4>().0 {
+                    out.extend_from_slice(&[r, g, b]);
                 }
             }
             _ => {
-                for px in self.pixels.chunks_exact(4) {
-                    out.push(px[2]);
-                    out.push(px[1]);
-                    out.push(px[0]);
+                for &[b, g, r, _] in self.pixels.as_chunks::<4>().0 {
+                    out.extend_from_slice(&[r, g, b]);
                 }
             }
         }
@@ -158,8 +196,7 @@ pub(crate) struct ExternalScanout {
 struct DisplayInner {
     wanted: DisplaySize,
     offered: Option<DisplaySize>,
-    fb_addr: usize,
-    fb_mode: Option<DisplayMode>,
+    framebuffer: Option<FramebufferAttachment>,
     scanout: Option<ExternalScanout>,
     vulkan_frame: Option<ExternalScanout>,
     stats: DisplayStats,
@@ -179,8 +216,7 @@ impl DisplayHost {
             inner: Mutex::new(DisplayInner {
                 wanted: size,
                 offered: None,
-                fb_addr: 0,
-                fb_mode: None,
+                framebuffer: None,
                 scanout: None,
                 vulkan_frame: None,
                 stats: DisplayStats::default(),
@@ -191,6 +227,30 @@ impl DisplayHost {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub(crate) fn framebuffer_snapshot(&self) -> Option<FramebufferSnapshot> {
+        self.enabled.then(|| {
+            let inner = self.inner.lock().unwrap();
+            FramebufferSnapshot {
+                wanted: inner.wanted,
+                offered: inner.offered,
+                attachment: inner.framebuffer,
+                probed: inner.stats.probed,
+            }
+        })
+    }
+
+    pub(crate) fn restore_framebuffer(&self, saved: FramebufferSnapshot) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.wanted = saved.wanted;
+        inner.offered = saved.offered;
+        inner.framebuffer = saved.attachment;
+        inner.stats.probed = saved.probed;
+        if saved.attachment.is_some() {
+            inner.stats.attaches += 1;
+            self.bump_generation();
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -226,8 +286,8 @@ impl DisplayHost {
             return Some((sc.mode, sc.kind));
         }
         inner
-            .fb_mode
-            .map(|m| (m, DisplaySourceKind::Framebuffer))
+            .framebuffer
+            .map(|fb| (fb.mode, DisplaySourceKind::Framebuffer))
     }
 
     pub fn stats(&self) -> DisplayStats {
@@ -263,10 +323,12 @@ impl DisplayHost {
         stride: u32,
         format: u32,
     ) -> i32 {
+        if !self.enabled {
+            return 0;
+        }
         let mut inner = self.inner.lock().unwrap();
         if pixels == 0 {
-            inner.fb_addr = 0;
-            inner.fb_mode = None;
+            inner.framebuffer = None;
             inner.stats.detaches += 1;
             drop(inner);
             self.bump_generation();
@@ -276,37 +338,17 @@ impl DisplayHost {
         let Ok(addr) = usize::try_from(pixels) else {
             return 0;
         };
-        let min_stride = match width.checked_mul(4) {
-            Some(v) if v > 0 => v,
-            _ => return 0,
-        };
-        let total = match (stride as usize).checked_mul(height as usize) {
-            Some(t) if t > 0 && t <= MAX_FB_BYTES => t,
-            _ => return 0,
-        };
-        let Some(end) = addr.checked_add(total) else {
-            return 0;
-        };
-        if format != FOURCC_XRGB8888
-            || width == 0
-            || height == 0
-            || width > MAX_FB_DIM
-            || height > MAX_FB_DIM
-            || stride < min_stride
-            || !addr.is_multiple_of(4)
-            || end > memory_bytes
-        {
-            return 0;
-        }
-
         let mode = DisplayMode {
             width,
             height,
             stride,
             format,
         };
-        inner.fb_addr = addr;
-        inner.fb_mode = Some(mode);
+        let fb = FramebufferAttachment { addr, mode };
+        if !fb.fits(memory_bytes) {
+            return 0;
+        }
+        inner.framebuffer = Some(fb);
         inner.stats.attaches += 1;
         let mm = physical_mm(inner.offered.unwrap_or(inner.wanted), mode);
         drop(inner);
@@ -337,13 +379,7 @@ impl DisplayHost {
     }
 
     /// Present a rendered frame from the native Vulkan (`kwvk`) host directly onto the display.
-    pub fn present_vulkan_frame(
-        &self,
-        width: u32,
-        height: u32,
-        format: u32,
-        pixels: Vec<u8>,
-    ) {
+    pub fn present_vulkan_frame(&self, width: u32, height: u32, format: u32, pixels: Vec<u8>) {
         let expected = (width as usize)
             .saturating_mul(height as usize)
             .saturating_mul(4);
@@ -383,7 +419,7 @@ impl DisplayHost {
     pub fn read_frame_into(&self, memory: &SharedMemory, dst: &mut Vec<u8>) -> Option<FrameMeta> {
         enum Source {
             External(ExternalScanout),
-            Fb { addr: usize, mode: DisplayMode },
+            Fb(FramebufferAttachment),
         }
 
         let src = {
@@ -392,15 +428,8 @@ impl DisplayHost {
                 Source::External(vk.clone())
             } else if let Some(sc) = &inner.scanout {
                 Source::External(sc.clone())
-            } else if let Some(mode) = inner.fb_mode
-                && inner.fb_addr != 0
-            {
-                Source::Fb {
-                    addr: inner.fb_addr,
-                    mode,
-                }
             } else {
-                return None;
+                Source::Fb(inner.framebuffer?)
             }
         };
 
@@ -438,7 +467,7 @@ impl DisplayHost {
                     generation,
                 })
             }
-            Source::Fb { addr, mode } => {
+            Source::Fb(FramebufferAttachment { addr, mode }) => {
                 let row_bytes = (mode.width as usize).checked_mul(4)?;
                 let out_len = row_bytes.checked_mul(mode.height as usize)?;
                 let stride = mode.stride as usize;
@@ -484,8 +513,8 @@ fn physical_mm(offered: DisplaySize, mode: DisplayMode) -> u32 {
     if mode.width == 0 || mode.height == 0 || offered.width == 0 || offered.height == 0 {
         return 0;
     }
-    let scale = (offered.width as f64 / mode.width as f64)
-        .min(offered.height as f64 / mode.height as f64);
+    let scale =
+        (offered.width as f64 / mode.width as f64).min(offered.height as f64 / mode.height as f64);
     let to_mm = |px: u32| -> u32 {
         ((px as f64 * scale * 25.4) / dpi as f64)
             .round()
