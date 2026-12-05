@@ -4,8 +4,10 @@
 
 pub mod cache;
 pub mod disk;
+pub mod display;
 pub mod fs9p;
 pub mod host;
+pub mod input;
 pub mod jit;
 mod kernel_wait;
 pub mod kwpatch;
@@ -19,16 +21,27 @@ pub mod sandbox;
 mod snapshot;
 pub mod switch;
 pub mod tls_inspect;
+#[cfg(feature = "ui")]
+pub mod ui;
+pub mod virtio;
+pub mod virtio_gpu;
 pub mod vmi;
 pub mod vsock;
+#[cfg(feature = "vulkan")]
+pub mod vulkan;
 
 pub use cache::{
     DEFAULT_ALPINE_SHA256, DEFAULT_BUNDLE_SHA256, DEFAULT_DEBIAN_SHA256, DEFAULT_SMP_SHA256,
     DEFAULT_UNKERNEL_VERSION, default_cache_dir,
 };
 pub use disk::DiskSnapshot;
+pub use display::{
+    DisplayFrame, DisplayHost, DisplayMode, DisplaySize, DisplaySourceKind, DisplayStats,
+    FOURCC_ABGR8888, FOURCC_XRGB8888, FrameMeta,
+};
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
 pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig, VmPool, VmSnapshot};
+pub use input::{InputHost, InputState, InputStats};
 pub use jit::JitStats;
 pub use kwtty::{ExecOptions, ExecResult};
 pub use mcp::{run_mcp_stdio, run_mcp_with_io};
@@ -41,5 +54,11 @@ pub use net::{NetConfig, NetDevice, PortForward};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
 pub use switch::{MacTableEntry, SwitchAttachment, SwitchPort, SwitchPortStats, VirtualSwitch};
 pub use tls_inspect::{MitmCa, VmiTlsContext};
+#[cfg(feature = "ui")]
+pub use ui::{UiConfig, run_ui};
+pub use virtio::{VirtioDeviceModel, VirtioHost, VirtioStats};
+pub use virtio_gpu::{Gpu3dBackend, VirtioGpu, VirtioGpuStats};
 pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 pub use vsock::{VsockListener, VsockStream};
+#[cfg(feature = "vulkan")]
+pub use vulkan::{KWVK_VSOCK_PORT, VulkanAdapterInfo, VulkanDevice, VulkanHost, VulkanSession, VulkanStats};

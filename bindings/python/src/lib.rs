@@ -894,6 +894,7 @@ impl PyVm {
             require_sandbox,
             forward_console,
             tcp_console,
+            ..VmConfig::default()
         };
 
         let vm = py.detach(move || RsVm::boot(cfg)).map_err(to_py_err)?;
@@ -1269,6 +1270,7 @@ fn run_mcp_stdio(
         require_sandbox,
         forward_console: false,
         tcp_console: None,
+        ..VmConfig::default()
     };
     py.detach(move || unkernel_rs::mcp::run_mcp_stdio_in(cfg, snapshot_dir))
         .map_err(to_py_err)

@@ -4,8 +4,8 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 // JSON byte arrays can use four decoded bytes per disk or workspace byte.
-const MAX_ARCHIVE_BYTES: u64 = 20 << 30;
-const MAX_QUOTED_BYTES: usize = 16 << 20;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 20 << 30;
+pub(crate) const MAX_QUOTED_BYTES: usize = 16 << 20;
 
 pub(crate) struct SnapshotArchive<T> {
     inner: T,

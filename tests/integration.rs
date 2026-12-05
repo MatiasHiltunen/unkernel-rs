@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use unkernel_rs::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, AuditEvent, ExecOptions, MonitorConfig,
-    MountSpec, NetConfig, Vm, VmConfig, open_audit_file,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, AuditEvent, DisplaySize, DisplaySourceKind,
+    ExecOptions, MonitorConfig, MountSpec, NetConfig, Vm, VmConfig, open_audit_file,
 };
 
 fn test_vm_config() -> VmConfig {
@@ -2540,4 +2540,182 @@ fn tcp_console_bridges_guest_console_io() {
         got.contains("TCP_CON_OK"),
         "expected TCP_CON_OK on tcp_console (ready={ready}), got: {got:?}"
     );
+}
+
+#[test]
+fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
+    let mut cfg = test_vm_config();
+    cfg.display = Some(DisplaySize {
+        width: 320,
+        height: 240,
+        dpi: Some(96),
+    });
+    cfg.input = true;
+    cfg.virtio_gpu = true;
+
+    let vm = Arc::new(Vm::boot(cfg).expect("boot VM with display + input + virtio-gpu"));
+
+    // 1. Verify /dev/fb0, /dev/dri/card0 (with 320x240 EDID), and /dev/input/event0..2 probed cleanly.
+    let mut probe_cmd = ExecOptions::shell(
+        r#"
+        set -e
+        test -c /dev/fb0
+        test -c /dev/dri/card0
+        test -c /dev/input/event0
+        test -c /dev/input/event1
+        test -c /dev/input/event2
+        echo detect > /sys/class/drm/card0-Virtual-1/status
+        cat /sys/class/drm/card0-Virtual-1/status
+        cat /sys/class/drm/card0-Virtual-1/modes
+        "#,
+    );
+    probe_cmd.user = Some("root".to_string());
+    let probe = vm
+        .exec(&probe_cmd)
+        .expect("probe guest graphics and input devices");
+    assert_eq!(
+        probe.exit_code,
+        Some(0),
+        "device probe failed: stderr={}",
+        probe.stderr_lossy()
+    );
+    assert!(
+        probe.stdout_lossy().contains("320x240"),
+        "expected 320x240 EDID mode from virtio-gpu, got: {:?} (dmesg={:?})",
+        probe.stdout_lossy(),
+        vm.exec(&ExecOptions::shell("dmesg | grep -iE 'drm|virtio|kwfb|kwinput'"))
+            .map(|r| r.stdout_lossy())
+            .unwrap_or_default()
+    );
+    assert!(vm.display().stats().probed);
+    assert!(vm.input().stats().probed);
+    assert!(vm.virtio_gpu().unwrap().stats().commands > 0);
+
+    // 2. Write exact XRGB8888 pixels into /dev/fb0 from the guest and capture them zero-copy on host.
+    let vm_fb = vm.clone();
+    let fb_thread = std::thread::spawn(move || {
+        let mut cmd = ExecOptions::shell(
+            r#"
+            exec 3<>/dev/fb0
+            printf '\x11\x22\x33\x00\xaa\xbb\xcc\x00' >&3
+            sleep 1.2
+            exec 3>&-
+            "#,
+        );
+        cmd.user = Some("root".to_string());
+        cmd.timeout_ms = Some(10_000);
+        vm_fb.exec(&cmd).expect("guest fb0 writer")
+    });
+
+    let mut captured = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(frame) = vm.capture_frame()
+            && frame.pixels.len() >= 8
+            && frame.pixels[0..3] == [0x11, 0x22, 0x33]
+        {
+            captured = Some(frame);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let fb_res = fb_thread.join().expect("join fb0 writer");
+    assert_eq!(fb_res.exit_code, Some(0), "stderr={}", fb_res.stderr_lossy());
+    let frame = captured.expect("host should capture /dev/fb0 pixels written by guest");
+    assert_eq!(frame.meta.width, 320);
+    assert_eq!(frame.meta.height, 240);
+    assert_eq!(frame.meta.source, DisplaySourceKind::Framebuffer);
+    let rgba = frame.to_rgba();
+    assert_eq!(&rgba[0..8], &[0x33, 0x22, 0x11, 0xff, 0xcc, 0xbb, 0xaa, 0xff]);
+
+    // 3. Verify live virtio-gpu EDID hotplug when host resizes the display.
+    vm.resize_display(DisplaySize {
+        width: 640,
+        height: 480,
+        dpi: Some(96),
+    });
+    let mut saw_640 = false;
+    let hotplug_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < hotplug_deadline {
+        let mut rcmd = ExecOptions::shell(
+            "echo detect > /sys/class/drm/card0-Virtual-1/status; cat /sys/class/drm/card0-Virtual-1/modes",
+        );
+        rcmd.user = Some("root".to_string());
+        let r = vm.exec(&rcmd).expect("read DRM modes after resize");
+        if r.stdout_lossy().contains("640x480") {
+            saw_640 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_640, "expected virtio-gpu EDID hotplug to expose 640x480");
+
+    // 4. Verify kwinput evdev event injection reaches /dev/input/event0 via IRQ_INPUT.
+    let vm_in = vm.clone();
+    let in_thread = std::thread::spawn(move || {
+        let mut cmd = ExecOptions::shell("dd if=/dev/input/event0 bs=24 count=2 2>/dev/null | wc -c");
+        cmd.user = Some("root".to_string());
+        cmd.timeout_ms = Some(10_000);
+        vm_in.exec(&cmd).expect("guest evdev reader")
+    });
+    let open_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < open_deadline && !vm.input().state().keyboard {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(vm.input().state().keyboard, "guest should open kwinput keyboard");
+    assert!(vm.input().key(30, true));
+    assert!(vm.input().key(30, false));
+    let in_res = in_thread.join().expect("join evdev reader");
+    assert_eq!(in_res.exit_code, Some(0), "stderr={}", in_res.stderr_lossy());
+    assert_eq!(in_res.stdout_lossy().trim(), "48");
+    assert!(vm.input().stats().delivered >= 2);
+
+    vm.terminate();
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn native_vulkan_kwvk_over_guest_vsock_roundtrips_hello() {
+    if unkernel_rs::VulkanDevice::new().is_err() {
+        return;
+    }
+    let mut cfg = test_vm_config();
+    cfg.display = Some(DisplaySize {
+        width: 320,
+        height: 240,
+        dpi: Some(96),
+    });
+    cfg.vulkan = true;
+
+    let vm = Vm::boot(cfg).expect("boot VM with native ash Vulkan kwvk host");
+    assert!(vm.vulkan().is_some());
+
+    // Build a valid kwvk hello frame: total=28, jsonLen=26, 2 zero pad bytes.
+    let hello_json = r#"{"op":"hello","r":1,"version":1}"#;
+    let json_len = hello_json.len() as u32;
+    let padded = (json_len + 3) & !3;
+    let mut frame = Vec::with_capacity(8 + padded as usize);
+    frame.extend_from_slice(&padded.to_le_bytes());
+    frame.extend_from_slice(&json_len.to_le_bytes());
+    frame.extend_from_slice(hello_json.as_bytes());
+    frame.resize(8 + padded as usize, 0);
+
+    // Send the kwvk frame FROM INSIDE GUEST LINUX over AF_VSOCK port 1018 and read back the reply!
+    let mut cmd = ExecOptions::shell(
+        "timeout 3 kwbox vsock connect 1018 | head -c 4096 | tr -cd '\\11\\12\\15\\40-\\176'",
+    );
+    cmd.stdin = Some(frame);
+    cmd.timeout_ms = Some(10_000);
+    let res = vm.exec(&cmd).expect("guest kwvk vsock hello");
+    let out = res.stdout_lossy();
+    let vk_stats = vm.vulkan().unwrap().stats();
+    vm.terminate();
+
+    assert!(
+        out.contains("native ash Vulkan") && out.contains("\"subgroupSize\""),
+        "expected native ash Vulkan hello reply over guest AF_VSOCK:1018, got: {out:?} (stderr={:?})",
+        res.stderr_lossy()
+    );
+    assert!(vk_stats.connections >= 1);
+    assert!(vk_stats.messages >= 1);
 }

@@ -25,7 +25,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const ETH_ARP: u16 = 0x0806;
@@ -237,7 +237,8 @@ struct TcpConn {
     rto: Duration,
     retries: u32,
     deadline: Option<Instant>,
-    stream: Option<TcpStream>,
+    sendq_cv: Arc<Condvar>,
+    stream: Option<Arc<TcpStream>>,
 }
 
 impl TcpConn {
@@ -492,23 +493,25 @@ impl NetStack {
             if let Some(s) = cg.stream.take() {
                 let _ = s.shutdown(Shutdown::Both);
             }
+            cg.sendq_cv.notify_all();
         }
     }
 
-    fn emit(&self, frame: Vec<u8>) {
+    fn emit_no_irq(&self, frame: Vec<u8>) -> bool {
         if let Some(sink) = &self.frame_sink {
             if !self.stop.load(Ordering::Relaxed) {
                 sink(frame);
             }
-            return;
+            return false;
         }
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.closed || !inner.rx_queue.push(frame) {
-                return;
-            }
+        let mut inner = self.inner.lock().unwrap();
+        !inner.closed && inner.rx_queue.push(frame)
+    }
+
+    fn emit(&self, frame: Vec<u8>) {
+        if self.emit_no_irq(frame) {
+            (self.raise_irq)();
         }
-        (self.raise_irq)();
     }
 
     fn is_ip_allowed(&self, ip: u32) -> bool {
@@ -705,6 +708,41 @@ impl NetStack {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn build_tcp_frame(
+        &self,
+        src_ip: u32,
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        wnd: u16,
+        opts: &[u8],
+        payload_len: usize,
+        write_payload: impl FnOnce(&mut [u8]),
+    ) -> Vec<u8> {
+        let hl = 20 + opts.len();
+        let total = hl + payload_len;
+        let mut f = self.build_ip_frame(src_ip, self.guest_ip, PROTO_TCP, total, None);
+        f[34..36].copy_from_slice(&sport.to_be_bytes());
+        f[36..38].copy_from_slice(&dport.to_be_bytes());
+        f[38..42].copy_from_slice(&seq.to_be_bytes());
+        f[42..46].copy_from_slice(&(if (flags & TCP_ACK) != 0 { ack } else { 0 }).to_be_bytes());
+        f[46] = ((hl / 4) as u8) << 4;
+        f[47] = flags;
+        f[48..50].copy_from_slice(&wnd.to_be_bytes());
+        if !opts.is_empty() {
+            f[54..54 + opts.len()].copy_from_slice(opts);
+        }
+        if payload_len > 0 {
+            write_payload(&mut f[34 + hl..34 + hl + payload_len]);
+        }
+        let csum = l4_checksum(&f[34..34 + total], src_ip, self.guest_ip, PROTO_TCP);
+        f[50..52].copy_from_slice(&csum.to_be_bytes());
+        f
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn send_tcp_raw(
         &self,
         src_ip: u32,
@@ -717,24 +755,18 @@ impl NetStack {
         opts: &[u8],
         payload: &[u8],
     ) {
-        let hl = 20 + opts.len();
-        let total = hl + payload.len();
-        let mut f = self.build_ip_frame(src_ip, self.guest_ip, PROTO_TCP, total, None);
-        f[34..36].copy_from_slice(&sport.to_be_bytes());
-        f[36..38].copy_from_slice(&dport.to_be_bytes());
-        f[38..42].copy_from_slice(&seq.to_be_bytes());
-        f[42..46].copy_from_slice(&(if (flags & TCP_ACK) != 0 { ack } else { 0 }).to_be_bytes());
-        f[46] = ((hl / 4) as u8) << 4;
-        f[47] = flags;
-        f[48..50].copy_from_slice(&wnd.to_be_bytes());
-        if !opts.is_empty() {
-            f[54..54 + opts.len()].copy_from_slice(opts);
-        }
-        if !payload.is_empty() {
-            f[34 + hl..34 + hl + payload.len()].copy_from_slice(payload);
-        }
-        let csum = l4_checksum(&f[34..34 + total], src_ip, self.guest_ip, PROTO_TCP);
-        f[50..52].copy_from_slice(&csum.to_be_bytes());
+        let f = self.build_tcp_frame(
+            src_ip,
+            sport,
+            dport,
+            seq,
+            ack,
+            flags,
+            wnd,
+            opts,
+            payload.len(),
+            |dst| dst.copy_from_slice(payload),
+        );
         self.emit(f);
     }
 
@@ -1144,6 +1176,7 @@ impl NetStack {
                 rto: RTO_INITIAL,
                 retries: 0,
                 deadline: None,
+                sendq_cv: Arc::default(),
                 stream: None,
             }));
 
@@ -1393,10 +1426,8 @@ impl NetStack {
 
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        let Ok(mut reader) = stream.try_clone() else {
-            self.close_conn(&conn);
-            return;
-        };
+        let stream = Arc::new(stream);
+        let reader = Arc::clone(&stream);
 
         {
             let mut c = conn.lock().unwrap();
@@ -1412,7 +1443,7 @@ impl NetStack {
 
         let mut buf = [0u8; 16384];
         loop {
-            match reader.read(&mut buf) {
+            match (&*reader).read(&mut buf) {
                 Ok(0) => {
                     let mut c = conn.lock().unwrap();
                     if c.state == TcpState::Closed {
@@ -1466,10 +1497,8 @@ impl NetStack {
         };
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        let Ok(reader) = stream.try_clone() else {
-            self.close_conn(&conn);
-            return;
-        };
+        let stream = Arc::new(stream);
+        let reader = Arc::clone(&stream);
 
         {
             let mut c = conn.lock().unwrap();
@@ -1603,26 +1632,28 @@ impl NetStack {
         Some(stream)
     }
 
-    fn drive_upstream_rx(&self, conn: Arc<Mutex<TcpConn>>, mut reader: TcpStream) {
-        let key = conn.lock().unwrap().key;
+    fn drive_upstream_rx(&self, conn: Arc<Mutex<TcpConn>>, reader: Arc<TcpStream>) {
+        let (key, sendq_cv) = {
+            let c = conn.lock().unwrap();
+            (c.key, c.sendq_cv.clone())
+        };
         let mut buf = [0u8; 16384];
         loop {
-            // Simple backpressure if sendq is very full
-            loop {
-                let (closed, full) = {
-                    let c = conn.lock().unwrap();
-                    (c.state == TcpState::Closed, c.sendq.len() >= SNDBUF_HIGH)
-                };
-                if closed {
+            // Event-driven backpressure if sendq is very full
+            {
+                let mut c = conn.lock().unwrap();
+                while c.state != TcpState::Closed && c.sendq.len() >= SNDBUF_HIGH {
+                    let (g, _) = sendq_cv
+                        .wait_timeout(c, Duration::from_millis(50))
+                        .unwrap();
+                    c = g;
+                }
+                if c.state == TcpState::Closed {
                     return;
                 }
-                if !full {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
             }
 
-            match reader.read(&mut buf) {
+            match (&*reader).read(&mut buf) {
                 Ok(0) => {
                     let mitm = { conn.lock().unwrap().mitm.clone() };
                     let close_bytes = mitm
@@ -1666,7 +1697,7 @@ impl NetStack {
                             }
                         };
                         if !step.to_upstream.is_empty()
-                            && reader.write_all(&step.to_upstream).is_err()
+                            && (&*reader).write_all(&step.to_upstream).is_err()
                         {
                             self.close_conn(&conn);
                             return;
@@ -1800,7 +1831,8 @@ impl NetStack {
             rto: RTO_INITIAL,
             retries: 0,
             deadline: None,
-            stream: Some(stream),
+            sendq_cv: Arc::default(),
+            stream: Some(Arc::new(stream)),
         }));
 
         {
@@ -1832,8 +1864,15 @@ impl NetStack {
         c.deadline = Some(Instant::now() + c.rto);
     }
 
-    fn drive_tcp_inbound_rx(self: Arc<Self>, conn: Arc<Mutex<TcpConn>>, mut reader: TcpStream) {
-        let key = conn.lock().unwrap().key;
+    fn drive_tcp_inbound_rx(
+        self: Arc<Self>,
+        conn: Arc<Mutex<TcpConn>>,
+        reader: Arc<TcpStream>,
+    ) {
+        let (key, sendq_cv) = {
+            let c = conn.lock().unwrap();
+            (c.key, c.sendq_cv.clone())
+        };
         let mut buf = [0u8; 16_384];
         loop {
             if self.stop.load(Ordering::Relaxed) {
@@ -1841,17 +1880,26 @@ impl NetStack {
                 return;
             }
             {
-                let c = conn.lock().unwrap();
+                let mut c = conn.lock().unwrap();
+                while c.state != TcpState::Closed
+                    && c.sendq.len() > SNDBUF_HIGH
+                    && !self.stop.load(Ordering::Relaxed)
+                {
+                    let (g, _) = sendq_cv
+                        .wait_timeout(c, Duration::from_millis(50))
+                        .unwrap();
+                    c = g;
+                }
                 if c.state == TcpState::Closed {
                     return;
                 }
-                if c.sendq.len() > SNDBUF_HIGH {
+                if self.stop.load(Ordering::Relaxed) {
                     drop(c);
-                    std::thread::sleep(Duration::from_millis(2));
-                    continue;
+                    self.close_conn(&conn);
+                    return;
                 }
             }
-            match reader.read(&mut buf) {
+            match (&*reader).read(&mut buf) {
                 Ok(0) => {
                     let mut c = conn.lock().unwrap();
                     if c.state == TcpState::Closed {
@@ -1926,6 +1974,7 @@ impl NetStack {
             return;
         }
         let mut sent = false;
+        let mut need_irq = false;
         loop {
             let off = seq_diff(c.snd_nxt, c.snd_una);
             if off < 0 {
@@ -1938,12 +1987,9 @@ impl NetStack {
                 break;
             }
             let n = unsent.min(room as usize).min(c.mss);
-            let mut seg = Vec::with_capacity(n);
-            for i in 0..n {
-                seg.push(c.sendq[off_u + i]);
-            }
             let wnd = c.rcv_wnd();
-            self.send_tcp_raw(
+            let (front, back) = c.sendq.as_slices();
+            let f = self.build_tcp_frame(
                 c.key.dst_ip,
                 c.key.dst_port,
                 c.key.gport,
@@ -1952,14 +1998,29 @@ impl NetStack {
                 TCP_PSH | TCP_ACK,
                 wnd,
                 &[],
-                &seg,
+                n,
+                |dst| {
+                    if off_u < front.len() {
+                        let first = n.min(front.len() - off_u);
+                        dst[..first].copy_from_slice(&front[off_u..off_u + first]);
+                        if first < n {
+                            dst[first..].copy_from_slice(&back[..n - first]);
+                        }
+                    } else {
+                        let b_off = off_u - front.len();
+                        dst.copy_from_slice(&back[b_off..b_off + n]);
+                    }
+                },
             );
+            if self.emit_no_irq(f) {
+                need_irq = true;
+            }
             c.snd_nxt = c.snd_nxt.wrapping_add(n as u32);
             sent = true;
         }
         if c.remote_eof && !c.fin_sent && seq_diff(c.snd_nxt, c.snd_una) as usize == c.sendq.len() {
             let wnd = c.rcv_wnd();
-            self.send_tcp_raw(
+            let f = self.build_tcp_frame(
                 c.key.dst_ip,
                 c.key.dst_port,
                 c.key.gport,
@@ -1968,11 +2029,18 @@ impl NetStack {
                 TCP_FIN | TCP_ACK,
                 wnd,
                 &[],
-                &[],
+                0,
+                |_| {},
             );
+            if self.emit_no_irq(f) {
+                need_irq = true;
+            }
             c.snd_nxt = c.snd_nxt.wrapping_add(1);
             c.fin_sent = true;
             sent = true;
+        }
+        if need_irq {
+            (self.raise_irq)();
         }
         if (sent || (!c.sendq.is_empty() && seq_diff(c.snd_wl, c.snd_nxt) <= 0))
             && c.deadline.is_none()
@@ -1993,7 +2061,7 @@ impl NetStack {
         let tx_lock = conn.lock().unwrap().tx_lock.clone();
         let _tx = tx_lock.lock().unwrap();
         let mut to_write: Option<(Vec<u8>, bool)> = None;
-        let mut start_inbound_rx: Option<TcpStream> = None;
+        let mut start_inbound_rx: Option<Arc<TcpStream>> = None;
         let mut should_close = false;
 
         {
@@ -2026,7 +2094,7 @@ impl NetStack {
                         &[],
                         &[],
                     );
-                    start_inbound_rx = c.stream.as_ref().and_then(|s| s.try_clone().ok());
+                    start_inbound_rx = c.stream.clone();
                 }
             } else if (flags & TCP_SYN) != 0 {
                 if c.state == TcpState::SynRcvd {
@@ -2046,6 +2114,7 @@ impl NetStack {
                     if n > 0 {
                         let drop_n = (n as usize).min(c.sendq.len());
                         c.sendq.drain(..drop_n);
+                        c.sendq_cv.notify_one();
                     }
                     c.snd_una = ack;
                     c.retries = 0;
@@ -2205,7 +2274,7 @@ impl NetStack {
                     return;
                 }
                 (
-                    c.stream.as_ref().and_then(|s| s.try_clone().ok()),
+                    c.stream.clone(),
                     c.key,
                     c.preface
                         .sni
@@ -2214,7 +2283,7 @@ impl NetStack {
                     c.proc.clone(),
                 )
             };
-            let mut s = match existing {
+            let s = match existing {
                 Some(stream) => stream,
                 None if domain.is_some()
                     && !data.is_empty()
@@ -2226,10 +2295,9 @@ impl NetStack {
                     };
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                     let _ = stream.set_nodelay(true);
-                    let (Ok(reader), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
-                        self.reject_conn(conn);
-                        return;
-                    };
+                    let stream = Arc::new(stream);
+                    let reader = Arc::clone(&stream);
+                    let writer = Arc::clone(&stream);
                     {
                         let mut c = conn.lock().unwrap();
                         if c.state == TcpState::Closed {
@@ -2343,7 +2411,7 @@ impl NetStack {
                                 }
                             }
                             if !step.to_upstream.is_empty()
-                                && s.write_all(&step.to_upstream).is_err()
+                                && (&*s).write_all(&step.to_upstream).is_err()
                             {
                                 should_close = true;
                             }
@@ -2367,7 +2435,7 @@ impl NetStack {
                             );
                         }
                     }
-                    if s.write_all(&data).is_err() {
+                    if (&*s).write_all(&data).is_err() {
                         should_close = true;
                     }
                 }
@@ -2377,7 +2445,7 @@ impl NetStack {
                 if let Some(m) = mitm {
                     let close_bytes = m.lock().unwrap().on_guest_eof();
                     if !close_bytes.is_empty() {
-                        let _ = s.write_all(&close_bytes);
+                        let _ = (&*s).write_all(&close_bytes);
                     }
                 }
                 let _ = s.shutdown(Shutdown::Write);
@@ -2491,6 +2559,7 @@ impl NetStack {
             if let Some(s) = c.stream.take() {
                 let _ = s.shutdown(Shutdown::Both);
             }
+            c.sendq_cv.notify_all();
             (
                 c.key,
                 c.domain.clone(),

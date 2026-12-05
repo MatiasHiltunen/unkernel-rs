@@ -12,9 +12,46 @@
 use crate::monitor::{AuditEvent, Monitor, now_unix_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use wasmtime::SharedMemory;
+
+/// Stack-inline 16-byte Linux `task_struct.comm` to avoid heap `String` allocations on hot switches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InlineComm {
+    buf: [u8; 16],
+    len: u8,
+}
+
+impl InlineComm {
+    fn as_str(&self) -> &str {
+        // SAFETY: constructed only from validated ASCII bytes 0x20..=0x7e.
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+
+    fn to_string(&self) -> String {
+        self.as_str().to_owned()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InlineProc {
+    pid: u32,
+    tgid: u32,
+    ppid: u32,
+    comm: InlineComm,
+}
+
+impl InlineProc {
+    fn into_proc_info(self) -> ProcInfo {
+        ProcInfo {
+            pid: self.pid,
+            tgid: self.tgid,
+            ppid: self.ppid,
+            comm: self.comm.to_string(),
+        }
+    }
+}
 
 /// Guest Linux process metadata extracted directly from `struct task_struct` in `SharedMemory`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,17 +86,17 @@ struct VmiState {
     /// Live `task_struct` addresses currently tracked by the cooperative scheduler.
     live_tasks: HashSet<usize>,
     /// Last emitted `(pid, comm)` per `task_struct` address (detects `fork` and `execve` comm updates).
-    known_procs: HashMap<usize, (u32, String)>,
+    known_procs: HashMap<usize, (u32, InlineComm)>,
     /// Most recently scheduled userspace process (non-kthreadd child) for attributing workqueue I/O
     /// such as Linux `p9_write_work` (`kworker/*`).
-    last_user_proc: Option<ProcInfo>,
+    last_user_proc: Option<InlineProc>,
     /// Process snapshot captured synchronously inside `wasm_driver_vsock_send` (port 564 / 9P).
-    last_p9_proc: Option<ProcInfo>,
+    last_p9_proc: Option<InlineProc>,
     /// Process snapshot captured synchronously inside `wasm_driver_net_send`.
-    last_net_proc: Option<ProcInfo>,
+    last_net_proc: Option<InlineProc>,
 }
 
-fn is_user_task(info: &ProcInfo) -> bool {
+fn is_user_task_inline(info: &InlineProc) -> bool {
     info.pid > 0 && info.pid != 2 && info.ppid != 2
 }
 
@@ -93,11 +130,7 @@ impl VmiTracker {
         if addr.saturating_add(dst.len()) > data.len() {
             return false;
         }
-        for (i, b) in dst.iter_mut().enumerate() {
-            unsafe {
-                *b = AtomicU8::from_ptr(data[addr + i].get()).load(Ordering::Relaxed);
-            }
-        }
+        crate::host::shared_mem_read(data, addr, dst);
         true
     }
 
@@ -123,7 +156,7 @@ impl VmiTracker {
         }
     }
 
-    fn read_comm(&self, task_addr: usize, comm_off: usize) -> Option<String> {
+    fn read_comm_inline(&self, task_addr: usize, comm_off: usize) -> Option<InlineComm> {
         let mut buf = [0u8; 16];
         if !self.mem_read(task_addr.checked_add(comm_off)?, &mut buf) {
             return None;
@@ -132,19 +165,20 @@ impl VmiTracker {
         if end == 0 {
             return None;
         }
-        let slice = &buf[..end];
-        if !slice.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
+        if !buf[..end].iter().all(|&b| (0x20..=0x7e).contains(&b)) {
             return None;
         }
-        std::str::from_utf8(slice).ok().map(str::to_string)
+        Some(InlineComm {
+            buf,
+            len: end as u8,
+        })
     }
 
-    /// Read a [`ProcInfo`] directly from a guest `struct task_struct *` address in `SharedMemory`.
-    pub fn read_proc(&self, task_addr: usize) -> Option<ProcInfo> {
+    fn read_proc_inline(&self, task_addr: usize) -> Option<InlineProc> {
         let off = *self.offsets.get()?;
         let pid = self.read_u32(task_addr.checked_add(off.pid_off)?)?;
         let tgid = self.read_u32(task_addr.checked_add(off.tgid_off)?)?;
-        let comm = self.read_comm(task_addr, off.comm_off)?;
+        let comm = self.read_comm_inline(task_addr, off.comm_off)?;
         let parent_ptr = self.read_ptr(task_addr.checked_add(off.parent_off)?, off.ptr_size)?;
         let ppid = if parent_ptr != 0 && parent_ptr != task_addr {
             self.read_u32(parent_ptr.saturating_add(off.pid_off))
@@ -152,12 +186,18 @@ impl VmiTracker {
         } else {
             0
         };
-        Some(ProcInfo {
+        Some(InlineProc {
             pid,
             tgid,
             ppid,
             comm,
         })
+    }
+
+    /// Read a [`ProcInfo`] directly from a guest `struct task_struct *` address in `SharedMemory`.
+    pub fn read_proc(&self, task_addr: usize) -> Option<ProcInfo> {
+        self.read_proc_inline(task_addr)
+            .map(InlineProc::into_proc_info)
     }
 
     /// Auto-calibrate `struct task_struct` offsets directly from live boot tasks in `SharedMemory`.
@@ -280,7 +320,7 @@ impl VmiTracker {
                             // Seed known_procs with currently live tasks so boot-time kernel threads don't spam execs
                             let mut st = self.state.lock().unwrap();
                             for &t in &tasks {
-                                if let Some(info) = self.read_proc(t) {
+                                if let Some(info) = self.read_proc_inline(t) {
                                     st.known_procs.insert(t, (info.pid, info.comm));
                                 }
                             }
@@ -315,8 +355,9 @@ impl VmiTracker {
             self.current_task.store(next as u64, Ordering::Release);
         }
 
+        let monitor_active = monitor.is_active();
+        let calibrated = monitor_active && self.offsets.get().is_some();
         let mut events_to_emit: Vec<AuditEvent> = Vec::new();
-        let calibrated = self.offsets.get().is_some();
 
         {
             let mut st = self.state.lock().unwrap();
@@ -325,13 +366,17 @@ impl VmiTracker {
             }
             if prev_dead != 0 {
                 st.live_tasks.remove(&prev_addr);
-                let live_info = if calibrated && prev_addr != 0 {
-                    self.read_proc(prev_addr)
+                let prev_known = if !st.known_procs.is_empty() {
+                    st.known_procs.remove(&prev_addr)
                 } else {
                     None
                 };
-                let prev_known = st.known_procs.remove(&prev_addr);
-                if calibrated && monitor.is_active() {
+                if calibrated {
+                    let live_info = if prev_addr != 0 {
+                        self.read_proc_inline(prev_addr)
+                    } else {
+                        None
+                    };
                     if let Some(info) = live_info
                         && info.pid > 0
                     {
@@ -341,18 +386,19 @@ impl VmiTracker {
                             }
                             None => true,
                         };
+                        let comm = info.comm.to_string();
                         if changed {
                             events_to_emit.push(AuditEvent::ProcExec {
                                 ts_ms: now_unix_ms(),
                                 pid: info.pid,
                                 ppid: info.ppid,
-                                comm: info.comm.clone(),
+                                comm: comm.clone(),
                             });
                         }
                         events_to_emit.push(AuditEvent::ProcExit {
                             ts_ms: now_unix_ms(),
                             pid: info.pid,
-                            comm: info.comm,
+                            comm,
                         });
                     } else if let Some((pid, comm)) = prev_known
                         && pid > 0
@@ -360,7 +406,7 @@ impl VmiTracker {
                         events_to_emit.push(AuditEvent::ProcExit {
                             ts_ms: now_unix_ms(),
                             pid,
-                            comm,
+                            comm: comm.to_string(),
                         });
                     }
                 }
@@ -372,33 +418,30 @@ impl VmiTracker {
             }
 
             if calibrated {
-                let emit_active = monitor.is_active();
                 for &addr in &[prev_addr, next_addr] {
                     if addr == 0 || (addr == prev_addr && prev_dead != 0) {
                         continue;
                     }
-                    if let Some(info) = self.read_proc(addr)
+                    if let Some(info) = self.read_proc_inline(addr)
                         && info.pid > 0
                     {
-                        if cpu == 0 && is_user_task(&info) {
-                            st.last_user_proc = Some(info.clone());
+                        if cpu == 0 && is_user_task_inline(&info) {
+                            st.last_user_proc = Some(info);
                         }
-                        if emit_active {
-                            let changed = match st.known_procs.get(&addr) {
-                                Some((old_pid, old_comm)) => {
-                                    *old_pid != info.pid || *old_comm != info.comm
-                                }
-                                None => true,
-                            };
-                            if changed {
-                                st.known_procs.insert(addr, (info.pid, info.comm.clone()));
-                                events_to_emit.push(AuditEvent::ProcExec {
-                                    ts_ms: now_unix_ms(),
-                                    pid: info.pid,
-                                    ppid: info.ppid,
-                                    comm: info.comm,
-                                });
+                        let changed = match st.known_procs.get(&addr) {
+                            Some((old_pid, old_comm)) => {
+                                *old_pid != info.pid || *old_comm != info.comm
                             }
+                            None => true,
+                        };
+                        if changed {
+                            st.known_procs.insert(addr, (info.pid, info.comm));
+                            events_to_emit.push(AuditEvent::ProcExec {
+                                ts_ms: now_unix_ms(),
+                                pid: info.pid,
+                                ppid: info.ppid,
+                                comm: info.comm.to_string(),
+                            });
                         }
                     }
                 }
@@ -416,7 +459,11 @@ impl VmiTracker {
         let removed = {
             let mut st = self.state.lock().unwrap();
             st.live_tasks.remove(&addr);
-            st.known_procs.remove(&addr)
+            if !st.known_procs.is_empty() {
+                st.known_procs.remove(&addr)
+            } else {
+                None
+            }
         };
         if let Some((pid, comm)) = removed
             && self.offsets.get().is_some()
@@ -426,7 +473,7 @@ impl VmiTracker {
             monitor.emit(AuditEvent::ProcExit {
                 ts_ms: now_unix_ms(),
                 pid,
-                comm,
+                comm: comm.to_string(),
             });
         }
     }
@@ -440,35 +487,45 @@ impl VmiTracker {
         self.read_proc(addr)
     }
 
+    fn current_proc_inline(&self) -> Option<(usize, InlineProc)> {
+        let addr = self.current_task.load(Ordering::Acquire) as usize;
+        if addr == 0 {
+            return None;
+        }
+        self.read_proc_inline(addr).map(|info| (addr, info))
+    }
+
     /// Record the guest process currently sending a 9P (vsock port 564) request.
     /// Linux `net/9p/trans_fd` dispatches TX via `p9_write_work` on `kworker/*`, so when `current`
     /// is a kernel thread (`ppid == 2`), attribute the request to the userspace task that just
     /// yielded into it.
     pub fn record_p9_tx(&self, monitor: &Monitor) {
-        if let Some(info) = self.current_proc() {
+        if !monitor.is_active() {
+            return;
+        }
+        if let Some((addr, info)) = self.current_proc_inline() {
             let mut emit_exec = None;
             {
                 let mut st = self.state.lock().unwrap();
                 if info.pid > 0 {
-                    let addr = self.current_task.load(Ordering::Acquire) as usize;
                     let changed = match st.known_procs.get(&addr) {
                         Some((p, c)) => *p != info.pid || *c != info.comm,
                         None => true,
                     };
-                    if changed && monitor.is_active() {
-                        st.known_procs.insert(addr, (info.pid, info.comm.clone()));
+                    if changed {
+                        st.known_procs.insert(addr, (info.pid, info.comm));
                         emit_exec = Some(AuditEvent::ProcExec {
                             ts_ms: now_unix_ms(),
                             pid: info.pid,
                             ppid: info.ppid,
-                            comm: info.comm.clone(),
+                            comm: info.comm.to_string(),
                         });
                     }
                 }
-                if is_user_task(&info) {
-                    st.last_user_proc = Some(info.clone());
+                if is_user_task_inline(&info) {
+                    st.last_user_proc = Some(info);
                     st.last_p9_proc = Some(info);
-                } else if let Some(user_proc) = st.last_user_proc.clone() {
+                } else if let Some(user_proc) = st.last_user_proc {
                     st.last_p9_proc = Some(user_proc);
                 } else if info.pid > 0 {
                     st.last_p9_proc = Some(info);
@@ -482,30 +539,32 @@ impl VmiTracker {
 
     /// Record the guest process currently sending a network frame.
     pub fn record_net_tx(&self, monitor: &Monitor) {
-        if let Some(info) = self.current_proc() {
+        if !monitor.is_active() {
+            return;
+        }
+        if let Some((addr, info)) = self.current_proc_inline() {
             let mut emit_exec = None;
             {
                 let mut st = self.state.lock().unwrap();
                 if info.pid > 0 {
-                    let addr = self.current_task.load(Ordering::Acquire) as usize;
                     let changed = match st.known_procs.get(&addr) {
                         Some((p, c)) => *p != info.pid || *c != info.comm,
                         None => true,
                     };
-                    if changed && monitor.is_active() {
-                        st.known_procs.insert(addr, (info.pid, info.comm.clone()));
+                    if changed {
+                        st.known_procs.insert(addr, (info.pid, info.comm));
                         emit_exec = Some(AuditEvent::ProcExec {
                             ts_ms: now_unix_ms(),
                             pid: info.pid,
                             ppid: info.ppid,
-                            comm: info.comm.clone(),
+                            comm: info.comm.to_string(),
                         });
                     }
                 }
-                if is_user_task(&info) {
-                    st.last_user_proc = Some(info.clone());
+                if is_user_task_inline(&info) {
+                    st.last_user_proc = Some(info);
                     st.last_net_proc = Some(info);
-                } else if let Some(user_proc) = st.last_user_proc.clone() {
+                } else if let Some(user_proc) = st.last_user_proc {
                     st.last_net_proc = Some(user_proc);
                 } else if st.last_net_proc.is_none() && info.pid > 0 {
                     st.last_net_proc = Some(info);
@@ -521,8 +580,8 @@ impl VmiTracker {
     pub fn last_p9_proc(&self) -> Option<ProcInfo> {
         let st = self.state.lock().unwrap();
         st.last_p9_proc
-            .clone()
-            .or_else(|| st.last_user_proc.clone())
+            .or(st.last_user_proc)
+            .map(InlineProc::into_proc_info)
             .or_else(|| self.current_proc())
     }
 
@@ -530,8 +589,8 @@ impl VmiTracker {
     pub fn last_net_proc(&self) -> Option<ProcInfo> {
         let st = self.state.lock().unwrap();
         st.last_net_proc
-            .clone()
-            .or_else(|| st.last_user_proc.clone())
+            .or(st.last_user_proc)
+            .map(InlineProc::into_proc_info)
             .or_else(|| self.current_proc())
     }
 
@@ -563,11 +622,15 @@ fn find_subslice_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return Vec::new();
     }
+    let finder = memchr::memmem::Finder::new(needle);
     let mut out = Vec::new();
-    for i in 0..=haystack.len() - needle.len() {
-        if &haystack[i..i + needle.len()] == needle {
-            out.push(i);
-        }
+    let mut pos = 0;
+    while pos + needle.len() <= haystack.len() {
+        let Some(rel) = finder.find(&haystack[pos..]) else {
+            break;
+        };
+        out.push(pos + rel);
+        pos += rel + 1;
     }
     out
 }

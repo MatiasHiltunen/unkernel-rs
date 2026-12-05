@@ -538,6 +538,142 @@ impl std::fmt::Debug for DiskSnapshot {
 }
 
 impl DiskSnapshot {
+    pub(crate) fn write_binary(&self, out: &mut impl io::Write) -> Result<()> {
+        if self.size > MAX_SNAPSHOT_DISK_SIZE || self.dirty_blocks.len() > MAX_SNAPSHOT_DIRTY_BLOCKS
+        {
+            bail!("snapshot disk exceeds its archive budget");
+        }
+        out.write_all(&self.size.to_le_bytes())?;
+        let has_base = u8::from(self.base_file.is_some());
+        out.write_all(&[has_base])?;
+        out.write_all(&(self.dirty_blocks.len() as u32).to_le_bytes())?;
+        if let Some(file) = &self.base_file {
+            let mut remaining = MAX_SNAPSHOT_BASE_BYTES;
+            visit_disk_data(
+                file,
+                self.size,
+                wasmtime::Error::from,
+                |offset, bytes| {
+                    remaining = remaining
+                        .checked_sub(bytes.len() as u64)
+                        .ok_or_else(|| wasmtime::format_err!("snapshot base disk exceeds its archive budget"))?;
+                    out.write_all(&offset.to_le_bytes())?;
+                    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+                    out.write_all(bytes)?;
+                    Ok(())
+                },
+            )?;
+            out.write_all(&u64::MAX.to_le_bytes())?;
+            out.write_all(&0u32.to_le_bytes())?;
+        }
+        let mut dirty: Vec<(u64, &[u8; COW_BLOCK_SIZE])> = self
+            .dirty_blocks
+            .iter()
+            .map(|(&idx, blk)| (idx, blk.as_ref()))
+            .collect();
+        dirty.sort_by_key(|(idx, _)| *idx);
+        for (idx, blk) in dirty {
+            let trimmed = blk
+                .iter()
+                .rposition(|&b| b != 0)
+                .map_or(0, |end| end + 1);
+            out.write_all(&idx.to_le_bytes())?;
+            out.write_all(&(trimmed as u16).to_le_bytes())?;
+            out.write_all(&blk[..trimmed])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_binary(reader: &mut impl Read) -> Result<Self> {
+        let mut u64_buf = [0u8; 8];
+        let mut u32_buf = [0u8; 4];
+        let mut u16_buf = [0u8; 2];
+        let mut u8_buf = [0u8; 1];
+
+        reader.read_exact(&mut u64_buf)?;
+        let size = u64::from_le_bytes(u64_buf);
+        if size > MAX_SNAPSHOT_DISK_SIZE {
+            bail!("snapshot disk exceeds its size limit");
+        }
+        reader.read_exact(&mut u8_buf)?;
+        let has_base = match u8_buf[0] {
+            0 => false,
+            1 => true,
+            _ => bail!("invalid snapshot disk header flags"),
+        };
+        reader.read_exact(&mut u32_buf)?;
+        let dirty_count = u32::from_le_bytes(u32_buf) as usize;
+        if dirty_count > MAX_SNAPSHOT_DIRTY_BLOCKS {
+            bail!("snapshot dirty disk blocks exceed their archive budget");
+        }
+
+        let base_file = if has_base {
+            let file = snapshot_base_file(0)?;
+            let mut end = 0u64;
+            let mut has_partial_chunk = false;
+            let mut remaining = MAX_SNAPSHOT_BASE_BYTES;
+            let mut chunk_buf = Vec::new();
+            loop {
+                reader.read_exact(&mut u64_buf)?;
+                let offset = u64::from_le_bytes(u64_buf);
+                reader.read_exact(&mut u32_buf)?;
+                let len = u32::from_le_bytes(u32_buf) as usize;
+                if offset == u64::MAX && len == 0 {
+                    break;
+                }
+                if offset < end
+                    || has_partial_chunk
+                    || !offset.is_multiple_of(SNAPSHOT_CHUNK_SIZE as u64)
+                    || len == 0
+                    || len > SNAPSHOT_CHUNK_SIZE
+                {
+                    bail!("invalid snapshot base data range");
+                }
+                end = offset
+                    .checked_add(len as u64)
+                    .filter(|&end| end <= size)
+                    .ok_or_else(|| wasmtime::format_err!("snapshot base data exceeds disk size"))?;
+                remaining = remaining
+                    .checked_sub(len as u64)
+                    .ok_or_else(|| wasmtime::format_err!("snapshot base disk exceeds its archive budget"))?;
+                chunk_buf.resize(len, 0);
+                reader.read_exact(&mut chunk_buf)?;
+                file_write_all_at(&file, &chunk_buf, offset)?;
+                has_partial_chunk = len < SNAPSHOT_CHUNK_SIZE;
+            }
+            if end > size || (has_partial_chunk && end != size) {
+                bail!("invalid snapshot base data range");
+            }
+            file.set_len(size)?;
+            Some(Arc::new(file))
+        } else {
+            None
+        };
+
+        let max_blocks = size.div_ceil(COW_BLOCK_SIZE as u64);
+        let mut dirty_blocks = DirtyBlocks::with_capacity(dirty_count);
+        for _ in 0..dirty_count {
+            reader.read_exact(&mut u64_buf)?;
+            let idx = u64::from_le_bytes(u64_buf);
+            reader.read_exact(&mut u16_buf)?;
+            let trimmed = u16::from_le_bytes(u16_buf) as usize;
+            if trimmed > COW_BLOCK_SIZE || idx >= max_blocks {
+                bail!("invalid snapshot dirty block");
+            }
+            let mut block = [0u8; COW_BLOCK_SIZE];
+            reader.read_exact(&mut block[..trimmed])?;
+            if dirty_blocks.insert(idx, Arc::new(block)).is_some() {
+                bail!("duplicate snapshot dirty block index");
+            }
+        }
+        Ok(Self {
+            base_path: PathBuf::new(),
+            size,
+            base_file,
+            dirty_blocks,
+        })
+    }
+
     pub(crate) fn with_runtime_backing(&self, backing: Option<&Path>) -> Result<Self> {
         if self.base_file.is_none() && backing.is_none() {
             bail!("snapshot without an embedded disk image needs a configured data disk");
@@ -556,15 +692,61 @@ impl DiskSnapshot {
     }
 }
 
+/// Read-only backing for verified distro images: either a private in-memory buffer (for small
+/// images like `alpine.erofs`, avoiding temp-file copies and syscalls) or a file handle.
+#[derive(Clone)]
+pub(crate) enum ReadOnlyBacking {
+    File(Arc<File>),
+    Bytes(Arc<[u8]>),
+}
+
+impl ReadOnlyBacking {
+    pub(crate) fn len(&self) -> io::Result<u64> {
+        match self {
+            Self::File(file) => Ok(file.metadata()?.len()),
+            Self::Bytes(bytes) => Ok(bytes.len() as u64),
+        }
+    }
+
+    pub(crate) fn read_exact_at(&self, dst: &mut [u8], off: u64) -> io::Result<()> {
+        match self {
+            Self::File(file) => file_read_exact_at(file, dst, off),
+            Self::Bytes(bytes) => {
+                let start = usize::try_from(off).map_err(|_| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "offset out of range")
+                })?;
+                let end = start.checked_add(dst.len()).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::UnexpectedEof, "read range overflow")
+                })?;
+                let slice = bytes.get(start..end).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading block device",
+                    )
+                })?;
+                dst.copy_from_slice(slice);
+                Ok(())
+            }
+        }
+    }
+
+    fn as_file(&self) -> Option<&Arc<File>> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Bytes(_) => None,
+        }
+    }
+}
+
 /// Host block device backing `/dev/wda`, `/dev/wdb`, etc.
 pub struct BlockDevice {
     base_path: PathBuf,
-    file: Arc<File>,
+    backing: ReadOnlyBacking,
     private_base: bool,
     direct_writes: Mutex<()>,
     pub size: u64,
     pub read_only: bool,
-    /// When `Some`, writes go to an in-memory 4 KiB copy-on-write overlay and never mutate `file`.
+    /// When `Some`, writes go to an in-memory 4 KiB copy-on-write overlay and never mutate `backing`.
     cow: Option<Mutex<DirtyBlocks>>,
 }
 
@@ -575,16 +757,33 @@ impl BlockDevice {
     }
 
     pub(crate) fn from_readonly_file(path: &Path, file: Arc<File>) -> Result<Self> {
-        let size = file.metadata()?.len();
+        Self::from_readonly_backing(path, ReadOnlyBacking::File(file))
+    }
+
+    pub(crate) fn from_readonly_backing(path: &Path, backing: ReadOnlyBacking) -> Result<Self> {
+        let size = backing.len()?;
         Ok(Self {
             base_path: path.to_path_buf(),
-            file,
+            backing,
             private_base: false,
             direct_writes: Mutex::new(()),
             size,
             read_only: true,
             cow: None,
         })
+    }
+
+    /// Zero-copy read slice when backed directly by an immutable in-memory buffer.
+    pub(crate) fn readonly_slice(&self, off: u64, len: usize) -> Option<&[u8]> {
+        if self.cow.is_some() {
+            return None;
+        }
+        let ReadOnlyBacking::Bytes(bytes) = &self.backing else {
+            return None;
+        };
+        let start = usize::try_from(off).ok()?;
+        let end = start.checked_add(len)?;
+        bytes.get(start..end)
     }
 
     /// Open a persistent data disk (read-write, read-only, or in-memory snapshot COW).
@@ -594,7 +793,7 @@ impl BlockDevice {
             let size = file.metadata()?.len();
             Ok(Self {
                 base_path: path.to_path_buf(),
-                file: Arc::new(file),
+                backing: ReadOnlyBacking::File(Arc::new(file)),
                 private_base: false,
                 direct_writes: Mutex::new(()),
                 size,
@@ -614,7 +813,7 @@ impl BlockDevice {
             let size = file.metadata()?.len();
             Ok(Self {
                 base_path: path.to_path_buf(),
-                file: Arc::new(file),
+                backing: ReadOnlyBacking::File(Arc::new(file)),
                 private_base: false,
                 direct_writes: Mutex::new(()),
                 size,
@@ -641,7 +840,7 @@ impl BlockDevice {
         };
         Ok(Self {
             base_path: snap.base_path.clone(),
-            file,
+            backing: ReadOnlyBacking::File(file),
             private_base: snap.base_file.is_some(),
             direct_writes: Mutex::new(()),
             size: snap.size,
@@ -657,20 +856,26 @@ impl BlockDevice {
             .cow
             .as_ref()
             .map_or_else(HashMap::new, |overlay| overlay.lock().unwrap().clone());
-        let base_file = if self.private_base {
-            Arc::clone(&self.file)
-        } else {
-            if !self.read_only && self.cow.is_none() {
-                self.file.sync_data()?;
+        let base_file = match &self.backing {
+            ReadOnlyBacking::File(backing_file) if self.private_base => Arc::clone(backing_file),
+            ReadOnlyBacking::File(backing_file) => {
+                if !self.read_only && self.cow.is_none() {
+                    backing_file.sync_data()?;
+                }
+                let file = snapshot_base_file(self.size)?;
+                visit_disk_data(
+                    backing_file,
+                    self.size,
+                    |error| error,
+                    |offset, bytes| file_write_all_at(&file, bytes, offset),
+                )?;
+                Arc::new(file)
             }
-            let file = snapshot_base_file(self.size)?;
-            visit_disk_data(
-                &self.file,
-                self.size,
-                |error| error,
-                |offset, bytes| file_write_all_at(&file, bytes, offset),
-            )?;
-            Arc::new(file)
+            ReadOnlyBacking::Bytes(bytes) => {
+                let file = snapshot_base_file(self.size)?;
+                file_write_all_at(&file, bytes, 0)?;
+                Arc::new(file)
+            }
         };
         Ok(DiskSnapshot {
             base_path: self.base_path.clone(),
@@ -694,18 +899,26 @@ impl BlockDevice {
             while !dst.is_empty() {
                 let blk_idx = off / COW_BLOCK_SIZE as u64;
                 let in_blk = (off % COW_BLOCK_SIZE as u64) as usize;
-                let take = (COW_BLOCK_SIZE - in_blk).min(dst.len());
                 if let Some(blk) = cow.get(&blk_idx) {
+                    let take = (COW_BLOCK_SIZE - in_blk).min(dst.len());
                     dst[..take].copy_from_slice(&blk[in_blk..in_blk + take]);
+                    off += take as u64;
+                    dst = &mut dst[take..];
                 } else {
-                    file_read_exact_at(&self.file, &mut dst[..take], off)?;
+                    let mut run = (COW_BLOCK_SIZE - in_blk).min(dst.len());
+                    let mut next_blk = blk_idx + 1;
+                    while run < dst.len() && !cow.contains_key(&next_blk) {
+                        run = (run + COW_BLOCK_SIZE).min(dst.len());
+                        next_blk += 1;
+                    }
+                    self.backing.read_exact_at(&mut dst[..run], off)?;
+                    off += run as u64;
+                    dst = &mut dst[run..];
                 }
-                off += take as u64;
-                dst = &mut dst[take..];
             }
             Ok(())
         } else {
-            file_read_exact_at(&self.file, dst, off)
+            self.backing.read_exact_at(dst, off)
         }
     }
 
@@ -721,7 +934,8 @@ impl BlockDevice {
         } else {
             let _writes = self.direct_writes.lock().unwrap();
             self.check_write_range(off, src.len() as u64, None)?;
-            file_write_all_at(&self.file, src, off)
+            let file = self.backing.as_file().ok_or_else(erofs_error)?;
+            file_write_all_at(file, src, off)
         }
     }
 
@@ -738,6 +952,11 @@ impl BlockDevice {
         let mut cow = self.cow.as_ref().map(|overlay| overlay.lock().unwrap());
         self.check_write_range(offset, bytes, cow.as_deref())?;
         let _direct = cow.is_none().then(|| self.direct_writes.lock().unwrap());
+        let direct_file = if cow.is_none() {
+            Some(self.backing.as_file().ok_or_else(erofs_error)?)
+        } else {
+            None
+        };
         let mut buf = vec![0; bytes.min(65536) as usize];
         for range in segments {
             for addr in range.clone().step_by(65536) {
@@ -746,8 +965,8 @@ impl BlockDevice {
                 read(addr, chunk);
                 if let Some(cow) = &mut cow {
                     self.write_cow(cow, offset, chunk)?;
-                } else {
-                    file_write_all_at(&self.file, chunk, offset)?;
+                } else if let Some(file) = direct_file {
+                    file_write_all_at(file, chunk, offset)?;
                 }
                 offset += count as u64;
             }
@@ -764,11 +983,13 @@ impl BlockDevice {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
                     let mut buf = Box::new([0u8; COW_BLOCK_SIZE]);
-                    let blk_off = blk_idx * COW_BLOCK_SIZE as u64;
-                    let valid_len =
-                        ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
-                    if valid_len > 0 {
-                        file_read_exact_at(&self.file, &mut buf[..valid_len], blk_off)?;
+                    if !(in_blk == 0 && take == COW_BLOCK_SIZE) {
+                        let blk_off = blk_idx * COW_BLOCK_SIZE as u64;
+                        let valid_len =
+                            ((self.size.saturating_sub(blk_off)) as usize).min(COW_BLOCK_SIZE);
+                        if valid_len > 0 && !(in_blk == 0 && take >= valid_len) {
+                            self.backing.read_exact_at(&mut buf[..valid_len], blk_off)?;
+                        }
                     }
                     v.insert(Arc::from(buf))
                 }
@@ -813,7 +1034,10 @@ impl BlockDevice {
         if self.read_only || self.cow.is_some() {
             return Ok(());
         }
-        self.file.sync_data()
+        if let Some(file) = self.backing.as_file() {
+            file.sync_data()?;
+        }
+        Ok(())
     }
 
     pub fn write_zeroes(&self, mut off: u64, mut len: u64) -> std::io::Result<()> {
@@ -823,13 +1047,18 @@ impl BlockDevice {
         let mut cow = self.cow.as_ref().map(|cow| cow.lock().unwrap());
         self.check_write_range(off, len, cow.as_deref())?;
         let _direct = cow.is_none().then(|| self.direct_writes.lock().unwrap());
+        let direct_file = if cow.is_none() {
+            Some(self.backing.as_file().ok_or_else(erofs_error)?)
+        } else {
+            None
+        };
         let zeros = [0u8; 65536];
         while len > 0 {
             let n = len.min(zeros.len() as u64) as usize;
             if let Some(cow) = &mut cow {
                 self.write_cow(cow, off, &zeros[..n])?;
-            } else {
-                file_write_all_at(&self.file, &zeros[..n], off)?;
+            } else if let Some(file) = direct_file {
+                file_write_all_at(file, &zeros[..n], off)?;
             }
             off += n as u64;
             len -= n as u64;
@@ -846,12 +1075,12 @@ impl BlockDevice {
             return self.write_zeroes(off, len);
         }
         #[cfg(target_os = "linux")]
-        {
+        if let Some(file) = self.backing.as_file() {
             use std::os::unix::io::AsRawFd;
             let _writes = self.direct_writes.lock().unwrap();
             let rc = unsafe {
                 libc::fallocate(
-                    self.file.as_raw_fd(),
+                    file.as_raw_fd(),
                     libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
                     off as libc::off_t,
                     len as libc::off_t,

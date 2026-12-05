@@ -1,5 +1,5 @@
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::time::Duration;
@@ -230,7 +230,7 @@ pub(super) fn copy_verified(
     size: u64,
 ) -> Result<()> {
     let expected = sha256(digest)?;
-    let mut hash = Sha256::new();
+    let mut hash = Sha256Context::new(&SHA256);
     let mut remaining = size;
     let mut buf = [0; 65536];
     while remaining > 0 {
@@ -243,7 +243,9 @@ pub(super) fn copy_verified(
         hash.update(&buf[..n]);
         remaining -= n as u64;
     }
-    if reader.read(&mut buf[..1])? != 0 || format!("{:x}", hash.finalize()) != expected {
+    if reader.read(&mut buf[..1])? != 0
+        || crate::cache::encode_hex_lower(hash.finish().as_ref()) != expected
+    {
         bail!("OCI blob size or SHA-256 mismatch");
     }
     Ok(())
@@ -256,7 +258,7 @@ pub(super) fn read_json(reader: impl Read, limit: u64, expected: Option<&str>) -
         bail!("OCI JSON exceeds size limit");
     }
     if let Some(digest) = expected
-        && format!("{:x}", Sha256::digest(&bytes)) != sha256(digest)?
+        && crate::cache::sha256_hex(&bytes) != sha256(digest)?
     {
         bail!("OCI JSON digest mismatch");
     }
@@ -289,7 +291,7 @@ mod tests {
     #[test]
     fn descriptors_match_exact_bytes_and_size() -> Result<()> {
         let bytes = b"example blob";
-        let digest = format!("sha256:{:x}", Sha256::digest(bytes));
+        let digest = format!("sha256:{}", crate::cache::sha256_hex(bytes));
         let size = bytes.len() as u64;
         copy_verified(&bytes[..], io::sink(), &digest, size)?;
         assert!(copy_verified(&bytes[..], io::sink(), &digest, size - 1).is_err());

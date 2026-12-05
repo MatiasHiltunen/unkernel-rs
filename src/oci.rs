@@ -8,7 +8,6 @@
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -561,15 +560,13 @@ pub fn fetch_oci_rootfs(
     offline: bool,
 ) -> Result<OciRootfs> {
     let parsed = parse_image_ref(image_ref)?;
-    let mut hasher = Sha256::new();
-    hasher.update(
+    let key = crate::cache::sha256_hex(
         format!(
             "{}/{}:{}@{}",
             parsed.registry, parsed.repository, parsed.reference, arch
         )
         .as_bytes(),
     );
-    let key = format!("{:x}", hasher.finalize());
     fs::create_dir_all(cache_dir)?;
     let parent = Dir::open_ambient_dir(cache_dir, cap_tempfile::ambient_authority())?;
     if let Err(e) = parent.create_dir("oci-v2")

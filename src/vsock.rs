@@ -4,6 +4,7 @@
 use crate::limits::{FrameQueue, Workers};
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -140,8 +141,6 @@ type RaiseIrqFn = Arc<dyn Fn() + Send + Sync>;
 type ListenerHandler = Arc<dyn Fn(VsockStream) + Send + Sync>;
 
 struct HostState {
-    guest_cid: u64,
-    max_payload: usize,
     probed: bool,
     closed: bool,
     next_port: u32,
@@ -152,6 +151,8 @@ struct HostState {
 
 /// Host-side virtio-vsock multiplexer bridged to `wasm_driver_vsock_*`.
 pub struct VsockHost {
+    guest_cid: AtomicU64,
+    max_payload: AtomicUsize,
     state: Mutex<HostState>,
     handlers: Arc<Workers>,
     raise_irq: RaiseIrqFn,
@@ -160,10 +161,10 @@ pub struct VsockHost {
 impl VsockHost {
     pub fn new(raise_irq: RaiseIrqFn) -> Arc<Self> {
         Arc::new(Self {
+            guest_cid: AtomicU64::new(VSOCK_GUEST_CID),
+            max_payload: AtomicUsize::new(16384),
             handlers: Arc::default(),
             state: Mutex::new(HostState {
-                guest_cid: VSOCK_GUEST_CID,
-                max_payload: 16384,
                 probed: false,
                 closed: false,
                 next_port: FIRST_HOST_PORT,
@@ -177,12 +178,15 @@ impl VsockHost {
 
     /// Called from `wasm_driver_vsock_init(guest_cid, rx_max)`.
     pub fn driver_init(&self, guest_cid: u32, rx_max: u32) -> i32 {
+        self.guest_cid.store(guest_cid as u64, Ordering::Release);
+        if (rx_max as usize) > VSOCK_HEADER_SIZE {
+            self.max_payload.store(
+                ((rx_max as usize) - VSOCK_HEADER_SIZE).min(65536),
+                Ordering::Release,
+            );
+        }
         let mut st = self.state.lock().unwrap();
         st.probed = true;
-        st.guest_cid = guest_cid as u64;
-        if (rx_max as usize) > VSOCK_HEADER_SIZE {
-            st.max_payload = ((rx_max as usize) - VSOCK_HEADER_SIZE).min(65536);
-        }
         0
     }
 
@@ -191,8 +195,8 @@ impl VsockHost {
         let st = self.state.lock().unwrap();
         if st.probed {
             Some((
-                st.guest_cid as u32,
-                (st.max_payload + VSOCK_HEADER_SIZE) as u32,
+                self.guest_cid.load(Ordering::Acquire) as u32,
+                (self.max_payload.load(Ordering::Acquire) + VSOCK_HEADER_SIZE) as u32,
             ))
         } else {
             None
@@ -218,10 +222,23 @@ impl VsockHost {
 
     /// Called from `wasm_driver_vsock_send(pkt)` when the guest transmits a packet to the host.
     pub fn driver_send(self: &Arc<Self>, pkt: &[u8]) -> i32 {
-        let Some(h) = VsockHeader::decode(pkt) else {
+        if pkt.len() < VSOCK_HEADER_SIZE {
+            return 0;
+        }
+        let hdr: &[u8; VSOCK_HEADER_SIZE] = pkt[..VSOCK_HEADER_SIZE].try_into().unwrap();
+        self.driver_send_parts(hdr, &pkt[VSOCK_HEADER_SIZE..])
+    }
+
+    /// Zero-allocation header + payload variant of [`Self::driver_send`].
+    pub fn driver_send_parts(
+        self: &Arc<Self>,
+        hdr: &[u8; VSOCK_HEADER_SIZE],
+        payload: &[u8],
+    ) -> i32 {
+        let Some(h) = VsockHeader::decode(hdr) else {
             return 0;
         };
-        if h.dst_cid != VSOCK_HOST_CID || (h.len as usize) != pkt.len() - VSOCK_HEADER_SIZE {
+        if h.dst_cid != VSOCK_HOST_CID || (h.len as usize) != payload.len() {
             return 0;
         }
         if h.pkt_type != TYPE_STREAM {
@@ -236,7 +253,7 @@ impl VsockHost {
             if h.op == OP_REQUEST {
                 self.reset_conn(&conn);
             } else {
-                self.handle_conn_packet(&conn, h, &pkt[VSOCK_HEADER_SIZE..]);
+                self.handle_conn_packet(&conn, h, payload);
             }
             return 0;
         }
@@ -397,12 +414,14 @@ impl VsockHost {
         }
     }
 
+    fn queue_to_guest_no_irq(&self, pkt: Vec<u8>) -> bool {
+        let mut st = self.state.lock().unwrap();
+        !st.closed && st.to_guest.push(pkt)
+    }
+
     fn queue_to_guest(&self, pkt: Vec<u8>) -> bool {
-        {
-            let mut st = self.state.lock().unwrap();
-            if st.closed || !st.to_guest.push(pkt) {
-                return false;
-            }
+        if !self.queue_to_guest_no_irq(pkt) {
+            return false;
         }
         (self.raise_irq)();
         true
@@ -430,7 +449,19 @@ impl VsockHost {
             c.sent_fwd = c.fwd_cnt;
             c.fwd_cnt
         };
-        let guest_cid = self.state.lock().unwrap().guest_cid;
+        self.send_conn_packet_with_fwd(conn, op, flags, fwd_cnt, payload, true)
+    }
+
+    fn send_conn_packet_with_fwd(
+        &self,
+        conn: &ConnHandle,
+        op: u16,
+        flags: u32,
+        fwd_cnt: u32,
+        payload: &[u8],
+        raise_irq: bool,
+    ) -> bool {
+        let guest_cid = self.guest_cid.load(Ordering::Acquire);
         let hdr = VsockHeader {
             src_cid: VSOCK_HOST_CID,
             dst_cid: guest_cid,
@@ -443,7 +474,11 @@ impl VsockHost {
             buf_alloc: DEFAULT_BUF_ALLOC,
             fwd_cnt,
         };
-        let queued = self.queue_to_guest(hdr.encode(payload));
+        let queued = if raise_irq {
+            self.queue_to_guest(hdr.encode(payload))
+        } else {
+            self.queue_to_guest_no_irq(hdr.encode(payload))
+        };
         if !queued && op != OP_RST {
             self.reset_conn(conn);
         }
@@ -598,9 +633,13 @@ impl VsockStream {
                 let remaining = remaining_time(deadline, "vsock read timed out")?;
                 if !c.rx_buf.is_empty() {
                     let take = buf.len().min(c.rx_buf.len());
-                    for dst in buf.iter_mut().take(take) {
-                        *dst = c.rx_buf.pop_front().unwrap();
+                    let (front, back) = c.rx_buf.as_slices();
+                    let first = take.min(front.len());
+                    buf[..first].copy_from_slice(&front[..first]);
+                    if first < take {
+                        buf[first..take].copy_from_slice(&back[..take - first]);
                     }
+                    c.rx_buf.drain(..take);
                     c.fwd_cnt = c.fwd_cnt.wrapping_add(take as u32);
                     let in_flight = c.rx_cnt.wrapping_sub(c.sent_fwd);
                     let need_update = c.state == ConnState::Established
@@ -655,20 +694,36 @@ impl VsockStream {
 
     /// Write all of `data` respecting peer credit flow control and `max_payload`.
     pub fn write_all_deadline(&self, mut data: &[u8], deadline: Option<Instant>) -> io::Result<()> {
-        let max_payload = self.lease.host.state.lock().unwrap().max_payload;
+        let max_payload = self.lease.host.max_payload.load(Ordering::Acquire);
+        let mut queued_any = false;
         while !data.is_empty() {
-            let chunk_len = {
+            let (chunk_len, fwd_cnt) = {
                 let mut c = self.lease.conn.inner.lock().unwrap();
                 let mut asked_credit = false;
                 loop {
-                    let remaining = remaining_time(deadline, "vsock write timed out")?;
+                    let remaining = match remaining_time(deadline, "vsock write timed out") {
+                        Ok(r) => r,
+                        Err(e) => {
+                            drop(c);
+                            if queued_any {
+                                (self.lease.host.raise_irq)();
+                            }
+                            return Err(e);
+                        }
+                    };
                     if c.state == ConnState::Closed {
-                        return Err(io::Error::new(
-                            c.error.unwrap_or(io::ErrorKind::BrokenPipe),
-                            "vsock closed",
-                        ));
+                        let kind = c.error.unwrap_or(io::ErrorKind::BrokenPipe);
+                        drop(c);
+                        if queued_any {
+                            (self.lease.host.raise_irq)();
+                        }
+                        return Err(io::Error::new(kind, "vsock closed"));
                     }
                     if c.peer_shut_rcv {
+                        drop(c);
+                        if queued_any {
+                            (self.lease.host.raise_irq)();
+                        }
                         return Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "guest shut down receive side",
@@ -678,11 +733,16 @@ impl VsockStream {
                     if credit > 0 {
                         let n = credit.min(max_payload).min(data.len());
                         c.tx_cnt = c.tx_cnt.wrapping_add(n as u32);
-                        break n;
+                        c.sent_fwd = c.fwd_cnt;
+                        break (n, c.fwd_cnt);
                     }
                     if !asked_credit {
                         asked_credit = true;
                         drop(c);
+                        if queued_any {
+                            (self.lease.host.raise_irq)();
+                            queued_any = false;
+                        }
                         self.lease.host.send_conn_packet(
                             &self.lease.conn,
                             OP_CREDIT_REQUEST,
@@ -701,14 +761,24 @@ impl VsockStream {
                     }
                 }
             };
-            if !self
-                .lease
-                .host
-                .send_conn_packet(&self.lease.conn, OP_RW, 0, &data[..chunk_len])
-            {
+            if !self.lease.host.send_conn_packet_with_fwd(
+                &self.lease.conn,
+                OP_RW,
+                0,
+                fwd_cnt,
+                &data[..chunk_len],
+                false,
+            ) {
+                if queued_any {
+                    (self.lease.host.raise_irq)();
+                }
                 return Err(io::Error::other("vsock transmit queue is full or closed"));
             }
+            queued_any = true;
             data = &data[chunk_len..];
+        }
+        if queued_any {
+            (self.lease.host.raise_irq)();
         }
         Ok(())
     }

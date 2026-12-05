@@ -318,6 +318,7 @@ impl CommonVmArgs {
             require_sandbox: self.require_sandbox,
             forward_console: self.console,
             tcp_console: self.tcp_console.clone(),
+            ..VmConfig::default()
         })
     }
 }
@@ -490,6 +491,44 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Launch a native GPU-accelerated display window (`wgpu` + `egui` HUD) attached to the VM
+    Ui {
+        #[command(flatten)]
+        vm: CommonVmArgs,
+
+        /// Initial guest framebuffer / virtio-gpu display width in pixels
+        #[arg(long, default_value_t = 1024)]
+        width: u32,
+
+        /// Initial guest framebuffer / virtio-gpu display height in pixels
+        #[arg(long, default_value_t = 768)]
+        height: u32,
+
+        /// Target UI refresh rate (frames per second)
+        #[arg(long, default_value_t = 60)]
+        fps: u32,
+
+        /// Disable virtio-gpu (/dev/dri/card0) and expose only /dev/fb0
+        #[arg(long)]
+        no_virtio_gpu: bool,
+
+        /// Disable Tier-3 native ash Vulkan host (auto-enabled when built with `--features vulkan`)
+        #[arg(long)]
+        no_vulkan: bool,
+
+        /// Require Tier-3 native ash Vulkan host for kwvk (AF_VSOCK:1018; requires `--features vulkan`)
+        #[arg(long)]
+        vulkan: bool,
+
+        /// Start with the live inspector sidebar collapsed (toggle anytime with F12)
+        #[arg(long)]
+        no_inspector: bool,
+
+        /// Optional initial command to execute inside the guest once the UI window opens
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -613,6 +652,113 @@ fn run() -> Result<i32> {
             run_steps,
             json,
         } => cmd_lab(vm, nodes, node_names, pcap, run_steps, json),
+        Commands::Ui {
+            vm,
+            width,
+            height,
+            fps,
+            no_virtio_gpu,
+            no_vulkan,
+            vulkan,
+            no_inspector,
+            cmd,
+        } => cmd_ui(
+            vm,
+            width,
+            height,
+            fps,
+            no_virtio_gpu,
+            no_vulkan,
+            vulkan,
+            no_inspector,
+            cmd,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_ui(
+    vm_args: CommonVmArgs,
+    width: u32,
+    height: u32,
+    fps: u32,
+    no_virtio_gpu: bool,
+    no_vulkan: bool,
+    vulkan: bool,
+    no_inspector: bool,
+    cmd: Vec<String>,
+) -> Result<i32> {
+    #[cfg(not(feature = "ui"))]
+    {
+        let _ = (
+            vm_args,
+            width,
+            height,
+            fps,
+            no_virtio_gpu,
+            no_vulkan,
+            vulkan,
+            no_inspector,
+            cmd,
+        );
+        bail!(
+            "the `ui` subcommand requires building with `--features ui` (or `--features full-gpu` for native ash Vulkan)"
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    {
+        let mut cfg = vm_args.to_vm_config()?;
+        let persistent_writable_disk = cfg.data_disk.is_some()
+            && !cfg.data_disk_ro
+            && !cfg.data_disk_snapshot;
+        cfg.display = Some(unkernel_rs::DisplaySize {
+            width,
+            height,
+            dpi: Some(96),
+        });
+        cfg.input = true;
+        cfg.virtio_gpu = !no_virtio_gpu;
+        #[cfg(feature = "vulkan")]
+        {
+            cfg.vulkan = !no_vulkan;
+            let _ = vulkan;
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = no_vulkan;
+            cfg.vulkan = vulkan;
+        }
+
+        let vm = Arc::new(Vm::boot(cfg)?);
+        if !cmd.is_empty() {
+            let vm_bg = vm.clone();
+            std::thread::Builder::new()
+                .name("unkernel-ui-init-cmd".into())
+                .spawn(move || {
+                    let opts = ExecOptions::new(&cmd[0], &cmd[1..]);
+                    let _ = vm_bg.exec(&opts);
+                })
+                .ok();
+        }
+        let ui_cfg = unkernel_rs::UiConfig {
+            title: format!(
+                "unkernel-rs — {} ({} vCPU, {} MiB)",
+                vm_args.distro, vm_args.cpus, vm_args.mem
+            ),
+            window_width: width.saturating_add(if no_inspector { 40 } else { 380 }).max(960),
+            window_height: height.saturating_add(72).max(600),
+            show_inspector: !no_inspector,
+            target_fps: fps,
+        };
+        let res = unkernel_rs::run_ui(vm.clone(), ui_cfg);
+        if persistent_writable_disk {
+            vm.shutdown();
+        } else {
+            vm.terminate();
+        }
+        res?;
+        Ok(0)
     }
 }
 
@@ -724,6 +870,8 @@ fn cmd_exec(
     };
 
     let cfg = vm_args.to_vm_config()?;
+    let persistent_writable_disk =
+        cfg.data_disk.is_some() && !cfg.data_disk_ro && !cfg.data_disk_snapshot;
     let vm = Vm::boot(cfg)?;
 
     let mut exec_opts = ExecOptions::new(&cmd[0], &cmd[1..]);
@@ -748,7 +896,11 @@ fn cmd_exec(
         }
         committed = true;
     }
-    vm.shutdown();
+    if persistent_writable_disk {
+        vm.shutdown();
+    } else {
+        vm.terminate();
+    }
 
     if json {
         let payload = serde_json::json!({
@@ -1340,7 +1492,7 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
     }
     let jit_stats = vm_jit.jit_stats();
     let peak_rss = peak_rss_mib();
-    vm_jit.shutdown();
+    vm_jit.terminate();
 
     // 2. JIT OFF (interpreter-only) benchmark for apples-to-apples comparison
     let mut cfg_nojit = vm_args.to_vm_config()?;
@@ -1353,7 +1505,7 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
     if r_cpu_nojit.exit_code != Some(0) {
         bail!("interpreter benchmark failed");
     }
-    vm_nojit.shutdown();
+    vm_nojit.terminate();
 
     // 3. Native host baseline (when not Landlock-sandboxed)
     let native_ms = if !vm_args.sandbox && !vm_args.require_sandbox {

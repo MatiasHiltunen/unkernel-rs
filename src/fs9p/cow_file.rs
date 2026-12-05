@@ -25,6 +25,12 @@ pub(super) struct CowFile {
     blocks: Blocks,
 }
 
+#[inline]
+fn is_nonzero_block(block: &[u8]) -> bool {
+    let (chunks, tail) = block.as_chunks::<8>();
+    chunks.iter().any(|c| u64::from_ne_bytes(*c) != 0) || tail.iter().any(|&b| b != 0)
+}
+
 impl CowFile {
     pub(super) fn block_count(&self) -> usize {
         self.blocks.len()
@@ -38,17 +44,32 @@ impl CowFile {
             len,
             ..Self::default()
         };
-        for offset in (0..len).step_by(BLOCK_SIZE) {
-            let mut block = [0; BLOCK_SIZE];
-            let count = (len - offset).min(BLOCK_SIZE as u64) as usize;
-            file_read_exact_at(file, &mut block[..count], offset).map_err(io_to_errno)?;
-            if block.iter().any(|&byte| byte != 0) {
-                if data.block_count() == budget {
-                    return Err(ENOSPC);
+        if len == 0 {
+            return Ok(data);
+        }
+        const CHUNK_BYTES: usize = 32 * BLOCK_SIZE; // 128 KiB per syscall
+        let buf_len = (len as usize).min(CHUNK_BYTES);
+        let mut buf = vec![0u8; buf_len];
+        let mut offset = 0u64;
+        while offset < len {
+            let chunk_len = ((len - offset) as usize).min(buf.len());
+            file_read_exact_at(file, &mut buf[..chunk_len], offset).map_err(io_to_errno)?;
+            let mut pos = 0usize;
+            while pos < chunk_len {
+                let take = (chunk_len - pos).min(BLOCK_SIZE);
+                let slice = &buf[pos..pos + take];
+                if is_nonzero_block(slice) {
+                    if data.block_count() == budget {
+                        return Err(ENOSPC);
+                    }
+                    let mut block = [0u8; BLOCK_SIZE];
+                    block[..take].copy_from_slice(slice);
+                    data.blocks
+                        .insert((offset + pos as u64) / BLOCK_SIZE as u64, Arc::new(block));
                 }
-                data.blocks
-                    .insert(offset / BLOCK_SIZE as u64, Arc::new(block));
+                pos += take;
             }
+            offset += chunk_len as u64;
         }
         Ok(data)
     }
@@ -144,6 +165,58 @@ impl CowFile {
             }
         }
         Ok(true)
+    }
+
+    pub(super) fn write_binary(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&self.len.to_le_bytes())?;
+        out.write_all(&(self.blocks.len() as u32).to_le_bytes())?;
+        for (&index, block) in &self.blocks {
+            let trimmed = block
+                .iter()
+                .rposition(|&byte| byte != 0)
+                .map_or(0, |end| end + 1);
+            out.write_all(&index.to_le_bytes())?;
+            out.write_all(&(trimmed as u16).to_le_bytes())?;
+            out.write_all(&block[..trimmed])?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_binary(reader: &mut impl Read, budget: usize) -> wasmtime::Result<Self> {
+        let mut u64_buf = [0u8; 8];
+        let mut u32_buf = [0u8; 4];
+        let mut u16_buf = [0u8; 2];
+        reader.read_exact(&mut u64_buf)?;
+        let len = u64::from_le_bytes(u64_buf);
+        if len > MAX_FILE_LEN {
+            wasmtime::bail!("invalid sparse workspace file length");
+        }
+        reader.read_exact(&mut u32_buf)?;
+        let count = u32::from_le_bytes(u32_buf) as usize;
+        if count > budget || count > WORKSPACE_BLOCK_LIMIT {
+            wasmtime::bail!("snapshot workspace exceeds its data limit");
+        }
+        let max_blocks = len.div_ceil(BLOCK_SIZE as u64);
+        let mut blocks = Blocks::new();
+        for _ in 0..count {
+            reader.read_exact(&mut u64_buf)?;
+            let index = u64::from_le_bytes(u64_buf);
+            reader.read_exact(&mut u16_buf)?;
+            let trimmed = u16::from_le_bytes(u16_buf) as usize;
+            if trimmed > BLOCK_SIZE || index >= max_blocks || blocks.contains_key(&index) {
+                wasmtime::bail!("invalid or duplicate workspace file block");
+            }
+            let mut block = [0u8; BLOCK_SIZE];
+            reader.read_exact(&mut block[..trimmed])?;
+            blocks.insert(index, Arc::new(block));
+        }
+        let tail = (len % BLOCK_SIZE as u64) as usize;
+        if tail != 0
+            && let Some(block) = blocks.get_mut(&(len / BLOCK_SIZE as u64))
+        {
+            Arc::make_mut(block)[tail..].fill(0);
+        }
+        Ok(Self { len, blocks })
     }
 
     pub(super) fn write_to(&self, mut file: &File) -> io::Result<()> {

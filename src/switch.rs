@@ -476,6 +476,7 @@ impl VirtualSwitch {
 
         {
             let mut inner = self.inner.lock().unwrap();
+            let has_pcap = inner.pcap.is_some();
             let (src_node, src_ip, src_up, src_drop, src_uplink) =
                 match inner.ports.get_mut(src_port_id) {
                     Some(p) => {
@@ -488,7 +489,7 @@ impl VirtualSwitch {
                         }
                         p.tx_frames += 1;
                         (
-                            p.node.clone(),
+                            has_pcap.then(|| p.node.clone()),
                             u32::from_be_bytes(p.ip),
                             p.link_up,
                             p.drop_pct,
@@ -514,7 +515,7 @@ impl VirtualSwitch {
             }
 
             // Record every L2 frame in PCAPng
-            if let Some(pcap) = inner.pcap.as_mut() {
+            if let (Some(pcap), Some(src_node)) = (inner.pcap.as_mut(), src_node) {
                 pcap.write_packet(frame, &format!("tx:{src_node}"));
             }
             self.total_frames.fetch_add(1, Ordering::Relaxed);

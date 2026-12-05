@@ -270,6 +270,171 @@ const ARCHIVE_WORKSPACE_BLOCK_LIMIT: usize = 2 * WORKSPACE_BLOCK_LIMIT;
 const MAX_WORKSPACES: usize = 64;
 const ARCHIVE_WORKSPACE_METADATA_LIMIT: usize = 4 * MAX_ENTRIES;
 
+pub(crate) fn write_workspace_snapshots_binary(
+    workspaces: &[WorkspaceSnapshot],
+    out: &mut impl Write,
+) -> Result<()> {
+    let blocks: usize = workspaces
+        .iter()
+        .map(|workspace| workspace.layer.block_count())
+        .sum();
+    let metadata: usize = workspaces
+        .iter()
+        .map(|w| w.layer.entries.len() + w.layer.opaque_dirs.len())
+        .sum();
+    if workspaces.len() > MAX_WORKSPACES
+        || metadata > ARCHIVE_WORKSPACE_METADATA_LIMIT
+        || blocks > ARCHIVE_WORKSPACE_BLOCK_LIMIT
+    {
+        bail!("snapshot workspaces exceed their archive budget");
+    }
+    let write_str = |out: &mut dyn Write, s: &str| -> io::Result<()> {
+        out.write_all(&(s.len() as u32).to_le_bytes())?;
+        out.write_all(s.as_bytes())
+    };
+    out.write_all(&(workspaces.len() as u32).to_le_bytes())?;
+    for ws in workspaces {
+        write_str(out, &ws.guest_path)?;
+        out.write_all(&ws.layer.discard_gen.to_le_bytes())?;
+        let mut opaques: Vec<&str> = ws.layer.opaque_dirs.iter().map(String::as_str).collect();
+        opaques.sort_unstable();
+        out.write_all(&(opaques.len() as u32).to_le_bytes())?;
+        for path in opaques {
+            write_str(out, path)?;
+        }
+        out.write_all(&(ws.layer.entries.len() as u32).to_le_bytes())?;
+        for (key, entry) in &ws.layer.entries {
+            write_str(out, key)?;
+            match entry {
+                CowEntry::Whiteout => out.write_all(&[0u8])?,
+                CowEntry::Dir { mode, mtime } => {
+                    out.write_all(&[1u8])?;
+                    out.write_all(&mode.to_le_bytes())?;
+                    out.write_all(&mtime.to_le_bytes())?;
+                }
+                CowEntry::Symlink { target, mtime } => {
+                    if target.len() > MAX_LINK_BYTES {
+                        bail!("excessive workspace link target");
+                    }
+                    out.write_all(&[2u8])?;
+                    out.write_all(&mtime.to_le_bytes())?;
+                    write_str(out, target)?;
+                }
+                CowEntry::File { data, mode, mtime } => {
+                    out.write_all(&[3u8])?;
+                    out.write_all(&mode.to_le_bytes())?;
+                    out.write_all(&mtime.to_le_bytes())?;
+                    data.write_binary(out)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_workspace_snapshots_binary(
+    reader: &mut impl Read,
+) -> Result<Vec<WorkspaceSnapshot>> {
+    let read_u32 = |r: &mut dyn Read| -> io::Result<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    };
+    let read_u64 = |r: &mut dyn Read| -> io::Result<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    };
+    let read_str = |r: &mut dyn Read, max_len: usize| -> Result<String> {
+        let len = read_u32(r)? as usize;
+        if len > max_len {
+            bail!("workspace archive string exceeds limit");
+        }
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf)?;
+        String::from_utf8(buf).map_err(|_| format_err!("invalid UTF-8 in workspace archive"))
+    };
+
+    let ws_count = read_u32(reader)? as usize;
+    if ws_count > MAX_WORKSPACES {
+        bail!("too many workspaces");
+    }
+    let mut workspaces = Vec::with_capacity(ws_count);
+    let mut remaining_blocks = ARCHIVE_WORKSPACE_BLOCK_LIMIT;
+    let mut metadata_left = ARCHIVE_WORKSPACE_METADATA_LIMIT;
+
+    for _ in 0..ws_count {
+        let guest_path = read_str(reader, MAX_PATH_BYTES)?;
+        let discard_gen = read_u64(reader)?;
+        let opaque_count = read_u32(reader)? as usize;
+        if opaque_count > MAX_ENTRIES {
+            bail!("excessive opaque directories");
+        }
+        metadata_left = metadata_left
+            .checked_sub(opaque_count)
+            .ok_or_else(|| format_err!("workspace metadata exceeds archive limit"))?;
+        let mut opaque_dirs = HashSet::with_capacity(opaque_count);
+        for _ in 0..opaque_count {
+            let path = read_str(reader, MAX_PATH_BYTES)?;
+            if path.is_empty() || !valid_overlay_path(&path) || !opaque_dirs.insert(path) {
+                bail!("invalid or duplicate opaque directory");
+            }
+        }
+        let entry_count = read_u32(reader)? as usize;
+        if entry_count > MAX_ENTRIES {
+            bail!("excessive workspace entries");
+        }
+        metadata_left = metadata_left
+            .checked_sub(entry_count)
+            .ok_or_else(|| format_err!("workspace metadata exceeds archive limit"))?;
+        let mut entries = BTreeMap::new();
+        let mut ws_blocks_left = WORKSPACE_BLOCK_LIMIT.min(remaining_blocks);
+        for _ in 0..entry_count {
+            let key = read_str(reader, MAX_PATH_BYTES)?;
+            if !valid_overlay_path(&key) || entries.contains_key(&key) {
+                bail!("invalid or duplicate workspace path");
+            }
+            let mut tag = [0u8; 1];
+            reader.read_exact(&mut tag)?;
+            let entry = match tag[0] {
+                0 => CowEntry::Whiteout,
+                1 => {
+                    let mode = read_u32(reader)?;
+                    let mtime = read_u64(reader)?;
+                    CowEntry::Dir { mode, mtime }
+                }
+                2 => {
+                    let mtime = read_u64(reader)?;
+                    let target = read_str(reader, MAX_LINK_BYTES)?;
+                    CowEntry::Symlink { target, mtime }
+                }
+                3 => {
+                    let mode = read_u32(reader)?;
+                    let mtime = read_u64(reader)?;
+                    let data = CowFile::read_binary(reader, ws_blocks_left)?;
+                    ws_blocks_left -= data.block_count();
+                    remaining_blocks -= data.block_count();
+                    CowEntry::File { data, mode, mtime }
+                }
+                _ => bail!("invalid workspace entry tag"),
+            };
+            entries.insert(key, entry);
+        }
+        workspaces.push(WorkspaceSnapshot {
+            host_root: PathBuf::new(),
+            root: None,
+            guest_path,
+            layer: CowLayer {
+                image_metadata: None,
+                entries,
+                opaque_dirs,
+                discard_gen,
+            },
+        });
+    }
+    Ok(workspaces)
+}
+
 pub(crate) fn serialize_workspace_snapshots<S: serde::Serializer>(
     workspaces: &[WorkspaceSnapshot],
     serializer: S,
@@ -621,9 +786,11 @@ impl CowLayer {
             }
         }
 
-        for (k, entry) in &self.entries {
+        let apply_cow_entry = |by_name: &mut BTreeMap<String, DirCacheEntry>,
+                               k: &str,
+                               entry: &CowEntry| {
             if k.is_empty() || parent_key(k) != dir_key {
-                continue;
+                return;
             }
             let name = k.rsplit('/').next().unwrap_or(k).to_string();
             match entry {
@@ -670,15 +837,37 @@ impl CowLayer {
                     );
                 }
             }
+        };
+
+        if dir_key.is_empty() {
+            for (k, entry) in &self.entries {
+                apply_cow_entry(&mut by_name, k, entry);
+            }
+        } else {
+            let start = format!("{dir_key}/");
+            let end = format!("{dir_key}0"); // ASCII '/' + 1 == '0'
+            for (k, entry) in self.entries.range(start..end) {
+                apply_cow_entry(&mut by_name, k, entry);
+            }
         }
         Ok(by_name.into_values().collect())
     }
 
     fn purge_subtree(&mut self, key: &str) {
-        let prefix = format!("{key}/");
-        self.entries.retain(|k, _| !k.starts_with(&prefix));
-        self.opaque_dirs
-            .retain(|k| k != key && !k.starts_with(&prefix));
+        let start = format!("{key}/");
+        let end = format!("{key}0"); // ASCII '/' + 1 == '0'
+        let to_remove: Vec<String> = self
+            .entries
+            .range(start.clone()..end)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in to_remove {
+            self.entries.remove(&k);
+        }
+        if !self.opaque_dirs.is_empty() {
+            self.opaque_dirs
+                .retain(|k| k != key && !k.starts_with(&start));
+        }
     }
 
     fn remove_entry(
@@ -1460,7 +1649,9 @@ impl P9Server {
             export: None,
             fids: HashMap::new(),
             monitor: self.monitor.clone(),
+            resp_buf: Vec::with_capacity(65536),
         };
+        let mut frame = Vec::with_capacity(65536);
 
         loop {
             let mut len_buf = [0u8; 4];
@@ -1479,7 +1670,7 @@ impl P9Server {
             if size < HDR_LEN || size > session.msize as usize {
                 break;
             }
-            let mut frame = vec![0u8; size];
+            frame.resize(size, 0);
             frame[0..4].copy_from_slice(&len_buf);
             if stream
                 .read_exact_deadline(
@@ -1496,18 +1687,17 @@ impl P9Server {
             let reply = match session.handle(&self.exports, mtype, tag, &frame[HDR_LEN..]) {
                 Ok(w) => w.finish(mtype + 1, tag),
                 Err(errno) => {
-                    let mut w = Writer::new(16);
+                    let mut w = session.writer(16);
                     w.u32(errno);
                     w.finish(RLERROR, tag)
                 }
             };
-            if stream
-                .write_all_deadline(
-                    &reply,
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
-                )
-                .is_err()
-            {
+            let write_res = stream.write_all_deadline(
+                &reply,
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+            );
+            session.resp_buf = reply;
+            if write_res.is_err() {
                 break;
             }
         }
@@ -1540,6 +1730,7 @@ struct FidState {
     is_dir: bool,
     file: Option<OpenFidFile>,
     cow_open: bool,
+    cow_gen: u64,
     dir_entries: Option<Vec<DirCacheEntry>>,
     write_approved: bool,
 }
@@ -1550,9 +1741,14 @@ struct P9ConnSession {
     export: Option<Arc<ExportSpec>>,
     fids: HashMap<u32, FidState>,
     monitor: Option<Arc<Monitor>>,
+    resp_buf: Vec<u8>,
 }
 
 impl P9ConnSession {
+    fn writer(&mut self, cap: usize) -> Writer {
+        Writer::from_buf(std::mem::take(&mut self.resp_buf), cap)
+    }
+
     fn open_fid_file(
         &self,
         options: &OpenOptions,
@@ -1575,6 +1771,9 @@ impl P9ConnSession {
         decision: &str,
     ) {
         let Some(mon) = &self.monitor else { return };
+        if !mon.is_active() {
+            return;
+        }
         let path_str = format_guest_rel(&exp.guest_path, rel_path);
         let target_str = target_rel.map(|t| format_guest_rel(&exp.guest_path, t));
         let sensitive = is_sensitive_path(&rel_path.to_string_lossy())
@@ -1705,6 +1904,7 @@ impl P9ConnSession {
                     is_dir: true,
                     file: None,
                     cow_open: false,
+                    cow_gen: 0,
                     dir_entries: None,
                     write_approved: false,
                 },
@@ -1837,6 +2037,7 @@ impl P9ConnSession {
                             is_dir: cur_is_dir,
                             file: None,
                             cow_open: false,
+                            cow_gen: 0,
                             dir_entries: None,
                             write_approved: false,
                         },
@@ -1918,7 +2119,7 @@ impl P9ConnSession {
                         if write || truncate {
                             self.gate_fs_write(&exp, "open_write", &rel_path, None)?;
                         }
-                        let st2 = if write || truncate {
+                        let (st2, cached_file) = if write || truncate {
                             let mut g = cow.lock().unwrap();
                             g.edit_file(
                                 &exp.root,
@@ -1932,15 +2133,41 @@ impl P9ConnSession {
                                     Ok(())
                                 },
                             )?;
-                            g.stat_entry(&exp.root, &rel_path)?
+                            (g.stat_entry(&exp.root, &rel_path)?, None)
                         } else {
-                            st
+                            // Cache a read-only backing handle (honoring MAX_OPEN_FILES) for clean
+                            // host files so subsequent TREADs skip open+fstat+close while holding cow.lock().
+                            let key = norm_rel_key(&rel_path);
+                            let can_cache = {
+                                let g = cow.lock().unwrap();
+                                !g.entries.contains_key(&key) && !g.is_host_hidden(&key)
+                            };
+                            let cached = if can_cache {
+                                self.open_files.acquire(MAX_OPEN_FILES).and_then(|permit| {
+                                    let entry = export_entry(&exp.root, &rel_path).ok()?;
+                                    let (file, meta) = open_backing_file(&entry).ok()?;
+                                    let g = cow.lock().unwrap();
+                                    if g.image_metadata.is_some()
+                                        && g.backing_mode(&rel_path, &meta).ok()? == LINK_MODE
+                                    {
+                                        return None;
+                                    }
+                                    Some(OpenFidFile {
+                                        file,
+                                        _permit: permit,
+                                    })
+                                })
+                            } else {
+                                None
+                            };
+                            (st, cached)
                         };
                         let f = self.fids.get_mut(&fid).ok_or(EBADF)?;
                         f.is_dir = false;
                         f.dir_entries = None;
-                        f.file = None;
+                        f.file = cached_file;
                         f.cow_open = true;
+                        f.cow_gen = st2.epoch;
                         f.write_approved = write || truncate;
                         self.audit_fs(
                             &exp,
@@ -2618,24 +2845,49 @@ impl P9ConnSession {
                 let offset = r.u64()?;
                 let req_count = r.u32()? as usize;
                 let count = req_count.min((self.msize as usize).saturating_sub(HDR_LEN + 4));
+                if !self.fids.contains_key(&fid) {
+                    return Err(EBADF);
+                }
+                let mut w = self.writer(HDR_LEN + 4 + count);
+                w.buf.resize(HDR_LEN + 4 + count, 0);
+                let dst = &mut w.buf[HDR_LEN + 4..HDR_LEN + 4 + count];
                 let f = self.fids.get(&fid).ok_or(EBADF)?;
-                let mut buf = vec![0u8; count];
                 let n = if let Some(cow) = &exp.cow {
                     if !f.cow_open {
                         return Err(if f.is_dir { EISDIR } else { EBADF });
                     }
-                    cow.lock()
-                        .unwrap()
-                        .read_at(&exp.root, &f.rel_path, offset, &mut buf)?
+                    let key = norm_rel_key(&f.rel_path);
+                    let overlay_or_cached = {
+                        let g = cow.lock().unwrap();
+                        if let Some(entry) = g.entries.get(&key) {
+                            Some(match entry {
+                                CowEntry::File { data, .. } => Ok(data.read_at(offset, dst)),
+                                CowEntry::Whiteout => Err(ENOENT),
+                                _ => Err(EISDIR),
+                            })
+                        } else if g.is_host_hidden(&key) {
+                            Some(Err(ENOENT))
+                        } else if f.file.is_some() && f.cow_gen == g.discard_gen {
+                            None
+                        } else {
+                            Some(g.read_at(&exp.root, &f.rel_path, offset, dst))
+                        }
+                    };
+                    match overlay_or_cached {
+                        Some(res) => res?,
+                        None => {
+                            let file = f.file.as_ref().unwrap();
+                            file_read_at(file, dst, offset).map_err(io_to_errno)?
+                        }
+                    }
                 } else {
                     let Some(file) = &f.file else {
                         return Err(if f.is_dir { EISDIR } else { EBADF });
                     };
-                    file_read_at(file, &mut buf, offset).map_err(io_to_errno)?
+                    file_read_at(file, dst, offset).map_err(io_to_errno)?
                 };
-                let mut w = Writer::new(HDR_LEN + 4 + n);
-                w.u32(n as u32);
-                w.bytes(&buf[..n]);
+                w.buf[HDR_LEN..HDR_LEN + 4].copy_from_slice(&(n as u32).to_le_bytes());
+                w.buf.truncate(HDR_LEN + 4 + n);
                 Ok(w)
             }
             TWRITE => {
@@ -3156,6 +3408,15 @@ struct Writer {
 impl Writer {
     fn new(cap: usize) -> Self {
         let mut buf = Vec::with_capacity(cap.max(HDR_LEN));
+        buf.resize(HDR_LEN, 0);
+        Self { buf }
+    }
+    fn from_buf(mut buf: Vec<u8>, cap: usize) -> Self {
+        buf.clear();
+        let need = cap.max(HDR_LEN);
+        if buf.capacity() < need {
+            buf.reserve(need - buf.len());
+        }
         buf.resize(HDR_LEN, 0);
         Self { buf }
     }

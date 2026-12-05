@@ -104,6 +104,11 @@ pub(super) fn key_for(path: &Path) -> Option<hmac::Key> {
 
 pub(super) fn load(engine: &Engine, path: &Path, key: &hmac::Key) -> Option<Module> {
     let mut file = regular_file(path).ok()?;
+    let header_len = (MAGIC.len() + 32) as u64;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < header_len || file_len - header_len > MAX_MODULE_BYTES {
+        return None;
+    }
     let mut magic = [0; MAGIC.len()];
     file.read_exact(&mut magic).ok()?;
     if &magic != MAGIC {
@@ -111,7 +116,7 @@ pub(super) fn load(engine: &Engine, path: &Path, key: &hmac::Key) -> Option<Modu
     }
     let mut tag = [0; 32];
     file.read_exact(&mut tag).ok()?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity((file_len - header_len) as usize);
     file.take(MAX_MODULE_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;

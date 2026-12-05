@@ -5,8 +5,10 @@
 use crate::cache::{
     DEFAULT_UNKERNEL_VERSION, KernelCacheMode, default_cache_dir, prepare_artifacts_for_cpus,
 };
-use crate::disk::{BlockDevice, DiskSnapshot, create_disk_from_kwsparse};
+use crate::disk::{BlockDevice, DiskSnapshot, ReadOnlyBacking, create_disk_from_kwsparse};
+use crate::display::{DisplayFrame, DisplayHost, DisplaySize, FrameMeta};
 use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
+use crate::input::InputHost;
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{
     ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_stdio_pipes,
@@ -19,9 +21,11 @@ use crate::net::{
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
-use crate::snapshot::SnapshotArchive;
+use crate::snapshot::{MAX_ARCHIVE_BYTES, MAX_QUOTED_BYTES, SnapshotArchive};
 use crate::switch::SwitchAttachment;
 use crate::tls_inspect::{MitmCa, VmiTlsContext};
+use crate::virtio::VirtioHost;
+use crate::virtio_gpu::VirtioGpu;
 use crate::vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 use crate::vsock::VsockHost;
 use serde::Serialize;
@@ -95,11 +99,13 @@ fn guest_range(memory: usize, addr: u64, len: u64, limit: usize) -> Option<Range
     (len <= limit && end <= memory).then_some(start..end)
 }
 
-// Host IRQ bits (matching unkernel core.mjs)
+// Host IRQ bits (matching unkernel core.mjs / arch/wasm/include/asm/irq.h)
 const IRQ_CONSOLE_BIT: u32 = 1 << 1;
 const IRQ_NET_BIT: u32 = 1 << 2;
+const IRQ_INPUT_BIT: u32 = 1 << 5;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
 const IRQ_SNAPSHOT_BIT: u32 = 1 << 8;
+const IRQ_VIRTIO_BIT: u32 = 1 << 10;
 const IRQ_DROP_CACHES_BIT: u32 = 1 << 11;
 
 /// Specification for mounting a host directory into the guest via 9P2000.L over vsock.
@@ -204,6 +210,14 @@ pub struct VmConfig {
     /// Optional TCP bind address (e.g. `"127.0.0.1:2323"`) bridging raw guest console stdin/stdout
     /// so external terminals can attach via `socat -,raw,echo=0 TCP:127.0.0.1:2323`.
     pub tcp_console: Option<String>,
+    /// Enable the paravirtualized Linux framebuffer (`/dev/fb0`, `kwfb`) with the given geometry.
+    pub display: Option<DisplaySize>,
+    /// Enable paravirtualized evdev input devices (`/dev/input/event0..2`: keyboard, mouse, tablet).
+    pub input: bool,
+    /// Enable `kwvirtio` + `virtio-gpu` (`/dev/dri/card0`, 2D KMS + EDID hotplug).
+    pub virtio_gpu: bool,
+    /// Enable the native `ash` Vulkan host (`kwvk` over `AF_VSOCK:1018`, requires `--features vulkan`).
+    pub vulkan: bool,
 }
 
 impl Default for VmConfig {
@@ -236,6 +250,10 @@ impl Default for VmConfig {
             require_sandbox: false,
             forward_console: false,
             tcp_console: None,
+            display: None,
+            input: false,
+            virtio_gpu: false,
+            vulkan: false,
         }
     }
 }
@@ -263,6 +281,16 @@ impl std::fmt::Debug for VmSnapshot {
 }
 
 const SNAPSHOT_MAGIC: &[u8; 6] = b"UKSP1\0";
+const SNAPSHOT_MAGIC_V2: &[u8; 6] = b"UKSP2\0";
+
+#[derive(Serialize, serde::Deserialize)]
+struct PortableVmMetaV2 {
+    memory_mib: u32,
+    #[serde(default = "default_cpus")]
+    cpus: u32,
+    #[serde(default)]
+    policy: PortableVmPolicy,
+}
 
 #[derive(Serialize, serde::Deserialize)]
 struct PortableVmSnapshot {
@@ -461,20 +489,9 @@ impl VmSnapshot {
 
     pub(crate) fn write_archive(&self, out: &mut impl Write) -> Result<()> {
         use flate2::{Compression, write::GzEncoder};
-        let portable = PortableVmSnapshot {
+        let meta = PortableVmMetaV2 {
             memory_mib: self.base_config.memory_mib,
             cpus: self.base_config.cpus,
-            distro: self.base_config.distro.clone(),
-            image: self.base_config.image.clone(),
-            distro_file: self.base_config.distro_file.clone(),
-            bundle_file: self.base_config.bundle_file.clone(),
-            unkernel_version: self.base_config.unkernel_version.clone(),
-            mounts: self.base_config.mounts.clone(),
-            data_disk: self.base_config.data_disk.clone(),
-            data_disk_ro: self.base_config.data_disk_ro,
-            data_disk_snapshot: self.base_config.data_disk_snapshot,
-            disk: self.disk.clone(),
-            workspaces: self.workspaces.clone(),
             policy: PortableVmPolicy {
                 offline: self.base_config.offline,
                 no_disk_cache: self.base_config.no_disk_cache,
@@ -485,10 +502,25 @@ impl VmSnapshot {
                 monitor: self.base_config.monitor.clone(),
             },
         };
-        out.write_all(SNAPSHOT_MAGIC)?;
-        let mut enc = GzEncoder::new(out, Compression::fast());
-        serde_json::to_writer(SnapshotArchive::new(&mut enc), &portable)?;
-        enc.finish()?;
+        let meta_bytes = serde_json::to_vec(&meta)?;
+        if meta_bytes.len() > MAX_QUOTED_BYTES {
+            bail!("snapshot metadata exceeds archive budget");
+        }
+        out.write_all(SNAPSHOT_MAGIC_V2)?;
+        let mut enc = GzEncoder::new(std::io::BufWriter::new(out), Compression::fast());
+        enc.write_all(&(meta_bytes.len() as u32).to_le_bytes())?;
+        enc.write_all(&meta_bytes)?;
+        match &self.disk {
+            Some(disk) => {
+                enc.write_all(&[1u8])?;
+                disk.write_binary(&mut enc)?;
+            }
+            None => {
+                enc.write_all(&[0u8])?;
+            }
+        }
+        crate::fs9p::write_workspace_snapshots_binary(&self.workspaces, &mut enc)?;
+        enc.finish()?.flush()?;
         Ok(())
     }
 
@@ -516,18 +548,64 @@ impl VmSnapshot {
     }
 
     pub(crate) fn read_archive(mut file: std::fs::File) -> Result<Self> {
-        use flate2::read::GzDecoder;
+        use flate2::bufread::GzDecoder;
         use std::io::Read;
 
         let mut header = [0; SNAPSHOT_MAGIC.len()];
-        if file.read_exact(&mut header).is_err() || &header != SNAPSHOT_MAGIC {
-            bail!("invalid snapshot file (missing UKSP1 magic header)");
+        if file.read_exact(&mut header).is_err()
+            || (&header != SNAPSHOT_MAGIC && &header != SNAPSHOT_MAGIC_V2)
+        {
+            bail!("invalid snapshot file (missing UKSP1/UKSP2 magic header)");
         }
         let mut dec = GzDecoder::new(std::io::BufReader::new(file).take(1 << 20));
         if dec.header().is_none() {
             bail!("invalid or oversized gzip snapshot header");
         }
         dec.get_mut().set_limit(u64::MAX);
+        if &header == SNAPSHOT_MAGIC_V2 {
+            let mut limited = dec.take(MAX_ARCHIVE_BYTES + 1);
+            let mut len_buf = [0u8; 4];
+            limited.read_exact(&mut len_buf)?;
+            let meta_len = u32::from_le_bytes(len_buf) as usize;
+            if meta_len > MAX_QUOTED_BYTES {
+                bail!("snapshot metadata exceeds archive budget");
+            }
+            let mut meta_bytes = vec![0u8; meta_len];
+            limited.read_exact(&mut meta_bytes)?;
+            let meta: PortableVmMetaV2 = serde_json::from_slice(&meta_bytes)?;
+            let mut has_disk = [0u8; 1];
+            limited.read_exact(&mut has_disk)?;
+            let disk = match has_disk[0] {
+                0 => None,
+                1 => Some(DiskSnapshot::read_binary(&mut limited)?),
+                _ => bail!("invalid snapshot disk presence flag"),
+            };
+            let workspaces = crate::fs9p::read_workspace_snapshots_binary(&mut limited)?;
+            if limited.read(&mut [0u8; 1])? != 0
+                || limited.into_inner().into_inner().read(&mut [0u8; 1])? != 0
+            {
+                bail!("unexpected trailing data in UKSP2 snapshot archive");
+            }
+            let base_config = VmConfig {
+                memory_mib: meta.memory_mib,
+                cpus: meta.cpus,
+                offline: meta.policy.offline,
+                no_disk_cache: meta.policy.no_disk_cache,
+                sandbox: meta.policy.sandbox,
+                require_sandbox: meta.policy.require_sandbox,
+                vm_timeout: meta.policy.vm_timeout,
+                // Host I/O, network access, logs and approvals are local authorities.
+                net: NetConfig::default(),
+                monitor: MonitorConfig::default(),
+                ..VmConfig::default()
+            };
+            return Ok(Self {
+                base_config,
+                disk,
+                workspaces,
+            });
+        }
+
         let json = std::io::BufReader::new(SnapshotArchive::new(dec));
         let portable: PortableVmSnapshot = serde_json::from_reader(json)?;
         let base_config = VmConfig {
@@ -646,6 +724,16 @@ impl RamSnapshot {
         Vm::restore_ram_snapshot(self, net, monitor)
     }
 
+    /// Create a pre-warmed [`VmPool`] backed by this live-RAM checkpoint for ~5 ms replenishment.
+    pub fn warm_pool(
+        &self,
+        size: usize,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<VmPool> {
+        VmPool::from_ram_snapshot(self.clone(), size, net, monitor)
+    }
+
     /// Save this live-RAM checkpoint to a gzip-compressed `.ukram` file on disk.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         use flate2::Compression;
@@ -750,10 +838,9 @@ impl RamSnapshot {
         }
         let mut pages = Vec::with_capacity(header.run_meta.len());
         for (off, len) in header.run_meta {
-            let mut buf = Vec::new();
-            if gz.by_ref().take(len as u64).read_to_end(&mut buf)? != len {
-                bail!("truncated RAM snapshot page run");
-            }
+            let mut buf = vec![0u8; len];
+            gz.read_exact(&mut buf)
+                .map_err(|_| format_err!("truncated RAM snapshot page run"))?;
             pages.push((off, buf));
         }
         if gz.read(&mut [0u8; 1])? != 0 || gz.into_inner().read(&mut [0u8; 1])? != 0 {
@@ -816,14 +903,25 @@ impl GlobalVal {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct CpuGlobals {
-    values: Vec<GlobalVal>,
+#[derive(Clone, Debug)]
+enum CpuGlobals {
+    Inline { values: [GlobalVal; 8], len: u8 },
+    Heap(Vec<GlobalVal>),
+}
+
+impl Default for CpuGlobals {
+    fn default() -> Self {
+        Self::Inline {
+            values: [GlobalVal::I32(0); 8],
+            len: 0,
+        }
+    }
 }
 
 #[derive(Clone)]
-struct GlobalHandles {
-    globals: Vec<Global>,
+enum GlobalHandles {
+    Inline { globals: [Option<Global>; 8], len: u8 },
+    Heap(Arc<[Global]>),
 }
 
 impl GlobalHandles {
@@ -841,27 +939,126 @@ impl GlobalHandles {
         if globals.is_empty() {
             bail!("wasm module exports no mutable globals for context switching");
         }
-        Ok(Self { globals })
-    }
-
-    fn save(&self, caller: &mut Caller<'_, TaskStore>) -> CpuGlobals {
-        let values = self
-            .globals
-            .iter()
-            .filter_map(|g| GlobalVal::from_wasm(g.get(&mut *caller)))
-            .collect();
-        CpuGlobals { values }
-    }
-
-    fn restore_caller(&self, caller: &mut Caller<'_, TaskStore>, g: CpuGlobals) {
-        for (handle, val) in self.globals.iter().zip(g.values) {
-            let _ = handle.set(&mut *caller, val.to_wasm());
+        if globals.len() <= 8 {
+            let mut arr = [None; 8];
+            for (slot, g) in arr.iter_mut().zip(globals.iter().copied()) {
+                *slot = Some(g);
+            }
+            Ok(Self::Inline {
+                globals: arr,
+                len: globals.len() as u8,
+            })
+        } else {
+            Ok(Self::Heap(Arc::from(globals)))
         }
     }
 
+    #[inline]
+    fn save(&self, caller: &mut Caller<'_, TaskStore>) -> CpuGlobals {
+        match self {
+            Self::Inline { globals, len } => {
+                let mut values = [GlobalVal::I32(0); 8];
+                let mut out_len = 0u8;
+                for g in globals[..*len as usize].iter().flatten() {
+                    if let Some(v) = GlobalVal::from_wasm(g.get(&mut *caller)) {
+                        values[out_len as usize] = v;
+                        out_len += 1;
+                    }
+                }
+                CpuGlobals::Inline {
+                    values,
+                    len: out_len,
+                }
+            }
+            Self::Heap(globals) => {
+                let values = globals
+                    .iter()
+                    .filter_map(|g| GlobalVal::from_wasm(g.get(&mut *caller)))
+                    .collect();
+                CpuGlobals::Heap(values)
+            }
+        }
+    }
+
+    #[inline]
+    fn restore_caller(&self, caller: &mut Caller<'_, TaskStore>, g: CpuGlobals) {
+        match (self, g) {
+            (
+                Self::Inline { globals, len },
+                CpuGlobals::Inline {
+                    values,
+                    len: val_len,
+                },
+            ) => {
+                let n = (*len).min(val_len) as usize;
+                for i in 0..n {
+                    if let Some(handle) = globals[i] {
+                        let _ = handle.set(&mut *caller, values[i].to_wasm());
+                    }
+                }
+            }
+            (Self::Heap(globals), CpuGlobals::Heap(values)) => {
+                for (handle, val) in globals.iter().zip(values) {
+                    let _ = handle.set(&mut *caller, val.to_wasm());
+                }
+            }
+            (Self::Inline { globals, len }, CpuGlobals::Heap(values)) => {
+                for (handle, val) in globals[..*len as usize].iter().flatten().zip(values) {
+                    let _ = handle.set(&mut *caller, val.to_wasm());
+                }
+            }
+            (
+                Self::Heap(globals),
+                CpuGlobals::Inline {
+                    values,
+                    len: val_len,
+                },
+            ) => {
+                for (handle, val) in globals.iter().zip(&values[..val_len as usize]) {
+                    let _ = handle.set(&mut *caller, val.to_wasm());
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn restore_store(&self, store: &mut Store<TaskStore>, g: CpuGlobals) {
-        for (handle, val) in self.globals.iter().zip(g.values) {
-            let _ = handle.set(&mut *store, val.to_wasm());
+        match (self, g) {
+            (
+                Self::Inline { globals, len },
+                CpuGlobals::Inline {
+                    values,
+                    len: val_len,
+                },
+            ) => {
+                let n = (*len).min(val_len) as usize;
+                for i in 0..n {
+                    if let Some(handle) = globals[i] {
+                        let _ = handle.set(&mut *store, values[i].to_wasm());
+                    }
+                }
+            }
+            (Self::Heap(globals), CpuGlobals::Heap(values)) => {
+                for (handle, val) in globals.iter().zip(values) {
+                    let _ = handle.set(&mut *store, val.to_wasm());
+                }
+            }
+            (Self::Inline { globals, len }, CpuGlobals::Heap(values)) => {
+                for (handle, val) in globals[..*len as usize].iter().flatten().zip(values) {
+                    let _ = handle.set(&mut *store, val.to_wasm());
+                }
+            }
+            (
+                Self::Heap(globals),
+                CpuGlobals::Inline {
+                    values,
+                    len: val_len,
+                },
+            ) => {
+                for (handle, val) in globals.iter().zip(&values[..val_len as usize]) {
+                    let _ = handle.set(&mut *store, val.to_wasm());
+                }
+            }
         }
     }
 }
@@ -869,6 +1066,116 @@ impl GlobalHandles {
 struct ResumeMsg {
     prev_task: i64,
     globals: CpuGlobals,
+}
+
+enum SlotState {
+    Empty,
+    Resumed(ResumeMsg),
+    Dead,
+}
+
+/// Persistent per-task park/resume slot eliminating per-switch `mpsc::sync_channel` allocations.
+struct TaskSlot {
+    state: Mutex<SlotState>,
+    cv: Condvar,
+}
+
+impl TaskSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SlotState::Empty),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn resume(&self, msg: ResumeMsg) {
+        let mut g = self.state.lock().unwrap();
+        if !matches!(*g, SlotState::Dead) {
+            *g = SlotState::Resumed(msg);
+            self.cv.notify_one();
+        }
+    }
+
+    #[inline]
+    fn kill(&self) {
+        let mut g = self.state.lock().unwrap();
+        *g = SlotState::Dead;
+        self.cv.notify_one();
+    }
+
+    #[inline]
+    fn wait(&self) -> Option<ResumeMsg> {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            match std::mem::replace(&mut *g, SlotState::Empty) {
+                SlotState::Empty => {
+                    g = self.cv.wait(g).unwrap();
+                }
+                SlotState::Resumed(msg) => return Some(msg),
+                SlotState::Dead => {
+                    *g = SlotState::Dead;
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+struct ForkAssignment {
+    prev: i64,
+    next: i64,
+    globals: CpuGlobals,
+}
+
+enum IdleSlotState {
+    Waiting,
+    Work(ForkAssignment),
+    Exit,
+}
+
+struct IdleSlot {
+    state: Mutex<IdleSlotState>,
+    cv: Condvar,
+}
+
+impl IdleSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(IdleSlotState::Waiting),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn assign(&self, work: ForkAssignment) {
+        let mut g = self.state.lock().unwrap();
+        if matches!(*g, IdleSlotState::Waiting) {
+            *g = IdleSlotState::Work(work);
+            self.cv.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap();
+        *g = IdleSlotState::Exit;
+        self.cv.notify_one();
+    }
+
+    fn wait(&self) -> Option<ForkAssignment> {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            match std::mem::replace(&mut *g, IdleSlotState::Waiting) {
+                IdleSlotState::Waiting => {
+                    g = self.cv.wait(g).unwrap();
+                }
+                IdleSlotState::Work(work) => return Some(work),
+                IdleSlotState::Exit => {
+                    *g = IdleSlotState::Exit;
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 struct OpenFile {
@@ -880,7 +1187,8 @@ struct OpenFile {
 // migrated task's old stack on its original CPU after it has started elsewhere.
 struct Vcpu {
     started: AtomicBool,
-    resumers: Mutex<HashMap<i64, mpsc::SyncSender<ResumeMsg>>>,
+    resumers: Mutex<HashMap<i64, Arc<TaskSlot>>>,
+    idle_workers: Mutex<Vec<Arc<IdleSlot>>>,
     jit: SharedJitState,
     wait_addr: AtomicU64,
 }
@@ -928,6 +1236,13 @@ struct VmState {
     // Subsystems
     vsock: Mutex<Option<Arc<VsockHost>>>,
     net: Mutex<Option<Arc<dyn NetDevice>>>,
+    display: Arc<DisplayHost>,
+    input: Mutex<Option<Arc<InputHost>>>,
+    virtio: Mutex<Option<Arc<VirtioHost>>>,
+    virtio_gpu: Mutex<Option<(Arc<VirtioGpu>, usize)>>,
+    #[cfg(feature = "vulkan")]
+    vulkan: Mutex<Option<Arc<crate::vulkan::VulkanHost>>>,
+    console_log: Option<Mutex<VecDeque<u8>>>,
     pause: Arc<PauseController>,
     monitor: Arc<Monitor>,
     vmi: Arc<VmiTracker>,
@@ -938,6 +1253,8 @@ struct VmState {
     // Closing the original sender at exit makes disconnection a join barrier.
     workers: Mutex<Option<Arc<mpsc::Sender<()>>>>,
     workers_done: Mutex<mpsc::Receiver<()>>,
+    exit_mu: Mutex<()>,
+    exit_cv: Condvar,
     exited: AtomicBool,
     timed_out: AtomicBool,
     exit_code: AtomicI32,
@@ -947,9 +1264,124 @@ struct TaskStore {
     vm: Arc<VmState>,
     cpu_id: usize,
     globals: Option<GlobalHandles>,
+    slot: Arc<TaskSlot>,
     init_flag_val: i64,
     jit: TaskJitState,
     limits: StoreLimits,
+}
+
+/// Relaxed-atomic bulk read from `wasmtime::SharedMemory` using aligned `AtomicU64` loads
+/// (unrolled 4x for 32 bytes/iter) with `AtomicU8` edges. Sound under Rust's atomic memory model.
+#[inline]
+pub(crate) fn shared_mem_read(data: &[std::cell::UnsafeCell<u8>], addr: usize, dst: &mut [u8]) {
+    let len = dst.len();
+    if len == 0 || addr.saturating_add(len) > data.len() {
+        return;
+    }
+    let base = unsafe { data.as_ptr().add(addr) as *mut u8 };
+    if len < 16 {
+        for (i, b) in dst.iter_mut().enumerate() {
+            unsafe {
+                *b = AtomicU8::from_ptr(base.add(i)).load(Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+    let prefix = base.align_offset(8).min(len);
+    for (i, b) in dst[..prefix].iter_mut().enumerate() {
+        unsafe {
+            *b = AtomicU8::from_ptr(base.add(i)).load(Ordering::Relaxed);
+        }
+    }
+    let mut pos = prefix;
+    let rem = len - prefix;
+    let words = rem / 8;
+    let aligned = unsafe { base.add(prefix) as *mut u64 };
+    let mut w = 0usize;
+    while w + 4 <= words {
+        unsafe {
+            let v0 = AtomicU64::from_ptr(aligned.add(w)).load(Ordering::Relaxed);
+            let v1 = AtomicU64::from_ptr(aligned.add(w + 1)).load(Ordering::Relaxed);
+            let v2 = AtomicU64::from_ptr(aligned.add(w + 2)).load(Ordering::Relaxed);
+            let v3 = AtomicU64::from_ptr(aligned.add(w + 3)).load(Ordering::Relaxed);
+            dst[pos..pos + 8].copy_from_slice(&v0.to_ne_bytes());
+            dst[pos + 8..pos + 16].copy_from_slice(&v1.to_ne_bytes());
+            dst[pos + 16..pos + 24].copy_from_slice(&v2.to_ne_bytes());
+            dst[pos + 24..pos + 32].copy_from_slice(&v3.to_ne_bytes());
+        }
+        w += 4;
+        pos += 32;
+    }
+    while w < words {
+        unsafe {
+            let v = AtomicU64::from_ptr(aligned.add(w)).load(Ordering::Relaxed);
+            dst[pos..pos + 8].copy_from_slice(&v.to_ne_bytes());
+        }
+        w += 1;
+        pos += 8;
+    }
+    for (i, b) in dst.iter_mut().enumerate().skip(pos) {
+        unsafe {
+            *b = AtomicU8::from_ptr(base.add(i)).load(Ordering::Relaxed);
+        }
+    }
+}
+
+/// Relaxed-atomic bulk write to `wasmtime::SharedMemory` using aligned `AtomicU64` stores
+/// (unrolled 4x for 32 bytes/iter) with `AtomicU8` edges. Sound under Rust's atomic memory model.
+#[inline]
+pub(crate) fn shared_mem_write(data: &[std::cell::UnsafeCell<u8>], addr: usize, src: &[u8]) {
+    let len = src.len();
+    if len == 0 || addr.saturating_add(len) > data.len() {
+        return;
+    }
+    let base = unsafe { data.as_ptr().add(addr) as *mut u8 };
+    if len < 16 {
+        for (i, &b) in src.iter().enumerate() {
+            unsafe {
+                AtomicU8::from_ptr(base.add(i)).store(b, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+    let prefix = base.align_offset(8).min(len);
+    for (i, &b) in src[..prefix].iter().enumerate() {
+        unsafe {
+            AtomicU8::from_ptr(base.add(i)).store(b, Ordering::Relaxed);
+        }
+    }
+    let mut pos = prefix;
+    let rem = len - prefix;
+    let words = rem / 8;
+    let aligned = unsafe { base.add(prefix) as *mut u64 };
+    let mut w = 0usize;
+    while w + 4 <= words {
+        let v0 = u64::from_ne_bytes(src[pos..pos + 8].try_into().unwrap());
+        let v1 = u64::from_ne_bytes(src[pos + 8..pos + 16].try_into().unwrap());
+        let v2 = u64::from_ne_bytes(src[pos + 16..pos + 24].try_into().unwrap());
+        let v3 = u64::from_ne_bytes(src[pos + 24..pos + 32].try_into().unwrap());
+        unsafe {
+            AtomicU64::from_ptr(aligned.add(w)).store(v0, Ordering::Relaxed);
+            AtomicU64::from_ptr(aligned.add(w + 1)).store(v1, Ordering::Relaxed);
+            AtomicU64::from_ptr(aligned.add(w + 2)).store(v2, Ordering::Relaxed);
+            AtomicU64::from_ptr(aligned.add(w + 3)).store(v3, Ordering::Relaxed);
+        }
+        w += 4;
+        pos += 32;
+    }
+    while w < words {
+        let v = u64::from_ne_bytes(src[pos..pos + 8].try_into().unwrap());
+        unsafe {
+            AtomicU64::from_ptr(aligned.add(w)).store(v, Ordering::Relaxed);
+        }
+        w += 1;
+        pos += 8;
+    }
+    for (i, &b) in src.iter().enumerate().skip(pos) {
+        unsafe {
+            AtomicU8::from_ptr(base.add(i)).store(b, Ordering::Relaxed);
+        }
+    }
 }
 
 impl VmState {
@@ -1030,27 +1462,11 @@ impl VmState {
     }
 
     fn mem_read(&self, addr: usize, dst: &mut [u8]) {
-        let data = self.memory.data();
-        if addr.saturating_add(dst.len()) > data.len() {
-            return;
-        }
-        for (i, b) in dst.iter_mut().enumerate() {
-            unsafe {
-                *b = AtomicU8::from_ptr(data[addr + i].get()).load(Ordering::Relaxed);
-            }
-        }
+        shared_mem_read(self.memory.data(), addr, dst);
     }
 
     fn mem_write(&self, addr: usize, src: &[u8]) {
-        let data = self.memory.data();
-        if addr.saturating_add(src.len()) > data.len() {
-            return;
-        }
-        for (i, &b) in src.iter().enumerate() {
-            unsafe {
-                AtomicU8::from_ptr(data[addr + i].get()).store(b, Ordering::Relaxed);
-            }
-        }
+        shared_mem_write(self.memory.data(), addr, src);
     }
 
     fn mem_read_u16(&self, addr: usize) -> u16 {
@@ -1151,9 +1567,31 @@ impl VmState {
             if let Some(net) = self.net.lock().unwrap().as_ref() {
                 net.shutdown();
             }
+            #[cfg(feature = "vulkan")]
+            if let Some(vk) = self.vulkan.lock().unwrap().as_ref() {
+                vk.shutdown();
+            }
             self.engine.increment_epoch();
             for cpu in &self.cpus {
-                cpu.resumers.lock().unwrap().clear();
+                let parked: Vec<Arc<TaskSlot>> = {
+                    cpu.resumers
+                        .lock()
+                        .unwrap()
+                        .drain()
+                        .map(|(_, s)| s)
+                        .collect()
+                };
+                for slot in parked {
+                    slot.kill();
+                }
+                let idle: Vec<Arc<IdleSlot>> = { cpu.idle_workers.lock().unwrap().drain(..).collect() };
+                for slot in idle {
+                    slot.close();
+                }
+            }
+            {
+                let _g = self.exit_mu.lock().unwrap();
+                self.exit_cv.notify_all();
             }
             // An epoch cannot interrupt a native Wasm atomic wait. Repeat the
             // notify if shutdown raced the interval between publishing its
@@ -1234,31 +1672,53 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 .as_ref()
                 .expect("globals attached")
                 .clone();
+            let my_slot = caller.data().slot.clone();
             let saved_globals = handles.save(&mut caller);
 
-            let my_rx = if prev_dead == 0 {
-                let (tx, rx) = mpsc::sync_channel::<ResumeMsg>(1);
+            let mut stale_slots: [Option<Arc<TaskSlot>>; 3] = [None, None, None];
+            let mut next_slot: Option<Arc<TaskSlot>> = None;
+            {
                 let mut parked = cpu.resumers.lock().unwrap();
                 if vm.exited.load(Ordering::SeqCst) {
                     bail!("vm_exited");
                 }
-                parked.insert(prev, tx);
-                Some(rx)
-            } else {
-                cpu.resumers.lock().unwrap().remove(&prev);
-                None
-            };
+                if prev_dead == 0 {
+                    if let Some(old) = parked.insert(prev, Arc::clone(&my_slot))
+                        && !Arc::ptr_eq(&old, &my_slot)
+                    {
+                        stale_slots[0] = Some(old);
+                    }
+                } else {
+                    stale_slots[0] = parked.remove(&prev);
+                }
+                if is_new != 0 {
+                    stale_slots[1] = parked.remove(&next);
+                } else {
+                    next_slot = parked.remove(&next);
+                }
+            }
+            for stale in stale_slots.into_iter().flatten() {
+                stale.kill();
+            }
 
             if is_new != 0 {
-                cpu.resumers.lock().unwrap().remove(&next);
-                vm.spawn_worker(format!("kthread-{cpu_id}-{next:x}"), 2 << 20, move |vm| {
-                    run_forked_task(vm, cpu_id, prev, next, saved_globals)
-                })?;
+                let recycled = { cpu.idle_workers.lock().unwrap().pop() };
+                let assignment = ForkAssignment {
+                    prev,
+                    next,
+                    globals: saved_globals,
+                };
+                if let Some(idle) = recycled {
+                    idle.assign(assignment);
+                } else {
+                    vm.spawn_worker(format!("kthread-{cpu_id}-{next:x}"), 2 << 20, move |vm| {
+                        run_forked_task(vm, cpu_id, assignment)
+                    })?;
+                }
             } else {
-                let tx = cpu.resumers.lock().unwrap().remove(&next);
-                match tx {
-                    Some(tx) => {
-                        let _ = tx.send(ResumeMsg {
+                match next_slot {
+                    Some(slot) => {
+                        slot.resume(ResumeMsg {
                             prev_task: prev,
                             globals: saved_globals,
                         });
@@ -1277,9 +1737,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 return Err(format_err!("task_dead"));
             }
 
-            let rx = my_rx.unwrap();
-            match rx.recv() {
-                Ok(msg) => {
+            match my_slot.wait() {
+                Some(msg) => {
                     if vm.exited.load(Ordering::SeqCst) || !vm.pause.wait_if_paused() {
                         return Err(format_err!("vm_exited"));
                     }
@@ -1293,7 +1752,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     sync_res?;
                     Ok(msg.prev_task)
                 }
-                Err(_) => Err(format_err!("task_dead")),
+                None => Err(format_err!("task_dead")),
             }
         },
     )?;
@@ -1304,11 +1763,14 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         |caller: Caller<'_, TaskStore>, task: i64| {
             // Linux restarted this task on another CPU. Only its old stack dies.
             let data = caller.data();
-            data.vm.cpus[data.cpu_id]
+            let dropped = data.vm.cpus[data.cpu_id]
                 .resumers
                 .lock()
                 .unwrap()
                 .remove(&task);
+            if let Some(slot) = dropped {
+                slot.kill();
+            }
         },
     )?;
     linker.func_wrap(
@@ -1542,6 +2004,15 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                         ));
                     }
                     let mut cur_off = off;
+                    if let Some(slice) = disk.readonly_slice(cur_off, total) {
+                        let mut pos = 0usize;
+                        for range in segments {
+                            let len = range.len();
+                            vm.mem_write(range.start, &slice[pos..pos + len]);
+                            pos += len;
+                        }
+                        return 0;
+                    }
                     let mut scratch = vec![0u8; total.min(65536)];
                     for range in segments {
                         for addr in range.clone().step_by(65536) {
@@ -1608,16 +2079,24 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(data) = vm.buffer(data_ptr as u64, len as u64, MAX_PACKET_BYTES) else {
                 return -EIO;
             };
-            let mut pkt = vec![0u8; h + data.len()];
-            vm.mem_read(header.start, &mut pkt[..h]);
-            if !data.is_empty() {
-                vm.mem_read(data.start, &mut pkt[h..]);
-            }
-            let dst_port = u32::from_le_bytes(pkt[20..24].try_into().unwrap());
-            if dst_port == P9_VSOCK_PORT {
+            let mut hdr = [0u8; crate::vsock::VSOCK_HEADER_SIZE];
+            vm.mem_read(header.start, &mut hdr);
+            let dst_port = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
+            if dst_port == P9_VSOCK_PORT && vm.monitor.is_active() {
                 vm.vmi.record_p9_tx(&vm.monitor);
             }
-            vsock.driver_send(&pkt)
+            if data.is_empty() {
+                vsock.driver_send_parts(&hdr, &[])
+            } else if data.len() <= 16_384 {
+                let mut stack_buf = [0u8; 16_384];
+                let slice = &mut stack_buf[..data.len()];
+                vm.mem_read(data.start, slice);
+                vsock.driver_send_parts(&hdr, slice)
+            } else {
+                let mut payload = vec![0u8; data.len()];
+                vm.mem_read(data.start, &mut payload);
+                vsock.driver_send_parts(&hdr, &payload)
+            }
         },
     )?;
     linker.func_wrap(
@@ -1713,47 +2192,132 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         },
     )?;
 
-    // 6. Disabled air-gapped headless stubs (fb, virtio, shm, net, input, sound)
-    linker.func_wrap("unkernel", "wasm_driver_fb_init", || -> i64 {
-        -ENODEV as i64
-    })?;
-    linker.func_wrap("unkernel", "wasm_driver_fb_mode", || -> i32 { 0 })?;
+    // 6. Display (kwfb), Virtio (kwvirtio / virtio-gpu), Input (kwinput), and optional stubs
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_fb_init",
+        |caller: Caller<'_, TaskStore>| -> i64 { caller.data().vm.display.driver_init() },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_fb_mode",
+        |caller: Caller<'_, TaskStore>| -> i32 { caller.data().vm.display.driver_mode() },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_fb_attach",
-        |_: i64, _: i32, _: i32, _: i32, _: i32| -> i32 { -ENODEV },
+        |caller: Caller<'_, TaskStore>,
+         pixels: i64,
+         w: i32,
+         h: i32,
+         stride: i32,
+         fmt: i32|
+         -> i32 {
+            let vm = &caller.data().vm;
+            vm.display.driver_attach(
+                vm.memory_bytes,
+                pixels as u64,
+                w as u32,
+                h as u32,
+                stride as u32,
+                fmt as u32,
+            )
+        },
     )?;
 
-    linker.func_wrap("unkernel", "wasm_driver_virtio_init", |_: i32| -> i32 { 0 })?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_features", |_: i32| -> i64 {
-        0
-    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_init",
+        |caller: Caller<'_, TaskStore>, index: i32| -> i32 {
+            let guard = caller.data().vm.virtio.lock().unwrap();
+            guard.as_ref().map(|v| v.driver_init(index)).unwrap_or(0)
+        },
+    )?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_features",
+        |caller: Caller<'_, TaskStore>, dev: i32| -> i64 {
+            let guard = caller.data().vm.virtio.lock().unwrap();
+            guard.as_ref().map(|v| v.driver_features(dev)).unwrap_or(0)
+        },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_virtio_set_features",
-        |_: i32, _: i64| -> i32 { 0 },
+        |caller: Caller<'_, TaskStore>, dev: i32, feat: i64| -> i32 {
+            let guard = caller.data().vm.virtio.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|v| v.driver_set_features(dev, feat))
+                .unwrap_or(-ENODEV)
+        },
     )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_virtio_config",
-        |_: i32, _: i32, _: i64, _: i32, _: i32| {},
+        |caller: Caller<'_, TaskStore>, dev: i32, off: i32, ptr: i64, len: i32, write: i32| {
+            let v = { caller.data().vm.virtio.lock().unwrap().clone() };
+            if let Some(v) = v {
+                v.driver_config(dev, off, ptr, len, write);
+            }
+        },
     )?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_status", |_: i32, _: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_status",
+        |caller: Caller<'_, TaskStore>, dev: i32, status: i32| {
+            let v = { caller.data().vm.virtio.lock().unwrap().clone() };
+            if let Some(v) = v {
+                v.driver_status(dev, status);
+            }
+        },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_virtio_queue_max",
-        |_: i32, _: i32| -> i32 { 0 },
+        |caller: Caller<'_, TaskStore>, dev: i32, q: i32| -> i32 {
+            let guard = caller.data().vm.virtio.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|v| v.driver_queue_max(dev, q))
+                .unwrap_or(0)
+        },
     )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_virtio_queue_set",
-        |_: i32, _: i32, _: i32, _: i64, _: i64, _: i64| -> i32 { -ENODEV },
+        |caller: Caller<'_, TaskStore>,
+         dev: i32,
+         q: i32,
+         num: i32,
+         desc: i64,
+         avail: i64,
+         used: i64|
+         -> i32 {
+            let v = { caller.data().vm.virtio.lock().unwrap().clone() };
+            match v {
+                Some(v) => v.driver_queue_set(dev, q, num, desc, avail, used),
+                None => -ENODEV,
+            }
+        },
     )?;
-    linker.func_wrap("unkernel", "wasm_driver_virtio_notify", |_: i32, _: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_virtio_notify",
+        |caller: Caller<'_, TaskStore>, dev: i32, q: i32| {
+            let v = { caller.data().vm.virtio.lock().unwrap().clone() };
+            if let Some(v) = v {
+                v.driver_notify(dev, q);
+            }
+        },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_virtio_interrupt",
-        |_: i32| -> i32 { 0 },
+        |caller: Caller<'_, TaskStore>, dev: i32| -> i32 {
+            let guard = caller.data().vm.virtio.lock().unwrap();
+            guard.as_ref().map(|v| v.driver_interrupt(dev)).unwrap_or(0)
+        },
     )?;
 
     linker.func_wrap("unkernel", "wasm_driver_shm_init", |_: i32| -> i32 {
@@ -1834,23 +2398,56 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             let Some(range) = vm.buffer(buf_ptr as u64, len as u64, MAX_PACKET_BYTES) else {
                 return -EIO as i64;
             };
-            let mut frame = vec![0u8; range.len()];
-            vm.mem_read(range.start, &mut frame);
-            vm.vmi.record_net_tx(&vm.monitor);
-            net.send_frame(&frame);
+            if vm.monitor.is_active() {
+                vm.vmi.record_net_tx(&vm.monitor);
+            }
+            if range.len() <= 2048 {
+                let mut stack_buf = [0u8; 2048];
+                let frame = &mut stack_buf[..range.len()];
+                vm.mem_read(range.start, frame);
+                net.send_frame(frame);
+            } else {
+                let mut frame = vec![0u8; range.len()];
+                vm.mem_read(range.start, &mut frame);
+                net.send_frame(&frame);
+            }
             len
         },
     )?;
 
-    linker.func_wrap("unkernel", "wasm_driver_input_init", || -> i64 {
-        -ENODEV as i64
-    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_input_init",
+        |caller: Caller<'_, TaskStore>| -> i64 {
+            let guard = caller.data().vm.input.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|inp| inp.driver_init())
+                .unwrap_or(-ENODEV as i64)
+        },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_input_read",
-        |_: i64, _: i64| -> i64 { 0 },
+        |caller: Caller<'_, TaskStore>, buf: i64, max: i64| -> i64 {
+            let vm = &caller.data().vm;
+            let inp = { vm.input.lock().unwrap().clone() };
+            match inp {
+                Some(inp) => inp.driver_read(&vm.memory, buf as u64, max),
+                None => 0,
+            }
+        },
     )?;
-    linker.func_wrap("unkernel", "wasm_driver_input_state", |_: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_input_state",
+        |caller: Caller<'_, TaskStore>, state: i32| {
+            let inp = { caller.data().vm.input.lock().unwrap().clone() };
+            if let Some(inp) = inp {
+                inp.driver_state(state as u32);
+            }
+        },
+    )?;
 
     linker.func_wrap("unkernel", "wasm_driver_sound_init", || -> i64 {
         -ENODEV as i64
@@ -2055,7 +2652,8 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     continue;
                 }
                 let has_tcp_console = !vm.console_clients.lock().unwrap().is_empty();
-                if vm.forward_console || has_tcp_console {
+                let has_console_log = vm.console_log.is_some();
+                if vm.forward_console || has_tcp_console || has_console_log {
                     chunk.resize(len, 0);
                     vm.mem_read(range.start, &mut chunk);
                     if vm.forward_console {
@@ -2066,6 +2664,20 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                     if has_tcp_console {
                         let mut clients = vm.console_clients.lock().unwrap();
                         clients.retain_mut(|stream| stream.write_all(&chunk).is_ok());
+                    }
+                    if let Some(log) = &vm.console_log {
+                        let mut ring = log.lock().unwrap();
+                        const MAX_CONSOLE_RING: usize = 65_536;
+                        if chunk.len() >= MAX_CONSOLE_RING {
+                            ring.clear();
+                            ring.extend(&chunk[chunk.len() - MAX_CONSOLE_RING..]);
+                        } else {
+                            let overflow = (ring.len() + chunk.len()).saturating_sub(MAX_CONSOLE_RING);
+                            if overflow > 0 {
+                                ring.drain(..overflow);
+                            }
+                            ring.extend(&chunk);
+                        }
                     }
                 }
             }
@@ -2446,6 +3058,7 @@ fn instantiate_for_task(
             vm: vm.clone(),
             cpu_id,
             globals: None,
+            slot: Arc::new(TaskSlot::new()),
             init_flag_val: 0,
             jit: TaskJitState::default(),
             limits,
@@ -2521,18 +3134,53 @@ fn instantiate_for_task(
     Ok((store, instance, handles))
 }
 
-fn run_forked_task(
-    vm: &Arc<VmState>,
-    cpu_id: usize,
-    prev: i64,
-    next: i64,
-    globals: CpuGlobals,
-) -> Result<()> {
+fn run_forked_task(vm: &Arc<VmState>, cpu_id: usize, mut work: ForkAssignment) -> Result<()> {
     let (mut store, instance, handles) = instantiate_for_task(vm, cpu_id)?;
-    handles.restore_store(&mut store, globals);
     let ret_from_fork = instance.get_typed_func::<(i64, i64), ()>(&mut store, "ret_from_fork")?;
-    ret_from_fork.call(&mut store, (prev, next))?;
-    Ok(())
+    let max_idle = if vm.cpus.len() == 1 { 8 } else { 4 };
+    let mut first = true;
+    loop {
+        if vm.exited.load(Ordering::SeqCst) {
+            return Err(format_err!("vm_exited"));
+        }
+        if !first {
+            store.data_mut().slot = Arc::new(TaskSlot::new());
+            let mut task_jit = std::mem::take(&mut store.data_mut().jit);
+            let sync_res =
+                vm.cpus[cpu_id]
+                    .jit
+                    .sync_task(&mut store, &vm.engine, &vm.memory, &mut task_jit);
+            store.data_mut().jit = task_jit;
+            sync_res?;
+        }
+        first = false;
+        handles.restore_store(&mut store, work.globals);
+        store.set_epoch_deadline(1);
+        match ret_from_fork.call(&mut store, (work.prev, work.next)) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if vm.exited.load(Ordering::SeqCst) || err.root_cause().to_string() != "task_dead" {
+                    return Err(err);
+                }
+                // Recycle this Store + OS thread (and its populated JIT table) for the next fork.
+                let slot = {
+                    let mut idle = vm.cpus[cpu_id].idle_workers.lock().unwrap();
+                    if vm.exited.load(Ordering::SeqCst) || idle.len() >= max_idle {
+                        return Err(err);
+                    }
+                    let slot = Arc::new(IdleSlot::new());
+                    idle.push(Arc::clone(&slot));
+                    slot
+                };
+                match slot.wait() {
+                    Some(next_work) => {
+                        work = next_work;
+                    }
+                    None => return Err(err),
+                }
+            }
+        }
+    }
 }
 
 /// Process-wide shared Wasmtime `Engine` configured for `unkernel` micro-VMs.
@@ -2574,7 +3222,7 @@ struct CachedArtifacts {
     initrd: Arc<Vec<u8>>,
     datadisk_template: Arc<Vec<u8>>,
     cmdline: String,
-    distro_disk: Option<(PathBuf, Arc<std::fs::File>)>,
+    distro_disk: Option<(PathBuf, ReadOnlyBacking)>,
 }
 
 fn load_cached_artifacts(
@@ -2736,8 +3384,8 @@ impl Vm {
         let (artifacts, module_load_ms) = load_cached_artifacts(&engine, &cfg, &cache_root)?;
 
         let mut disks = Vec::new();
-        if let Some((path, file)) = &artifacts.distro_disk {
-            disks.push(BlockDevice::from_readonly_file(path, file.clone())?);
+        if let Some((path, backing)) = &artifacts.distro_disk {
+            disks.push(BlockDevice::from_readonly_backing(path, backing.clone())?);
         }
         let mut has_data_disk = false;
         if let Some(disk_snap) = &cfg.data_disk_snapshot_state {
@@ -2857,6 +3505,9 @@ impl Vm {
             .transpose()?;
         let (workers, workers_done) = mpsc::channel();
         let jit_budget = Arc::default();
+        let display_enabled = cfg.display.is_some() || cfg.virtio_gpu || cfg.vulkan;
+        let display_size = cfg.display.unwrap_or_default();
+        let display = DisplayHost::new(display_enabled, display_size);
         let state = Arc::new(VmState {
             engine: engine.clone(),
             module: artifacts.module,
@@ -2883,6 +3534,7 @@ impl Vm {
                 .map(|id| Vcpu {
                     started: AtomicBool::new(id == 0),
                     resumers: Mutex::new(HashMap::new()),
+                    idle_workers: Mutex::new(Vec::new()),
                     jit: SharedJitState::with_budget(cfg.jit, Arc::clone(&jit_budget)),
                     wait_addr: AtomicU64::new(NO_WAIT),
                 })
@@ -2892,16 +3544,43 @@ impl Vm {
             open_files: Mutex::new(HashMap::new()),
             vsock: Mutex::new(None),
             net: Mutex::new(None),
+            display: display.clone(),
+            input: Mutex::new(None),
+            virtio: Mutex::new(None),
+            virtio_gpu: Mutex::new(None),
+            #[cfg(feature = "vulkan")]
+            vulkan: Mutex::new(None),
+            console_log: display_enabled.then(|| Mutex::new(VecDeque::with_capacity(8192))),
             pause,
             monitor: monitor.clone(),
             vmi: vmi.clone(),
             last_monotonic_ns: AtomicU64::new(ram_restore.map(|s| s.monotonic_ns).unwrap_or(0)),
             workers: Mutex::new(Some(Arc::new(workers))),
             workers_done: Mutex::new(workers_done),
+            exit_mu: Mutex::new(()),
+            exit_cv: Condvar::new(),
             exited: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             exit_code: AtomicI32::new(0),
         });
+
+        let input_host = InputHost::new(cfg.input, state.irq_callback(IRQ_INPUT_BIT));
+        *state.input.lock().unwrap() = Some(input_host);
+
+        if cfg.virtio_gpu {
+            let virtio_host =
+                VirtioHost::new(state.memory.clone(), state.irq_callback(IRQ_VIRTIO_BIT));
+            let gpu = VirtioGpu::new(display.clone(), None);
+            let dev_idx = virtio_host.add_device(gpu.clone());
+            let vh_weak = Arc::downgrade(&virtio_host);
+            gpu.set_config_notifier(Arc::new(move || {
+                if let Some(vh) = vh_weak.upgrade() {
+                    vh.config_changed(dev_idx);
+                }
+            }));
+            *state.virtio.lock().unwrap() = Some(virtio_host);
+            *state.virtio_gpu.lock().unwrap() = Some((gpu, dev_idx));
+        }
 
         // Restore non-free 4 KiB page runs into SharedMemory before starting kw_resume
         if let Some(snap) = ram_restore {
@@ -3047,6 +3726,19 @@ impl Vm {
         }
 
         let p9 = P9Server::attach(&vsock, Some(monitor.clone()));
+
+        if cfg.vulkan {
+            #[cfg(feature = "vulkan")]
+            {
+                let vk_host = crate::vulkan::VulkanHost::attach(&vsock, display.clone())
+                    .context("initialize native ash Vulkan host")?;
+                *state.vulkan.lock().unwrap() = Some(vk_host);
+            }
+            #[cfg(not(feature = "vulkan"))]
+            {
+                bail!("VmConfig::vulkan requires building unkernel-rs with `--features vulkan`");
+            }
+        }
 
         // Background epoch ticker enforces hard VM timeout even during tight infinite loops
         if let Some(deadline) = vm_deadline {
@@ -3348,6 +4040,74 @@ impl Vm {
         crate::vsock::VsockListener::bind(&self.vsock, port)
     }
 
+    /// Access the unified host display (`kwfb` `/dev/fb0`, `virtio-gpu` scanout, or Vulkan present).
+    pub fn display(&self) -> &Arc<DisplayHost> {
+        &self.state.display
+    }
+
+    /// Access the paravirtualized `kwinput` evdev injector (keyboard, relative mouse, tablet).
+    pub fn input(&self) -> Arc<InputHost> {
+        self.state
+            .input
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("input host initialized")
+            .clone()
+    }
+
+    /// Access the `virtio-gpu` (`/dev/dri/card0`) device if enabled in [`VmConfig`].
+    pub fn virtio_gpu(&self) -> Option<Arc<VirtioGpu>> {
+        self.state
+            .virtio_gpu
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(g, _)| g.clone())
+    }
+
+    /// Access the native `ash` Vulkan (`kwvk`) host if enabled in [`VmConfig`].
+    #[cfg(feature = "vulkan")]
+    pub fn vulkan(&self) -> Option<Arc<crate::vulkan::VulkanHost>> {
+        self.state.vulkan.lock().unwrap().clone()
+    }
+
+    /// Capture an owned copy of the currently active guest frame (`kwfb`, `virtio-gpu`, or `kwvk`).
+    pub fn capture_frame(&self) -> Option<DisplayFrame> {
+        self.state.display.capture_frame(&self.state.memory)
+    }
+
+    /// Copy the currently active guest frame into a reusable host buffer (zero steady-state allocs).
+    pub fn read_frame_into(&self, dst: &mut Vec<u8>) -> Option<FrameMeta> {
+        self.state.display.read_frame_into(&self.state.memory, dst)
+    }
+
+    /// Update the desired display geometry and emit a `virtio-gpu` EDID hotplug event when enabled.
+    pub fn resize_display(&self, size: DisplaySize) {
+        self.state.display.set_wanted_size(size);
+        if let Some((gpu, _)) = self.state.virtio_gpu.lock().unwrap().as_ref() {
+            gpu.display_changed(false);
+        }
+    }
+
+    /// Inject raw bytes into the guest's `hvc0` serial console (`fd 0` + `IRQ_CONSOLE_BIT`).
+    pub fn push_console_input(&self, bytes: &[u8]) {
+        self.state.push_console_input(bytes);
+    }
+
+    /// Snapshot captured guest console output (populated when `display` / `virtio_gpu` / `vulkan` is enabled).
+    pub fn console_log_snapshot(&self) -> String {
+        let Some(log) = &self.state.console_log else {
+            return String::new();
+        };
+        let ring = log.lock().unwrap();
+        let (a, b) = ring.as_slices();
+        let mut bytes = Vec::with_capacity(a.len() + b.len());
+        bytes.extend_from_slice(a);
+        bytes.extend_from_slice(b);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     /// Capture a forkable Tier-A [`VmSnapshot`] of the persistent ext4 data disk (if attached)
     /// and every `:cow` 9P workspace overlay.
     ///
@@ -3542,6 +4302,16 @@ impl Vm {
         &self.monitor
     }
 
+    /// Immediately tear down the VM without running guest `poweroff` (ideal for ephemeral
+    /// read-only VMs or COW branches that have no persistent host disk writes to flush).
+    pub fn terminate(&self) {
+        self.state.stop_workers(0);
+        self.state.console_clients.lock().unwrap().clear();
+        for d in &self.state.disks {
+            let _ = d.flush();
+        }
+    }
+
     /// Gracefully power off the guest Linux kernel and flush persistent disks.
     pub fn shutdown(&self) {
         if self.is_paused() || !self.monitor.pending_approvals().is_empty() {
@@ -3560,21 +4330,38 @@ impl Vm {
 
             let wait_ms = if has_writable_disk { 3000 } else { 800 };
             let wait_until = Instant::now() + Duration::from_millis(wait_ms);
-            while !self.state.exited.load(Ordering::SeqCst) && Instant::now() < wait_until {
-                std::thread::sleep(Duration::from_millis(10));
+            let mut g = self.state.exit_mu.lock().unwrap();
+            while !self.state.exited.load(Ordering::SeqCst) {
+                let rem = wait_until.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = self.state.exit_cv.wait_timeout(g, rem).unwrap();
+                g = next;
             }
         }
-        self.state.stop_workers(0);
-        self.state.console_clients.lock().unwrap().clear();
-        for d in &self.state.disks {
-            let _ = d.flush();
-        }
+        self.terminate();
     }
 }
 
 impl Drop for Vm {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[derive(Clone)]
+enum PoolSource {
+    Disk(VmSnapshot),
+    Ram(RamSnapshot),
+}
+
+impl PoolSource {
+    fn spawn(&self, net: Option<NetConfig>, monitor: Option<MonitorConfig>) -> Result<Vm> {
+        match self {
+            Self::Disk(snap) => Vm::branch_from_snapshot(snap, net, monitor),
+            Self::Ram(snap) => Vm::restore_ram_snapshot(snap, net, monitor),
+        }
     }
 }
 
@@ -3585,7 +4372,7 @@ struct VmPoolQueue {
 }
 
 struct VmPoolInner {
-    snapshot: VmSnapshot,
+    source: PoolSource,
     net: Option<NetConfig>,
     monitor: Option<MonitorConfig>,
     target_size: usize,
@@ -3593,7 +4380,7 @@ struct VmPoolInner {
     cv: Condvar,
 }
 
-/// Pool of pre-warmed branch [`Vm`]s created from a [`VmSnapshot`].
+/// Pool of pre-warmed branch [`Vm`]s created from a [`VmSnapshot`] or [`RamSnapshot`].
 ///
 /// [`VmPool::acquire`] returns a ready-to-exec Linux micro-VM in sub-millisecond time while a
 /// background thread replenishes the pool asynchronously. Dropping or calling
@@ -3612,6 +4399,25 @@ impl VmPool {
         net: Option<NetConfig>,
         monitor: Option<MonitorConfig>,
     ) -> Result<Self> {
+        Self::from_source(PoolSource::Disk(snapshot), size, net, monitor)
+    }
+
+    /// Pre-restore `size` warm VMs from a [`RamSnapshot`] in parallel and replenish via `kw_resume`.
+    pub fn from_ram_snapshot(
+        snapshot: RamSnapshot,
+        size: usize,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<Self> {
+        Self::from_source(PoolSource::Ram(snapshot), size, net, monitor)
+    }
+
+    fn from_source(
+        source: PoolSource,
+        size: usize,
+        net: Option<NetConfig>,
+        monitor: Option<MonitorConfig>,
+    ) -> Result<Self> {
         if size == 0 {
             bail!("VmPool size must be at least 1");
         }
@@ -3619,13 +4425,13 @@ impl VmPool {
         // Pre-warm the initial `size` branches in parallel so the first `acquire()` is instant.
         let mut handles = Vec::with_capacity(size);
         for i in 0..size {
-            let snap = snapshot.clone();
+            let src = source.clone();
             let n = net.clone();
             let m = monitor.clone();
             handles.push(
                 std::thread::Builder::new()
                     .name(format!("unkernel-pool-init-{i}"))
-                    .spawn(move || Vm::branch_from_snapshot(&snap, n, m))
+                    .spawn(move || src.spawn(n, m))
                     .context("spawn VmPool warmup thread")?,
             );
         }
@@ -3649,13 +4455,13 @@ impl VmPool {
         }
         if let Some(err) = first_err {
             for vm in initial {
-                vm.shutdown();
+                vm.terminate();
             }
             return Err(err);
         }
 
         let inner = Arc::new(VmPoolInner {
-            snapshot,
+            source,
             net,
             monitor,
             target_size: size,
@@ -3683,8 +4489,7 @@ impl VmPool {
                         q.inflight += 1;
                     }
 
-                    let booted =
-                        Vm::branch_from_snapshot(&bg.snapshot, bg.net.clone(), bg.monitor.clone());
+                    let booted = bg.source.spawn(bg.net.clone(), bg.monitor.clone());
 
                     let mut discard: Option<Vm> = None;
                     {
@@ -3709,7 +4514,7 @@ impl VmPool {
                         }
                     }
                     if let Some(vm) = discard {
-                        vm.shutdown();
+                        vm.terminate();
                     }
                 }
             })
@@ -3737,11 +4542,9 @@ impl VmPool {
                 return Ok(vm);
             }
         }
-        Vm::branch_from_snapshot(
-            &self.inner.snapshot,
-            self.inner.net.clone(),
-            self.inner.monitor.clone(),
-        )
+        self.inner
+            .source
+            .spawn(self.inner.net.clone(), self.inner.monitor.clone())
     }
 
     /// Number of pre-warmed [`Vm`] instances currently queued and ready for instant [`VmPool::acquire`].
@@ -3763,7 +4566,7 @@ impl VmPool {
             q.ready.drain(..).collect()
         };
         for vm in drained {
-            vm.shutdown();
+            vm.terminate();
         }
         if let Some(h) = self.replenisher.lock().unwrap().take() {
             let _ = h.join();
@@ -4133,5 +4936,88 @@ mod tests {
         assert!(MountSpec::parse("/only-one").is_err());
         assert!(MountSpec::parse("a:b:invalid").is_err());
         assert!(MountSpec::parse(r"C:\only-drive").is_err());
+    }
+
+    #[test]
+    fn shared_mem_read_write_preserves_bytes_across_all_alignments() {
+        let engine = shared_engine().unwrap();
+        let mem = SharedMemory::new(&engine, MemoryType::shared(1, 1)).unwrap();
+        let data = mem.data();
+        for addr in 0..16usize {
+            for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 63, 64, 95, 128, 4096]
+            {
+                let src: Vec<u8> = (0..len)
+                    .map(|i| ((i.wrapping_mul(37).wrapping_add(addr * 13 + 7)) & 0xff) as u8)
+                    .collect();
+                shared_mem_write(data, 1024 + addr, &src);
+                let mut dst = vec![0xaa; len];
+                shared_mem_read(data, 1024 + addr, &mut dst);
+                assert_eq!(dst, src, "mismatch at addr={addr} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn uksp2_archive_roundtrips_disk_and_workspace_and_rejects_trailing_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let disk_path = dir.path().join("data.ext4");
+        let base_size = 131_072u64;
+        std::fs::File::create(&disk_path)?.set_len(base_size)?;
+        let dev = BlockDevice::open_data_disk(&disk_path, false, true)?;
+        dev.write_at(0, b"header-block")?;
+        dev.write_at(base_size - 8, b"taildata")?;
+        let disk_snap = dev.snapshot()?;
+
+        let ws_dir = dir.path().join("work");
+        std::fs::create_dir(&ws_dir)?;
+        let mut ws: WorkspaceSnapshot = serde_json::from_value(serde_json::json!({
+            "guest_path": "/workspace",
+            "layer": {
+                "entries": {
+                    "dir": {"Dir": {"mode": 493, "mtime": 123}},
+                    "dir/file.txt": {"File": {"data": {"len": 5, "blocks": {"0": [104, 101, 108, 108, 111]}}, "mode": 420, "mtime": 456}},
+                    "link": {"Symlink": {"target": "dir/file.txt", "mtime": 789}},
+                    "gone": "Whiteout"
+                },
+                "opaque_dirs": ["dir"],
+                "discard_gen": 3
+            }
+        }))?;
+        ws.host_root = ws_dir.clone();
+
+        let snap = VmSnapshot {
+            base_config: VmConfig {
+                memory_mib: 128,
+                cpus: 2,
+                offline: true,
+                ..VmConfig::default()
+            },
+            disk: Some(disk_snap),
+            workspaces: vec![ws],
+        };
+        let archive_path = dir.path().join("state.uksnap");
+        snap.save(&archive_path)?;
+        let raw = std::fs::read(&archive_path)?;
+        assert!(raw.starts_with(SNAPSHOT_MAGIC_V2));
+
+        let loaded = VmSnapshot::read_archive(std::fs::File::open(&archive_path)?)?;
+        assert_eq!(loaded.base_config.cpus, 2);
+        assert_eq!(loaded.base_config.memory_mib, 128);
+        let restored_dev = BlockDevice::from_snapshot(loaded.disk.as_ref().unwrap())?;
+        let mut head = [0u8; 12];
+        let mut tail = [0u8; 8];
+        restored_dev.read_at(0, &mut head)?;
+        restored_dev.read_at(base_size - 8, &mut tail)?;
+        assert_eq!(&head, b"header-block");
+        assert_eq!(&tail, b"taildata");
+        assert_eq!(loaded.workspaces.len(), 1);
+
+        // Appending trailing garbage must be rejected.
+        let mut bad = raw;
+        bad.push(0x42);
+        let bad_path = dir.path().join("bad.uksnap");
+        std::fs::write(&bad_path, bad)?;
+        assert!(VmSnapshot::read_archive(std::fs::File::open(&bad_path)?).is_err());
+        Ok(())
     }
 }

@@ -1,0 +1,1471 @@
+//! Native GPU-accelerated host display window and live VM inspector (`wgpu` + `winit` + `egui`).
+//!
+//! Renders `/dev/fb0` (`kwfb`), `/dev/dri/card0` (`virtio-gpu`), and native Vulkan (`kwvk`)
+//! swapchain presents at native refresh rate with zero CPU pixel swizzle:
+//! - Guest 32-bpp pixels are copied via vectorized `AtomicU64` `shared_mem_read` into a single
+//!   reusable host staging buffer and uploaded straight to a `wgpu::Texture`.
+//! - A tiny WGSL fullscreen-triangle shader converts `XRGB8888` (`[B, G, R, X]`) or
+//!   `ABGR8888` (`[R, G, B, A]`) into an opaque `Rgba8Unorm` texture entirely on the GPU.
+//! - The GPU texture is registered directly into `egui_wgpu::Renderer` alongside a toggleable
+//!   HUD/inspector showing live VMI processes, pause/resume, RAM snapshots, display resolution
+//!   hotplug, native `ash` Vulkan telemetry, and an interactive guest command/console runner.
+
+#![cfg(feature = "ui")]
+
+use crate::display::{DisplaySize, DisplaySourceKind, FOURCC_ABGR8888, FrameMeta};
+use crate::host::{RamSnapshot, Vm};
+use crate::input::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
+use crate::kwtty::ExecOptions;
+use crate::sandbox::peak_rss_mib;
+use crate::vmi::ProcInfo;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use wasmtime::{Result, format_err};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+/// Configuration for the native `wgpu` + `egui` host window.
+#[derive(Debug, Clone)]
+pub struct UiConfig {
+    pub title: String,
+    pub window_width: u32,
+    pub window_height: u32,
+    pub show_inspector: bool,
+    pub target_fps: u32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            title: "unkernel-rs".to_string(),
+            window_width: 1360,
+            window_height: 820,
+            show_inspector: true,
+            target_fps: 60,
+        }
+    }
+}
+
+/// GPU shader that unpacks little-endian `XRGB8888` (`[B, G, R, X]`) or `ABGR8888` (`[R, G, B, A]`)
+/// uploaded as raw `Rgba8Unorm` into opaque `RGBA` with zero CPU pixel swizzle.
+const DISPLAY_BLIT_WGSL: &str = r#"
+struct Params {
+    is_rgba: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_smp: sampler;
+@group(0) @binding(2) var<uniform> params: Params;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
+    var out: VsOut;
+    let x = f32(i32(idx & 1u) * 4 - 1);
+    let y = f32(i32((idx >> 1u) & 1u) * 4 - 1);
+    out.pos = vec4<f32>(x, y, 0.0, 1.0);
+    out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let raw = textureSample(src_tex, src_smp, in.uv);
+    if (params.is_rgba != 0u) {
+        return vec4<f32>(raw.r, raw.g, raw.b, 1.0);
+    }
+    // Raw XRGB8888 memory bytes [B, G, R, X] sampled via Rgba8Unorm -> (r=B, g=G, b=R).
+    return vec4<f32>(raw.b, raw.g, raw.r, 1.0);
+}
+"#;
+
+/// Launch the native GPU-accelerated display + inspector window attached to a running [`Vm`].
+///
+/// Blocks the calling thread on the OS window event loop until the window is closed.
+pub fn run_ui(vm: Arc<Vm>, config: UiConfig) -> Result<()> {
+    let event_loop = EventLoop::new().map_err(|e| format_err!("create winit event loop: {e}"))?;
+    let mut app = UiApp::new(vm, config);
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format_err!("winit event loop failed: {e}"))?;
+    Ok(())
+}
+
+struct GuestTexturePipeline {
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_buf: wgpu::Buffer,
+    src_tex: Option<wgpu::Texture>,
+    dst_tex: Option<wgpu::Texture>,
+    dst_view: Option<wgpu::TextureView>,
+    bind_group: Option<wgpu::BindGroup>,
+    egui_tex_id: Option<egui::TextureId>,
+    tex_width: u32,
+    tex_height: u32,
+    last_is_rgba: Option<bool>,
+    last_gen: u64,
+    last_source: Option<DisplaySourceKind>,
+}
+
+impl GuestTexturePipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("unkernel-display-blit"),
+            source: wgpu::ShaderSource::Wgsl(DISPLAY_BLIT_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("unkernel-display-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("unkernel-display-layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("unkernel-display-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("unkernel-display-sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("unkernel-display-params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            bgl,
+            sampler,
+            uniform_buf,
+            src_tex: None,
+            dst_tex: None,
+            dst_view: None,
+            bind_group: None,
+            egui_tex_id: None,
+            tex_width: 0,
+            tex_height: 0,
+            last_is_rgba: None,
+            last_gen: u64::MAX,
+            last_source: None,
+        }
+    }
+
+    fn upload_and_blit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        egui_renderer: &mut egui_wgpu::Renderer,
+        meta: FrameMeta,
+        pixels: &[u8],
+    ) -> Option<(egui::TextureId, [u32; 2])> {
+        let w = meta.width;
+        let h = meta.height;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let need_recreate = self.tex_width != w || self.tex_height != h || self.src_tex.is_none();
+        if need_recreate {
+            let size = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let src = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("unkernel-guest-src"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let dst = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("unkernel-guest-dst"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
+            let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unkernel-display-bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            if let Some(id) = self.egui_tex_id {
+                egui_renderer.update_egui_texture_from_wgpu_texture(
+                    device,
+                    &dst_view,
+                    wgpu::FilterMode::Linear,
+                    id,
+                );
+            } else {
+                self.egui_tex_id = Some(egui_renderer.register_native_texture(
+                    device,
+                    &dst_view,
+                    wgpu::FilterMode::Linear,
+                ));
+            }
+            self.src_tex = Some(src);
+            self.dst_tex = Some(dst);
+            self.dst_view = Some(dst_view);
+            self.bind_group = Some(bg);
+            self.tex_width = w;
+            self.tex_height = h;
+            self.last_gen = u64::MAX;
+        }
+
+        // Skip redundant GPU upload for explicit-flush sources (`VirtioGpu`, `VulkanPresent`)
+        // when generation has not advanced; `kwfb` writes in-place so always refresh while open.
+        let skip_upload = !need_recreate
+            && meta.source != DisplaySourceKind::Framebuffer
+            && self.last_source == Some(meta.source)
+            && self.last_gen == meta.generation;
+
+        if !skip_upload {
+            let is_rgba = meta.format == FOURCC_ABGR8888;
+            if self.last_is_rgba != Some(is_rgba) {
+                let mut udata = [0u8; 16];
+                udata[0..4].copy_from_slice(&(u32::from(is_rgba)).to_le_bytes());
+                queue.write_buffer(&self.uniform_buf, 0, &udata);
+                self.last_is_rgba = Some(is_rgba);
+            }
+            if let Some(src) = &self.src_tex {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: src,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    pixels,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            if let (Some(dst_view), Some(bg)) = (&self.dst_view, &self.bind_group) {
+                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("unkernel-display-blit-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::DontCare(unsafe {
+                                wgpu::LoadOpDontCare::enabled()
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rpass.set_pipeline(&self.pipeline);
+                rpass.set_bind_group(0, bg, &[]);
+                rpass.draw(0..3, 0..1);
+            }
+            self.last_gen = meta.generation;
+            self.last_source = Some(meta.source);
+        }
+
+        self.egui_tex_id.map(|id| (id, [w, h]))
+    }
+}
+
+struct GpuState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface_config: wgpu::SurfaceConfiguration,
+    adapter_name: String,
+    adapter_backend: String,
+    egui_ctx: egui::Context,
+    egui_winit: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    guest_blit: GuestTexturePipeline,
+}
+
+impl GpuState {
+    fn new(window: Arc<Window>) -> Result<Self> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| format_err!("create wgpu surface: {e}"))?;
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .map_err(|e| format_err!("no compatible GPU adapter found: {e}"))?;
+        let info = adapter.get_info();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("unkernel-ui-device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        }))
+        .map_err(|e| format_err!("request wgpu device: {e}"))?;
+
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
+        let surface_config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &surface_config);
+
+        let egui_ctx = egui::Context::default();
+        install_system_fonts(&egui_ctx);
+        let egui_winit = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        let egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let guest_blit = GuestTexturePipeline::new(&device);
+
+        Ok(Self {
+            window,
+            surface,
+            device,
+            queue,
+            surface_config,
+            adapter_name: info.name,
+            adapter_backend: format!("{:?}", info.backend),
+            egui_ctx,
+            egui_winit,
+            egui_renderer,
+            guest_blit,
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.surface_config.width = width;
+        self.surface_config.height = height;
+        self.surface.configure(&self.device, &self.surface_config);
+    }
+}
+
+struct UiApp {
+    vm: Arc<Vm>,
+    config: UiConfig,
+    gpu: Option<GpuState>,
+    show_inspector: bool,
+    staging: Vec<u8>,
+    last_meta: Option<FrameMeta>,
+    guest_canvas_rect: Option<egui::Rect>,
+    last_cursor: Option<(f64, f64)>,
+    frame_times: VecDeque<Instant>,
+    fps: f32,
+    procs: Vec<ProcInfo>,
+    last_poll: Instant,
+    console_cache: String,
+    cmd_input: String,
+    console_input: String,
+    cmd_output: Arc<Mutex<String>>,
+    cmd_running: Arc<Mutex<bool>>,
+    status_banner: Arc<Mutex<String>>,
+    ram_snapshots: Arc<Mutex<Vec<(String, usize, RamSnapshot)>>>,
+}
+
+impl UiApp {
+    fn new(vm: Arc<Vm>, config: UiConfig) -> Self {
+        let show_inspector = config.show_inspector;
+        Self {
+            vm,
+            config,
+            gpu: None,
+            show_inspector,
+            staging: Vec::with_capacity(1024 * 768 * 4),
+            last_meta: None,
+            guest_canvas_rect: None,
+            last_cursor: None,
+            frame_times: VecDeque::with_capacity(120),
+            fps: 0.0,
+            procs: Vec::new(),
+            last_poll: Instant::now() - Duration::from_secs(1),
+            console_cache: String::new(),
+            cmd_input: "ls -la /dev/fb0 /dev/dri /dev/input; uname -a".to_string(),
+            console_input: String::new(),
+            cmd_output: Arc::new(Mutex::new(String::new())),
+            cmd_running: Arc::new(Mutex::new(false)),
+            status_banner: Arc::new(Mutex::new(String::new())),
+            ram_snapshots: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn spawn_guest_cmd(&self, cmd: String, as_root: bool) {
+        let mut running = self.cmd_running.lock().unwrap();
+        if *running {
+            return;
+        }
+        *running = true;
+        drop(running);
+
+        let vm = self.vm.clone();
+        let out_arc = self.cmd_output.clone();
+        let run_arc = self.cmd_running.clone();
+        let banner_arc = self.status_banner.clone();
+        std::thread::Builder::new()
+            .name("unkernel-ui-exec".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let mut opts = ExecOptions::shell(&cmd);
+                if as_root {
+                    opts.user = Some("root".to_string());
+                }
+                opts.timeout_ms = Some(30_000);
+                let text = match vm.exec(&opts) {
+                    Ok(res) => {
+                        let code = res.exit_code.unwrap_or(-1);
+                        *banner_arc.lock().unwrap() =
+                            format!("Command exited {code} in {} ms", t0.elapsed().as_millis());
+                        let mut s = res.stdout_lossy();
+                        let err = res.stderr_lossy();
+                        if !err.is_empty() {
+                            if !s.is_empty() && !s.ends_with('\n') {
+                                s.push('\n');
+                            }
+                            s.push_str(&err);
+                        }
+                        s
+                    }
+                    Err(e) => {
+                        *banner_arc.lock().unwrap() = format!("Exec error: {e:#}");
+                        format!("error: {e:#}")
+                    }
+                };
+                *out_arc.lock().unwrap() = text;
+                *run_arc.lock().unwrap() = false;
+            })
+            .ok();
+    }
+
+    fn spawn_fb0_test_pattern(&self) {
+        // Draws a live color gradient into /dev/fb0 at the active mode's exact dimensions
+        // using pure POSIX sh + busybox awk (avoiding NUL bytes) and holds /dev/fb0 open for 8s.
+        let script = r#"
+if [ ! -c /dev/fb0 ]; then echo "/dev/fb0 not present"; exit 1; fi
+exec 3<>/dev/fb0
+IFS=, read W H < /sys/class/graphics/fb0/virtual_size 2>/dev/null || { W=1024; H=768; }
+awk -v W="$W" -v H="$H" 'BEGIN{
+  for (y = 0; y < H; y++) {
+    row = "";
+    b = 1 + int((y * 254) / (H > 1 ? H - 1 : 1));
+    for (x = 0; x < W; x++) {
+      r = 1 + int((x * 254) / (W > 1 ? W - 1 : 1));
+      g = 1 + int(((x + y) * 254) / (W + H));
+      row = row sprintf("%c%c%c%c", b, g, r, 255);
+    }
+    printf "%s", row;
+  }
+}' >&3
+echo "Rendered ${W}x${H} XRGB8888 gradient to /dev/fb0 (holding 8s)..."
+sleep 8
+exec 3>&-
+"#;
+        self.spawn_guest_cmd(script.to_string(), true);
+    }
+
+    fn spawn_ram_snapshot(&self) {
+        let vm = self.vm.clone();
+        let snaps = self.ram_snapshots.clone();
+        let banner = self.status_banner.clone();
+        std::thread::Builder::new()
+            .name("unkernel-ui-snapshot".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                match vm.ram_snapshot() {
+                    Ok(snap) => {
+                        let bytes = snap.saved_bytes();
+                        let label = format!("snap-{}", snaps.lock().unwrap().len() + 1);
+                        snaps.lock().unwrap().push((label.clone(), bytes, snap));
+                        *banner.lock().unwrap() = format!(
+                            "Captured {label} ({:.1} MiB in {} ms)",
+                            bytes as f64 / (1024.0 * 1024.0),
+                            t0.elapsed().as_millis()
+                        );
+                    }
+                    Err(e) => {
+                        *banner.lock().unwrap() = format!("RAM snapshot failed: {e:#}");
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn render_frame(&mut self) {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+
+        let now = Instant::now();
+        self.frame_times.push_back(now);
+        while let Some(&front) = self.frame_times.front() {
+            if now.duration_since(front) > Duration::from_secs(1) {
+                self.frame_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.fps = self.frame_times.len() as f32;
+
+        if now.duration_since(self.last_poll) >= Duration::from_millis(400) {
+            self.last_poll = now;
+            self.procs = self.vm.active_processes();
+            self.console_cache = self.vm.console_log_snapshot();
+        }
+
+        let frame = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(tex)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                let sz = gpu.window.inner_size();
+                gpu.resize(sz.width, sz.height);
+                return;
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => return,
+        };
+        let surface_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("unkernel-ui-encoder"),
+            });
+
+        // 1. Pull guest framebuffer / virtio-gpu / Vulkan frame & blit on GPU (zero CPU swizzle).
+        let guest_meta = self.vm.read_frame_into(&mut self.staging);
+        self.last_meta = guest_meta;
+        let guest_tex = if let Some(meta) = guest_meta {
+            gpu.guest_blit.upload_and_blit(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &mut gpu.egui_renderer,
+                meta,
+                &self.staging,
+            )
+        } else {
+            None
+        };
+
+        // 2. Build egui HUD & Inspector UI.
+        let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
+        let vm = self.vm.clone();
+        let show_inspector = &mut self.show_inspector;
+        let adapter_name = gpu.adapter_name.clone();
+        let adapter_backend = gpu.adapter_backend.clone();
+        let fps = self.fps;
+        let procs = &self.procs;
+        let console_cache = &self.console_cache;
+        let cmd_input = &mut self.cmd_input;
+        let console_input = &mut self.console_input;
+        let cmd_output_text = self.cmd_output.lock().unwrap().clone();
+        let cmd_running = *self.cmd_running.lock().unwrap();
+        let banner_text = self.status_banner.lock().unwrap().clone();
+        let snap_summary: Vec<(String, usize)> = self
+            .ram_snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, b, _)| (n.clone(), *b))
+            .collect();
+
+        let mut action_run_cmd: Option<String> = None;
+        let mut action_fb_test = false;
+        let mut action_snapshot = false;
+        let mut action_resize: Option<(u32, u32)> = None;
+        let mut new_canvas_rect: Option<egui::Rect> = None;
+
+        let full_output = gpu.egui_ctx.run_ui(raw_input, |ui| {
+            // Top HUD bar
+            egui::Panel::top("unkernel_hud").show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("unkernel-rs");
+                    ui.separator();
+
+                    let paused = vm.is_paused();
+                    let status_color = if paused {
+                        egui::Color32::from_rgb(245, 158, 11)
+                    } else {
+                        egui::Color32::from_rgb(34, 197, 94)
+                    };
+                    ui.colored_label(status_color, if paused { "● PAUSED" } else { "● RUNNING" });
+                    if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                        if paused {
+                            vm.resume();
+                        } else {
+                            vm.pause();
+                        }
+                    }
+
+                    if ui.button("RAM Snapshot").clicked() {
+                        action_snapshot = true;
+                    }
+                    if ui
+                        .add_enabled(!cmd_running, egui::Button::new("FB0 Test Pattern"))
+                        .clicked()
+                    {
+                        action_fb_test = true;
+                    }
+
+                    ui.separator();
+                    let wanted = vm.display().wanted_size();
+                    egui::ComboBox::from_id_salt("res_preset")
+                        .selected_text(format!("{}x{}", wanted.width, wanted.height))
+                        .show_ui(ui, |ui| {
+                            for &(w, h) in &[
+                                (640, 480),
+                                (800, 600),
+                                (1024, 768),
+                                (1280, 720),
+                                (1600, 900),
+                                (1920, 1080),
+                            ] {
+                                if ui
+                                    .selectable_label(
+                                        wanted.width == w && wanted.height == h,
+                                        format!("{w}x{h}"),
+                                    )
+                                    .clicked()
+                                {
+                                    action_resize = Some((w, h));
+                                }
+                            }
+                        });
+
+                    ui.separator();
+                    let src_badge = match guest_meta.map(|m| m.source) {
+                        Some(DisplaySourceKind::VulkanPresent) => "Vulkan (ash)",
+                        Some(DisplaySourceKind::VirtioGpu) => "virtio-gpu",
+                        Some(DisplaySourceKind::Framebuffer) => "/dev/fb0",
+                        None => "Console (no display client)",
+                    };
+                    ui.label(format!("Source: {src_badge}"));
+                    ui.separator();
+                    ui.label(format!("{fps:.0} FPS · {adapter_backend}"));
+                    if !banner_text.is_empty() {
+                        ui.separator();
+                        ui.weak(&banner_text);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.toggle_value(show_inspector, "Inspector (F12)");
+                    });
+                });
+            });
+
+            // Right live inspector panel
+            if *show_inspector {
+                egui::Panel::right("unkernel_inspector")
+                    .default_size(360.0)
+                    .resizable(true)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.heading("Host & Guest Telemetry");
+                            let timings = vm.timings();
+                            let jit = vm.jit_stats();
+                            let disp_stats = vm.display().stats();
+                            let inp_state = vm.input().state();
+                            let inp_stats = vm.input().stats();
+
+                            egui::Grid::new("telemetry_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label("GPU Renderer");
+                                    ui.label(format!("{adapter_name} ({adapter_backend})"));
+                                    ui.end_row();
+
+                                    ui.label("vCPUs / Boot");
+                                    ui.label(format!(
+                                        "{} vCPU · {} ms",
+                                        timings.cpus, timings.total_boot_ms
+                                    ));
+                                    ui.end_row();
+
+                                    ui.label("Peak Host RSS");
+                                    ui.label(format!("{:.1} MiB", peak_rss_mib()));
+                                    ui.end_row();
+
+                                    ui.label("Guest JIT");
+                                    ui.label(format!(
+                                        "{} blocks ({:.1} ms)",
+                                        jit.compiled, jit.compile_ms
+                                    ));
+                                    ui.end_row();
+
+                                    ui.label("Display");
+                                    ui.label(format!(
+                                        "attaches={} flushes={} vk={}",
+                                        disp_stats.attaches,
+                                        disp_stats.scanout_flushes,
+                                        disp_stats.vulkan_presents
+                                    ));
+                                    ui.end_row();
+
+                                    if let Some(gpu_dev) = vm.virtio_gpu() {
+                                        let gs = gpu_dev.stats();
+                                        ui.label("virtio-gpu");
+                                        ui.label(format!(
+                                            "cmds={} xfers={} ({:.1} MiB)",
+                                            gs.commands,
+                                            gs.transfers,
+                                            gs.transfer_bytes as f64 / (1024.0 * 1024.0)
+                                        ));
+                                        ui.end_row();
+                                    }
+
+                                    ui.label("Input (evdev)");
+                                    ui.label(format!(
+                                        "kbd:{} mouse:{} tab:{} (ev={})",
+                                        if inp_state.keyboard { "ON" } else { "-" },
+                                        if inp_state.mouse { "ON" } else { "-" },
+                                        if inp_state.tablet { "ON" } else { "-" },
+                                        inp_stats.delivered
+                                    ));
+                                    ui.end_row();
+                                });
+
+                            #[cfg(feature = "vulkan")]
+                            if let Some(vk) = vm.vulkan() {
+                                ui.separator();
+                                ui.heading("Native Vulkan (Tier 3 ash)");
+                                let info = vk.adapter_info();
+                                let vs = vk.stats();
+                                ui.label(format!(
+                                    "{} · Vulkan {} (sg={})",
+                                    info.device_name, info.api_version, info.subgroup_size
+                                ));
+                                ui.weak(format!(
+                                    "conns={} submits={} draws={} dispatches={} presents={} shaders={} pipes={}",
+                                    vs.active_connections,
+                                    vs.submits,
+                                    vs.draws,
+                                    vs.dispatches,
+                                    vs.presents,
+                                    vs.shaders,
+                                    vs.pipelines
+                                ));
+                            }
+
+                            if !snap_summary.is_empty() {
+                                ui.separator();
+                                ui.heading("RAM Snapshots");
+                                for (name, bytes) in &snap_summary {
+                                    ui.label(format!(
+                                        "• {name} — {:.1} MiB compressed",
+                                        *bytes as f64 / (1024.0 * 1024.0)
+                                    ));
+                                }
+                            }
+
+                            ui.separator();
+                            ui.heading(format!("Live VMI Processes ({})", procs.len()));
+                            if procs.is_empty() {
+                                ui.weak("VMI idle or uncalibrated");
+                            } else {
+                                egui::Grid::new("vmi_procs_grid")
+                                    .striped(true)
+                                    .num_columns(3)
+                                    .show(ui, |ui| {
+                                        ui.strong("PID");
+                                        ui.strong("PPID");
+                                        ui.strong("COMM");
+                                        ui.end_row();
+                                        for p in procs {
+                                            ui.label(format!("{}", p.pid));
+                                            ui.label(format!("{}", p.ppid));
+                                            ui.monospace(&p.comm);
+                                            ui.end_row();
+                                        }
+                                    });
+                            }
+
+                            ui.separator();
+                            ui.heading("Guest Command Runner");
+                            ui.horizontal(|ui| {
+                                let resp = ui.text_edit_singleline(cmd_input);
+                                let enter =
+                                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if (ui.add_enabled(!cmd_running, egui::Button::new("Run")).clicked()
+                                    || enter)
+                                    && !cmd_input.trim().is_empty()
+                                {
+                                    action_run_cmd = Some(cmd_input.clone());
+                                }
+                            });
+                            if cmd_running {
+                                ui.weak("Running command in guest...");
+                            }
+                            if !cmd_output_text.is_empty() {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("cmd_out_scroll")
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut cmd_output_text.as_str())
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                    });
+                            }
+                        });
+                    });
+            }
+
+            // Central guest display / fallback console canvas
+            egui::CentralPanel::default().show(ui, |ui| {
+                if let Some((tex_id, [w, h])) = guest_tex {
+                    let avail = ui.available_size();
+                    let scale = (avail.x / w as f32).min(avail.y / h as f32).max(0.05);
+                    let draw_size = egui::vec2(w as f32 * scale, h as f32 * scale);
+                    let resp = ui.centered_and_justified(|ui| {
+                        ui.image(egui::load::SizedTexture::new(tex_id, draw_size))
+                    });
+                    new_canvas_rect = Some(resp.inner.rect);
+                } else {
+                    ui.vertical(|ui| {
+                        ui.heading("Guest Display Idle (Console View)");
+                        ui.weak(
+                            "No guest program has opened /dev/fb0, /dev/dri/card0, or kwvk (AF_VSOCK:1018) yet. Click \"FB0 Test Pattern\" or run a graphical app.",
+                        );
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("console_scroll")
+                            .stick_to_bottom(true)
+                            .max_height((ui.available_height() - 36.0).max(100.0))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut console_cache.as_str())
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                        ui.horizontal(|ui| {
+                            ui.label("hvc0>");
+                            let r = ui.text_edit_singleline(console_input);
+                            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                || ui.button("Send").clicked()
+                            {
+                                let mut line = std::mem::take(console_input);
+                                line.push('\n');
+                                vm.push_console_input(line.as_bytes());
+                            }
+                        });
+                    });
+                }
+            });
+        });
+
+        self.guest_canvas_rect = new_canvas_rect;
+        gpu.egui_winit
+            .handle_platform_output(&gpu.window, full_output.platform_output);
+
+        // 3. Upload egui textures & render egui overlay to swapchain.
+        let tris = gpu
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, deltas) in &full_output.textures_delta.set {
+            for delta in deltas {
+                gpu.egui_renderer
+                    .update_texture(&gpu.device, &gpu.queue, *id, delta);
+            }
+        }
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [gpu.surface_config.width, gpu.surface_config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+        let extra_cmds = gpu.egui_renderer.update_buffers(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &tris,
+            &screen_desc,
+        );
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unkernel-egui-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &surface_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.06,
+                            g: 0.07,
+                            b: 0.09,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut rpass_static = rpass.forget_lifetime();
+            gpu.egui_renderer
+                .render(&mut rpass_static, &tris, &screen_desc);
+        }
+        for id in &full_output.textures_delta.free {
+            gpu.egui_renderer.free_texture(id);
+        }
+
+        gpu.queue
+            .submit(extra_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+        gpu.queue.present(frame);
+
+        // Execute deferred UI actions outside borrow of `self.gpu`.
+        if let Some(cmd) = action_run_cmd {
+            self.spawn_guest_cmd(cmd, false);
+        }
+        if action_fb_test {
+            self.spawn_fb0_test_pattern();
+        }
+        if action_snapshot {
+            self.spawn_ram_snapshot();
+        }
+        if let Some((w, h)) = action_resize {
+            self.vm.resize_display(DisplaySize {
+                width: w,
+                height: h,
+                dpi: Some(96),
+            });
+            *self.status_banner.lock().unwrap() = format!("Display size set to {w}x{h}");
+        }
+    }
+}
+
+impl ApplicationHandler for UiApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(&self.config.title)
+            .with_inner_size(LogicalSize::new(
+                self.config.window_width,
+                self.config.window_height,
+            ));
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                let win = Arc::new(win);
+                match GpuState::new(win) {
+                    Ok(gpu) => {
+                        self.gpu = Some(gpu);
+                    }
+                    Err(e) => {
+                        eprintln!("[unkernel-rs ui] GPU initialization failed: {e:#}");
+                        event_loop.exit();
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[unkernel-rs ui] create window failed: {e}");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let mut consumed = false;
+        let mut egui_wants_kb = false;
+        let mut scale_factor = 1.0f64;
+        if let Some(gpu) = self.gpu.as_mut() {
+            let resp = gpu.egui_winit.on_window_event(&gpu.window, &event);
+            consumed = resp.consumed;
+            egui_wants_kb = gpu.egui_ctx.egui_wants_keyboard_input();
+            scale_factor = gpu.window.scale_factor();
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                self.vm.input().release_all();
+                event_loop.exit();
+            }
+            WindowEvent::Focused(false) => {
+                self.vm.input().release_all();
+            }
+            WindowEvent::Resized(new_size) => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.resize(new_size.width, new_size.height);
+                }
+            }
+            WindowEvent::KeyboardInput { event: ke, .. } => {
+                if let PhysicalKey::Code(KeyCode::F12) = ke.physical_key
+                    && ke.state == ElementState::Pressed
+                    && !ke.repeat
+                {
+                    self.show_inspector = !self.show_inspector;
+                    return;
+                }
+                if !egui_wants_kb
+                    && let PhysicalKey::Code(code) = ke.physical_key
+                    && let Some(linux_code) = keycode_to_linux(code)
+                {
+                    self.vm
+                        .input()
+                        .key(linux_code, ke.state == ElementState::Pressed);
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (dx, dy) = match self.last_cursor {
+                    Some((lx, ly)) => (
+                        (position.x - lx).round() as i32,
+                        (position.y - ly).round() as i32,
+                    ),
+                    None => (0, 0),
+                };
+                self.last_cursor = Some((position.x, position.y));
+                let pt = egui::pos2(
+                    (position.x / scale_factor) as f32,
+                    (position.y / scale_factor) as f32,
+                );
+                if let Some(rect) = self.guest_canvas_rect
+                    && rect.contains(pt)
+                {
+                    let nx = (pt.x - rect.left()) / rect.width().max(1.0);
+                    let ny = (pt.y - rect.top()) / rect.height().max(1.0);
+                    let inp = self.vm.input();
+                    inp.move_abs(nx, ny);
+                    if dx != 0 || dy != 0 {
+                        inp.move_rel(dx, dy);
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } if !consumed => {
+                let down = state == ElementState::Pressed;
+                let btn = match button {
+                    MouseButton::Left => Some(BTN_LEFT),
+                    MouseButton::Right => Some(BTN_RIGHT),
+                    MouseButton::Middle => Some(BTN_MIDDLE),
+                    _ => None,
+                };
+                if let Some(b) = btn {
+                    let inp = self.vm.input();
+                    inp.tablet_button(b, down);
+                    inp.mouse_button(b, down);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if !consumed => {
+                let clicks = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y.round() as i32,
+                    MouseScrollDelta::PixelDelta(p) => (p.y / 32.0).round() as i32,
+                };
+                if clicks != 0 {
+                    self.vm.input().wheel(clicks);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_frame();
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let interval = Duration::from_secs_f64(1.0 / self.config.target_fps.max(1) as f64);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + interval));
+        if let Some(gpu) = &self.gpu {
+            gpu.window.request_redraw();
+        }
+    }
+}
+
+/// Map a `winit` physical key code to a Linux evdev keycode (`<linux/input-event-codes.h>`).
+pub fn keycode_to_linux(code: KeyCode) -> Option<u16> {
+    Some(match code {
+        KeyCode::Escape => 1,
+        KeyCode::Digit1 => 2,
+        KeyCode::Digit2 => 3,
+        KeyCode::Digit3 => 4,
+        KeyCode::Digit4 => 5,
+        KeyCode::Digit5 => 6,
+        KeyCode::Digit6 => 7,
+        KeyCode::Digit7 => 8,
+        KeyCode::Digit8 => 9,
+        KeyCode::Digit9 => 10,
+        KeyCode::Digit0 => 11,
+        KeyCode::Minus => 12,
+        KeyCode::Equal => 13,
+        KeyCode::Backspace => 14,
+        KeyCode::Tab => 15,
+        KeyCode::KeyQ => 16,
+        KeyCode::KeyW => 17,
+        KeyCode::KeyE => 18,
+        KeyCode::KeyR => 19,
+        KeyCode::KeyT => 20,
+        KeyCode::KeyY => 21,
+        KeyCode::KeyU => 22,
+        KeyCode::KeyI => 23,
+        KeyCode::KeyO => 24,
+        KeyCode::KeyP => 25,
+        KeyCode::BracketLeft => 26,
+        KeyCode::BracketRight => 27,
+        KeyCode::Enter => 28,
+        KeyCode::ControlLeft => 29,
+        KeyCode::KeyA => 30,
+        KeyCode::KeyS => 31,
+        KeyCode::KeyD => 32,
+        KeyCode::KeyF => 33,
+        KeyCode::KeyG => 34,
+        KeyCode::KeyH => 35,
+        KeyCode::KeyJ => 36,
+        KeyCode::KeyK => 37,
+        KeyCode::KeyL => 38,
+        KeyCode::Semicolon => 39,
+        KeyCode::Quote => 40,
+        KeyCode::Backquote => 41,
+        KeyCode::ShiftLeft => 42,
+        KeyCode::Backslash => 43,
+        KeyCode::KeyZ => 44,
+        KeyCode::KeyX => 45,
+        KeyCode::KeyC => 46,
+        KeyCode::KeyV => 47,
+        KeyCode::KeyB => 48,
+        KeyCode::KeyN => 49,
+        KeyCode::KeyM => 50,
+        KeyCode::Comma => 51,
+        KeyCode::Period => 52,
+        KeyCode::Slash => 53,
+        KeyCode::ShiftRight => 54,
+        KeyCode::NumpadMultiply => 55,
+        KeyCode::AltLeft => 56,
+        KeyCode::Space => 57,
+        KeyCode::CapsLock => 58,
+        KeyCode::F1 => 59,
+        KeyCode::F2 => 60,
+        KeyCode::F3 => 61,
+        KeyCode::F4 => 62,
+        KeyCode::F5 => 63,
+        KeyCode::F6 => 64,
+        KeyCode::F7 => 65,
+        KeyCode::F8 => 66,
+        KeyCode::F9 => 67,
+        KeyCode::F10 => 68,
+        KeyCode::NumLock => 69,
+        KeyCode::ScrollLock => 70,
+        KeyCode::Numpad7 => 71,
+        KeyCode::Numpad8 => 72,
+        KeyCode::Numpad9 => 73,
+        KeyCode::NumpadSubtract => 74,
+        KeyCode::Numpad4 => 75,
+        KeyCode::Numpad5 => 76,
+        KeyCode::Numpad6 => 77,
+        KeyCode::NumpadAdd => 78,
+        KeyCode::Numpad1 => 79,
+        KeyCode::Numpad2 => 80,
+        KeyCode::Numpad3 => 81,
+        KeyCode::Numpad0 => 82,
+        KeyCode::NumpadDecimal => 83,
+        KeyCode::IntlBackslash => 86,
+        KeyCode::F11 => 87,
+        KeyCode::F12 => 88,
+        KeyCode::NumpadEnter => 96,
+        KeyCode::ControlRight => 97,
+        KeyCode::NumpadDivide => 98,
+        KeyCode::PrintScreen => 99,
+        KeyCode::AltRight => 100,
+        KeyCode::Home => 102,
+        KeyCode::ArrowUp => 103,
+        KeyCode::PageUp => 104,
+        KeyCode::ArrowLeft => 105,
+        KeyCode::ArrowRight => 106,
+        KeyCode::End => 107,
+        KeyCode::ArrowDown => 108,
+        KeyCode::PageDown => 109,
+        KeyCode::Insert => 110,
+        KeyCode::Delete => 111,
+        KeyCode::SuperLeft => 125,
+        KeyCode::SuperRight => 126,
+        KeyCode::ContextMenu => 127,
+        _ => return None,
+    })
+}
+
+/// Load native OS UI + monospace + symbol fonts into `egui` (`egui 0.38` ships with no
+/// bundled default fonts by default, so registering system TTFs avoids missing-glyph tofu boxes).
+fn build_system_font_definitions() -> egui::FontDefinitions {
+    let mut defs = egui::FontDefinitions::default();
+
+    #[cfg(target_os = "windows")]
+    let (prop_candidates, mono_candidates, sym_candidates): (&[&str], &[&str], &[&str]) = (
+        &["segoeui.ttf", "arial.ttf", "tahoma.ttf", "calibri.ttf"],
+        &["consola.ttf", "CascadiaMono.ttf", "lucon.ttf", "cour.ttf"],
+        &["seguisym.ttf"],
+    );
+
+    #[cfg(target_os = "macos")]
+    let (prop_candidates, mono_candidates, sym_candidates): (&[&str], &[&str], &[&str]) = (
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ],
+        &[
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/Monaco.ttf",
+        ],
+        &["/System/Library/Fonts/Apple Symbols.ttf"],
+    );
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let (prop_candidates, mono_candidates, sym_candidates): (&[&str], &[&str], &[&str]) = (
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ],
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
+            "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        ],
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ],
+    );
+
+    let load_first = |candidates: &[&str]| -> Option<Vec<u8>> {
+        #[cfg(target_os = "windows")]
+        let win_fonts = std::path::PathBuf::from(
+            std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string()),
+        )
+        .join("Fonts");
+
+        for &cand in candidates {
+            #[cfg(target_os = "windows")]
+            let path = win_fonts.join(cand);
+            #[cfg(not(target_os = "windows"))]
+            let path = std::path::PathBuf::from(cand);
+
+            if let Ok(bytes) = std::fs::read(&path)
+                && !bytes.is_empty()
+            {
+                return Some(bytes);
+            }
+        }
+        None
+    };
+
+    let has_prop = if let Some(bytes) = load_first(prop_candidates) {
+        defs.font_data.insert(
+            "sys-proportional".to_string(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        true
+    } else {
+        false
+    };
+    let has_mono = if let Some(bytes) = load_first(mono_candidates) {
+        defs.font_data.insert(
+            "sys-monospace".to_string(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        true
+    } else {
+        false
+    };
+    let has_sym = if let Some(bytes) = load_first(sym_candidates) {
+        defs.font_data.insert(
+            "sys-symbols".to_string(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        true
+    } else {
+        false
+    };
+
+    if let Some(prop_list) = defs.families.get_mut(&egui::FontFamily::Proportional) {
+        if has_prop {
+            prop_list.insert(0, "sys-proportional".to_string());
+        } else if has_mono {
+            prop_list.insert(0, "sys-monospace".to_string());
+        }
+        if has_sym {
+            prop_list.push("sys-symbols".to_string());
+        }
+    }
+    if let Some(mono_list) = defs.families.get_mut(&egui::FontFamily::Monospace) {
+        if has_mono {
+            mono_list.insert(0, "sys-monospace".to_string());
+        } else if has_prop {
+            mono_list.insert(0, "sys-proportional".to_string());
+        }
+        if has_sym {
+            mono_list.push("sys-symbols".to_string());
+        }
+    }
+    defs
+}
+
+fn install_system_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(build_system_font_definitions());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_fonts_register_proportional_and_monospace() {
+        let defs = build_system_font_definitions();
+        assert!(
+            !defs.font_data.is_empty(),
+            "expected at least one OS font to be loaded"
+        );
+        assert!(
+            !defs.families[&egui::FontFamily::Proportional].is_empty(),
+            "proportional font family should not be empty"
+        );
+        assert!(
+            !defs.families[&egui::FontFamily::Monospace].is_empty(),
+            "monospace font family should not be empty"
+        );
+    }
+}

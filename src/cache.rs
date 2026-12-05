@@ -1,12 +1,14 @@
 //! Artifact resolution, pinned HTTPS download with SHA-256 verification, native `kwpatch`
 //! unpacking, and on-disk AOT compilation caching.
 
+use crate::disk::ReadOnlyBacking;
 use crate::kwpatch::BundleParts;
+use ring::digest::{Context as Sha256Context, SHA256, digest as sha256_digest};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use wasmtime::error::Context;
 use wasmtime::{Engine, Module, Result, bail, format_err};
@@ -39,6 +41,9 @@ pub const DEFAULT_DEBIAN_SHA256: &str =
 const RELEASE_REPO: &str = "pithings/unkernel";
 const MAX_BUNDLE_BYTES: u64 = 256 << 20;
 const MAX_DISTRO_BYTES: u64 = 4 << 30;
+/// Verified read-only distro images up to this size (`alpine.erofs` is ~4 MiB) are held directly
+/// in private immutable RAM (`Arc<[u8]>`) instead of copied into a temp file on every boot.
+const IN_MEMORY_DISTRO_LIMIT: u64 = 16 << 20;
 
 fn validate_version(version: &str) -> Result<()> {
     if version.len() > 128
@@ -110,7 +115,7 @@ pub struct ResolvedArtifacts {
     pub datadisk_template: Vec<u8>,
     pub cmdline: String,
     pub distro_path: Option<PathBuf>,
-    pub(crate) distro_disk: Option<std::sync::Arc<File>>,
+    pub(crate) distro_disk: Option<ReadOnlyBacking>,
     pub cache_dir: PathBuf,
     pub cwasm_path: PathBuf,
 }
@@ -233,17 +238,24 @@ fn read_cache_dir(directory: &Path) -> Result<Option<fs::ReadDir>> {
     }
 }
 
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    encode_hex_lower(sha256_digest(&SHA256, bytes).as_ref())
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
     let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut hasher = Sha256Context::new(&SHA256);
+    let mut buf = vec![0u8; 256 * 1024];
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
@@ -251,11 +263,24 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(encode_hex_lower(hasher.finish().as_ref()))
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("{label} is not a regular file: {}", path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!("{label} exceeds size limit");
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("{label} exceeds size limit");
+    }
+    Ok(bytes)
 }
 
 fn download_to_file(
@@ -276,7 +301,7 @@ fn download_to_file(
             Ok(resp) => {
                 let mut reader = resp.into_reader();
                 let mut out = tempfile::NamedTempFile::new_in(parent)?;
-                let mut hasher = Sha256::new();
+                let mut hasher = Sha256Context::new(&SHA256);
                 let mut buf = [0u8; 64 * 1024];
                 let mut size = 0u64;
                 loop {
@@ -298,11 +323,7 @@ fn download_to_file(
                 }
                 out.flush()?;
 
-                let got: String = hasher
-                    .finalize()
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect();
+                let got = encode_hex_lower(hasher.finish().as_ref());
                 if got != expected_sha256 {
                     last_err = Some(format!(
                         "{url}: SHA-256 mismatch (got {got}, expected {expected_sha256})"
@@ -335,6 +356,62 @@ pub fn resolve_bundle_path(
     offline: bool,
 ) -> Result<PathBuf> {
     Ok(resolve_bundle(explicit, cache_root, version, offline)?.0)
+}
+
+fn load_bundle_bytes(
+    explicit: Option<&Path>,
+    cache_root: &Path,
+    version: &str,
+    offline: bool,
+) -> Result<(PathBuf, Vec<u8>, String)> {
+    validate_version(version)?;
+    if let Some(p) = explicit {
+        if !p.exists() {
+            bail!("bundle file not found: {}", p.display());
+        }
+        let bytes = read_bounded_file(p, MAX_BUNDLE_BYTES, "kernel bundle")?;
+        let sha = sha256_hex(&bytes);
+        return Ok((p.to_path_buf(), bytes, sha));
+    }
+    if let Ok(env_path) = std::env::var("UNKERNEL_BUNDLE_PATH")
+        && !env_path.is_empty()
+    {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            let bytes = read_bounded_file(&p, MAX_BUNDLE_BYTES, "kernel bundle")?;
+            let sha = sha256_hex(&bytes);
+            return Ok((p, bytes, sha));
+        }
+    }
+
+    let ver_dir = cache_root.join(format!("v{version}"));
+    let cached = ver_dir.join("unkernel.wasm");
+    let expected_sha = bundle_pin(version)?;
+    if let Ok(bytes) = read_bounded_file(&cached, MAX_BUNDLE_BYTES, "kernel bundle") {
+        let sha = sha256_hex(&bytes);
+        if sha == expected_sha {
+            return Ok((cached, bytes, sha));
+        }
+    }
+
+    if offline {
+        bail!(
+            "unkernel.wasm not cached at {} and --offline is set (pass --bundle PATH or run `unkernel-rs fetch`)",
+            cached.display()
+        );
+    }
+
+    let urls = vec![
+        format!("https://cdn.jsdelivr.net/npm/unkernel@{version}/dist/unkernel.wasm"),
+        format!("https://unpkg.com/unkernel@{version}/dist/unkernel.wasm"),
+    ];
+    download_to_file(&urls, &cached, &expected_sha, None)?;
+    let bytes = read_bounded_file(&cached, MAX_BUNDLE_BYTES, "kernel bundle")?;
+    let sha = sha256_hex(&bytes);
+    if sha != expected_sha {
+        bail!("kernel bundle checksum mismatch");
+    }
+    Ok((cached, bytes, sha))
 }
 
 fn resolve_bundle(
@@ -399,16 +476,44 @@ fn distro_pin(version: &str, name: &str) -> Result<String> {
     }
 }
 
-/// Copy and hash the same stream into a private file retained for all VM reads.
-fn open_distro_disk(path: &Path, pin: Option<&str>) -> Result<std::sync::Arc<File>> {
+/// Copy and hash the same stream into private immutable memory (for small images) or an unlinked
+/// private file retained for all VM reads.
+fn open_distro_disk(path: &Path, pin: Option<&str>) -> Result<ReadOnlyBacking> {
     let source = File::open(path)?;
     let Some(pin) = pin else {
-        return Ok(std::sync::Arc::new(source));
+        return Ok(ReadOnlyBacking::File(Arc::new(source)));
     };
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        bail!("distro image is not a regular file");
+    }
+    let hint_len = meta.len();
+    if hint_len > MAX_DISTRO_BYTES {
+        bail!("distro size exceeds limit");
+    }
+    if hint_len <= IN_MEMORY_DISTRO_LIMIT {
+        let mut bytes = Vec::with_capacity(hint_len as usize);
+        source
+            .take(IN_MEMORY_DISTRO_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 <= IN_MEMORY_DISTRO_LIMIT {
+            if sha256_hex(&bytes) != pin {
+                bail!("distro image checksum mismatch");
+            }
+            return Ok(ReadOnlyBacking::Bytes(Arc::from(bytes)));
+        }
+        // File grew concurrently past IN_MEMORY_DISTRO_LIMIT; fall through to streaming temp file.
+        let source = File::open(path)?;
+        return open_distro_disk_tempfile(source, pin);
+    }
+    open_distro_disk_tempfile(source, pin)
+}
+
+fn open_distro_disk_tempfile(source: File, pin: &str) -> Result<ReadOnlyBacking> {
     let mut source = source.take(MAX_DISTRO_BYTES + 1);
     let mut private = tempfile::tempfile()?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 65536];
+    let mut digest = Sha256Context::new(&SHA256);
+    let mut buffer = vec![0u8; 256 * 1024];
     let mut total = 0u64;
     loop {
         let n = source.read(&mut buffer)?;
@@ -422,10 +527,100 @@ fn open_distro_disk(path: &Path, pin: Option<&str>) -> Result<std::sync::Arc<Fil
         digest.update(&buffer[..n]);
         private.write_all(&buffer[..n])?;
     }
-    if format!("{:x}", digest.finalize()) != pin {
+    if encode_hex_lower(digest.finish().as_ref()) != pin {
         bail!("distro image checksum mismatch");
     }
-    Ok(std::sync::Arc::new(private))
+    Ok(ReadOnlyBacking::File(Arc::new(private)))
+}
+
+/// Resolve and open the distro image in a single read+hash pass (avoiding pre-hashing cached files).
+fn resolve_and_open_distro(
+    distro_name: Option<&str>,
+    explicit_file: Option<&Path>,
+    cache_root: &Path,
+    version: &str,
+    offline: bool,
+) -> Result<Option<(PathBuf, ReadOnlyBacking)>> {
+    validate_version(version)?;
+    if let Some(p) = explicit_file {
+        if !p.exists() {
+            bail!("distro image not found: {}", p.display());
+        }
+        let disk = open_distro_disk(p, None)?;
+        return Ok(Some((p.to_path_buf(), disk)));
+    }
+    let Some(name) = distro_name else {
+        return Ok(None);
+    };
+    if name.is_empty() || name == "none" {
+        return Ok(None);
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        bail!("invalid distro name {name:?} (expected [a-z0-9]+)");
+    }
+
+    let base = format!("https://github.com/{RELEASE_REPO}/releases/download/v{version}/");
+    let pin = distro_pin(version, name)?;
+    let entry = match (version, name) {
+        (DEFAULT_UNKERNEL_VERSION, "alpine") => DistroEntry {
+            name: name.into(),
+            file: "alpine.erofs".into(),
+            size: 4_046_848,
+            sha256: DEFAULT_ALPINE_SHA256.into(),
+        },
+        (DEFAULT_UNKERNEL_VERSION, "debian") => DistroEntry {
+            name: name.into(),
+            file: "debian.erofs".into(),
+            size: 77_791_232,
+            sha256: DEFAULT_DEBIAN_SHA256.into(),
+        },
+        _ if offline => {
+            let release = format!("v{version}");
+            for root in
+                std::iter::once(cache_root.to_path_buf()).chain(upstream_unkernel_cache_root())
+            {
+                let path = root.join(&release).join(format!("{name}.erofs"));
+                if fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= MAX_DISTRO_BYTES)
+                    && let Ok(disk) = open_distro_disk(&path, Some(&pin))
+                {
+                    return Ok(Some((path, disk)));
+                }
+            }
+            bail!("no cached {name} image matching the trusted pin");
+        }
+        _ => fetch_distro_entry(&base, name)?,
+    };
+    if !entry.sha256.eq_ignore_ascii_case(&pin) {
+        bail!("distro release metadata does not match the independently trusted SHA-256");
+    }
+    let release = format!("v{version}");
+    let ver_dir = cache_root.join(&release);
+    let upstream_dir = upstream_unkernel_cache_root().map(|root| root.join(&release));
+    let local_filename = format!("{name}.erofs");
+    for dir in std::iter::once(ver_dir.clone()).chain(upstream_dir) {
+        let path = dir.join(&local_filename);
+        if fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == entry.size)
+            && let Ok(disk) = open_distro_disk(&path, Some(&pin))
+            && disk.len().is_ok_and(|len| len == entry.size)
+        {
+            return Ok(Some((path, disk)));
+        }
+    }
+
+    if offline {
+        bail!(
+            "no verified cached image for {name:?} in {} (run `unkernel-rs fetch` or pass --distro-file PATH)",
+            ver_dir.display()
+        );
+    }
+    let dest = ver_dir.join(local_filename);
+    let img_url = format!("{base}{}", entry.file);
+    download_to_file(&[img_url], &dest, &pin, Some(entry.size))?;
+    let disk = open_distro_disk(&dest, Some(&pin))?;
+    Ok(Some((dest, disk)))
 }
 
 /// Ensure the named distro image (`alpine`, `debian`, etc.) is available locally.
@@ -695,9 +890,10 @@ pub fn prepare_artifacts_for_cpus(
     let ver_dir = cache_root.join(format!("v{version}"));
     fs::create_dir_all(&ver_dir).with_context(|| format!("mkdir {}", ver_dir.display()))?;
 
-    let (bundle_path, expected_sha) =
-        resolve_bundle(bundle_override, cache_root, version, offline)?;
-    let distro_path = resolve_distro_path(
+    let t0 = Instant::now();
+    let (_bundle_path, bundle_bytes, bundle_sha) =
+        load_bundle_bytes(bundle_override, cache_root, version, offline)?;
+    let resolved_distro = resolve_and_open_distro(
         distro_name,
         distro_file_override,
         cache_root,
@@ -705,18 +901,6 @@ pub fn prepare_artifacts_for_cpus(
         offline,
     )?;
 
-    let t0 = Instant::now();
-    let mut bundle_bytes = Vec::new();
-    File::open(&bundle_path)?
-        .take(MAX_BUNDLE_BYTES + 1)
-        .read_to_end(&mut bundle_bytes)?;
-    if bundle_bytes.len() as u64 > MAX_BUNDLE_BYTES {
-        bail!("kernel bundle exceeds size limit");
-    }
-    let bundle_sha = sha256_hex(&bundle_bytes);
-    if expected_sha.as_ref().is_some_and(|pin| pin != &bundle_sha) {
-        bail!("kernel bundle checksum mismatch");
-    }
     // Keep the existing single-CPU filename for the pinned upstream kernel.
     let cache_id = if bundle_sha == DEFAULT_BUNDLE_SHA256 {
         &DEFAULT_SMP_SHA256[..12]
@@ -745,6 +929,10 @@ pub fn prepare_artifacts_for_cpus(
     }
 
     let load_ms = t0.elapsed().as_millis() as u64;
+    let (distro_path, distro_disk) = match resolved_distro {
+        Some((path, disk)) => (Some(path), Some(disk)),
+        None => (None, None),
+    };
     Ok(ResolvedArtifacts {
         module,
         from_cwasm_cache,
@@ -752,19 +940,7 @@ pub fn prepare_artifacts_for_cpus(
         initrd: parts.initrd.to_vec(),
         datadisk_template: parts.datadisk.to_vec(),
         cmdline: parts.cmdline.to_owned(),
-        distro_disk: distro_path
-            .as_deref()
-            .map(|path| {
-                let pin = if distro_file_override.is_none() {
-                    distro_name
-                        .map(|name| distro_pin(version, name))
-                        .transpose()?
-                } else {
-                    None
-                };
-                open_distro_disk(path, pin.as_deref())
-            })
-            .transpose()?,
+        distro_disk,
         distro_path,
         cache_dir: ver_dir,
         cwasm_path,
@@ -808,7 +984,7 @@ mod tests {
         let image = open_distro_disk(&path, Some(&digest))?;
         fs::write(&path, b"modified")?;
         let mut data = [0; 8];
-        crate::disk::file_read_exact_at(&image, &mut data, 0)?;
+        image.read_exact_at(&mut data, 0)?;
         assert_eq!(&data, b"original");
         assert!(open_distro_disk(&path, Some(&digest)).is_err());
         Ok(())

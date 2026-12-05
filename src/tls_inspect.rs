@@ -39,7 +39,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wasmtime::{Result, SharedMemory, format_err};
@@ -202,24 +202,43 @@ impl CipherKind {
     }
 }
 
+/// RFC 8446 Section 7.1 `HKDF-Expand-Label(Secret, Label, "", Length)` for `Length <= hash_len`
+/// with a pre-constructed HMAC key and zero heap allocations.
+#[inline]
+fn tls13_hkdf_expand_label_with_key<const N: usize>(
+    key: &hmac::Key,
+    label: &[u8],
+    out_len: usize,
+) -> [u8; N] {
+    debug_assert!(out_len <= N && label.len() <= 16);
+    let full_label_len = 6 + label.len();
+    let mut info = [0u8; 2 + 1 + 6 + 16 + 1 + 1];
+    let info_len = 2 + 1 + full_label_len + 1 + 1;
+    let len_bytes = (out_len as u16).to_be_bytes();
+    info[0] = len_bytes[0];
+    info[1] = len_bytes[1];
+    info[2] = full_label_len as u8;
+    info[3..9].copy_from_slice(b"tls13 ");
+    info[9..9 + label.len()].copy_from_slice(label);
+    info[9 + label.len()] = 0; // empty transcript context
+    info[10 + label.len()] = 1; // HKDF counter = 0x01 (out_len <= 32 <= hash_len)
+    let tag = hmac::sign(key, &info[..info_len]);
+    let mut out = [0u8; N];
+    out[..out_len].copy_from_slice(&tag.as_ref()[..out_len]);
+    out
+}
+
 /// RFC 8446 Section 7.1 `HKDF-Expand-Label(Secret, Label, "", Length)` for `Length <= hash_len`.
+#[cfg(test)]
 fn tls13_hkdf_expand_label(
     cipher: CipherKind,
     secret: &[u8],
     label: &[u8],
     out_len: usize,
 ) -> Vec<u8> {
-    let full_label_len = 6 + label.len();
-    let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1 + 1);
-    info.extend_from_slice(&(out_len as u16).to_be_bytes());
-    info.push(full_label_len as u8);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label);
-    info.push(0); // empty transcript context
-    info.push(1); // HKDF counter = 0x01 (out_len <= 32 <= hash_len)
     let key = hmac::Key::new(cipher.hmac_alg(), secret);
-    let tag = hmac::sign(&key, &info);
-    tag.as_ref()[..out_len].to_vec()
+    let out = tls13_hkdf_expand_label_with_key::<48>(&key, label, out_len);
+    out[..out_len].to_vec()
 }
 
 /// RFC 5246 Section 5 TLS 1.2 `P_hash` PRF expansion.
@@ -262,22 +281,35 @@ fn xor_iv_seq(iv: &[u8; 12], seq: u64) -> [u8; 12] {
 struct TrafficKey {
     cipher: CipherKind,
     is_tls13: bool,
-    key_bytes: Vec<u8>,
+    aead_key: Arc<LessSafeKey>,
     /// 12-byte IV for TLS 1.3 & TLS 1.2 ChaCha20; 4-byte fixed IV (padded) for TLS 1.2 AES-GCM.
     iv: [u8; 12],
     seq: u64,
 }
 
 impl TrafficKey {
+    fn from_raw_key(cipher: CipherKind, is_tls13: bool, key_bytes: &[u8], iv: [u8; 12]) -> Option<Self> {
+        let unbound = UnboundKey::new(cipher.aead_alg(), key_bytes).ok()?;
+        Some(Self {
+            cipher,
+            is_tls13,
+            aead_key: Arc::new(LessSafeKey::new(unbound)),
+            iv,
+            seq: 0,
+        })
+    }
+
     fn from_tls13_secret(cipher: CipherKind, secret: &[u8]) -> Self {
-        let key_bytes = tls13_hkdf_expand_label(cipher, secret, b"key", cipher.key_len());
-        let iv_vec = tls13_hkdf_expand_label(cipher, secret, b"iv", 12);
-        let mut iv = [0u8; 12];
-        iv.copy_from_slice(&iv_vec[..12]);
+        let hmac_key = hmac::Key::new(cipher.hmac_alg(), secret);
+        let key_len = cipher.key_len();
+        let key_arr = tls13_hkdf_expand_label_with_key::<32>(&hmac_key, b"key", key_len);
+        let iv = tls13_hkdf_expand_label_with_key::<12>(&hmac_key, b"iv", 12);
+        let unbound = UnboundKey::new(cipher.aead_alg(), &key_arr[..key_len])
+            .expect("valid TLS 1.3 key length");
         Self {
             cipher,
             is_tls13: true,
-            key_bytes,
+            aead_key: Arc::new(LessSafeKey::new(unbound)),
             iv,
             seq: 0,
         }
@@ -305,52 +337,55 @@ impl TrafficKey {
             &seed,
             2 * key_len + 2 * iv_len,
         );
-        let c_key = block[0..key_len].to_vec();
-        let s_key = block[key_len..2 * key_len].to_vec();
         let mut c_iv = [0u8; 12];
         let mut s_iv = [0u8; 12];
         c_iv[..iv_len].copy_from_slice(&block[2 * key_len..2 * key_len + iv_len]);
         s_iv[..iv_len].copy_from_slice(&block[2 * key_len + iv_len..2 * key_len + 2 * iv_len]);
+        let c_unbound = UnboundKey::new(cipher.aead_alg(), &block[0..key_len])
+            .expect("valid TLS 1.2 client key length");
+        let s_unbound = UnboundKey::new(cipher.aead_alg(), &block[key_len..2 * key_len])
+            .expect("valid TLS 1.2 server key length");
         (
             Self {
                 cipher,
                 is_tls13: false,
-                key_bytes: c_key,
+                aead_key: Arc::new(LessSafeKey::new(c_unbound)),
                 iv: c_iv,
                 seq: 0,
             },
             Self {
                 cipher,
                 is_tls13: false,
-                key_bytes: s_key,
+                aead_key: Arc::new(LessSafeKey::new(s_unbound)),
                 iv: s_iv,
                 seq: 0,
             },
         )
     }
 
-    /// Decrypt one TLS record `(header[5], payload)` at explicit sequence number `seq`.
-    /// Returns `(inner_content_type, plaintext)`.
-    fn decrypt_record_at(
+    /// Decrypt one TLS record `(header[5], payload)` at explicit sequence number `seq`
+    /// reusing `scratch` to avoid heap allocations on failed candidate tests.
+    fn decrypt_record_with_buf(
         &self,
         header: &[u8; 5],
         payload: &[u8],
         seq: u64,
+        scratch: &mut Vec<u8>,
     ) -> Option<(u8, Vec<u8>)> {
-        let unbound = UnboundKey::new(self.cipher.aead_alg(), &self.key_bytes).ok()?;
-        let aead_key = LessSafeKey::new(unbound);
+        let aead_key = &self.aead_key;
 
         if self.is_tls13 {
             if payload.len() < 17 {
                 return None;
             }
             let nonce_bytes = xor_iv_seq(&self.iv, seq);
-            let mut buf = payload.to_vec();
+            scratch.clear();
+            scratch.extend_from_slice(payload);
             let plain = aead_key
                 .open_in_place(
                     Nonce::assume_unique_for_key(nonce_bytes),
                     Aad::from(&header[..]),
-                    &mut buf,
+                    scratch,
                 )
                 .ok()?;
             // Strip trailing zero padding per RFC 8446 Section 5.4
@@ -375,12 +410,13 @@ impl TrafficKey {
             aad[10] = header[2];
             aad[11..13].copy_from_slice(&plain_len.to_be_bytes());
             let nonce_bytes = xor_iv_seq(&self.iv, seq);
-            let mut buf = payload.to_vec();
+            scratch.clear();
+            scratch.extend_from_slice(payload);
             let plain = aead_key
                 .open_in_place(
                     Nonce::assume_unique_for_key(nonce_bytes),
                     Aad::from(&aad[..]),
-                    &mut buf,
+                    scratch,
                 )
                 .ok()?;
             Some((header[0], plain.to_vec()))
@@ -399,16 +435,29 @@ impl TrafficKey {
             let mut nonce_bytes = [0u8; 12];
             nonce_bytes[0..4].copy_from_slice(&self.iv[0..4]);
             nonce_bytes[4..12].copy_from_slice(&payload[0..8]);
-            let mut buf = payload[8..].to_vec();
+            scratch.clear();
+            scratch.extend_from_slice(&payload[8..]);
             let plain = aead_key
                 .open_in_place(
                     Nonce::assume_unique_for_key(nonce_bytes),
                     Aad::from(&aad[..]),
-                    &mut buf,
+                    scratch,
                 )
                 .ok()?;
             Some((header[0], plain.to_vec()))
         }
+    }
+
+    /// Decrypt one TLS record `(header[5], payload)` at explicit sequence number `seq`.
+    /// Returns `(inner_content_type, plaintext)`.
+    fn decrypt_record_at(
+        &self,
+        header: &[u8; 5],
+        payload: &[u8],
+        seq: u64,
+    ) -> Option<(u8, Vec<u8>)> {
+        let mut scratch = Vec::with_capacity(payload.len());
+        self.decrypt_record_with_buf(header, payload, seq, &mut scratch)
     }
 
     fn decrypt_next(&mut self, header: &[u8; 5], payload: &[u8]) -> Option<(u8, Vec<u8>)> {
@@ -422,32 +471,46 @@ impl TrafficKey {
 #[derive(Default)]
 struct TlsRecordFramer {
     buf: Vec<u8>,
+    head: usize,
 }
 
 impl TlsRecordFramer {
     fn push(&mut self, data: &[u8]) -> Vec<([u8; 5], Vec<u8>)> {
         self.buf.extend_from_slice(data);
         let mut records = Vec::new();
-        while self.buf.len() >= 5 {
-            let ct = self.buf[0];
-            if !matches!(ct, 0x14..=0x17) || self.buf[1] != 0x03 {
+        while self.buf.len() - self.head >= 5 {
+            let view = &self.buf[self.head..];
+            let ct = view[0];
+            if !matches!(ct, 0x14..=0x17) || view[1] != 0x03 {
                 // Not valid TLS framing; drop buffer to stop wasting memory
                 self.buf.clear();
+                self.head = 0;
                 break;
             }
-            let len = u16::from_be_bytes([self.buf[3], self.buf[4]]) as usize;
+            let len = u16::from_be_bytes([view[3], view[4]]) as usize;
             if len > 18_432 {
                 self.buf.clear();
+                self.head = 0;
                 break;
             }
-            if self.buf.len() < 5 + len {
+            if view.len() < 5 + len {
                 break;
             }
             let mut hdr = [0u8; 5];
-            hdr.copy_from_slice(&self.buf[0..5]);
-            let payload = self.buf[5..5 + len].to_vec();
-            self.buf.drain(..5 + len);
+            hdr.copy_from_slice(&view[0..5]);
+            let payload = view[5..5 + len].to_vec();
+            self.head += 5 + len;
             records.push((hdr, payload));
+        }
+        if self.head > 0 {
+            if self.head == self.buf.len() {
+                self.buf.clear();
+            } else if self.head >= 4096 || self.head * 2 >= self.buf.len() {
+                self.buf.drain(..self.head);
+            } else {
+                return records;
+            }
+            self.head = 0;
         }
         records
     }
@@ -509,17 +572,22 @@ impl VmiTlsContext {
         let size = self.memory_bytes.min(self.memory.data().len());
         let mut found = Vec::new();
         let mut visited = 0;
+        let mut buf = Vec::with_capacity((CHUNK + 31).min(size));
+        let finder = memchr::memmem::Finder::new(random);
         while visited < size.min(128 << 20) && Instant::now() < deadline {
             let at = budget.cursor;
-            let Some(buf) = self.read_slice(at, CHUNK + 31) else {
+            if !self.read_slice_into(at, CHUNK + 31, &mut buf) {
                 break;
-            };
+            }
             let take = CHUNK.min(size - at);
-            found.extend(
-                match_offsets(&buf, random, 32 - found.len())
-                    .into_iter()
-                    .map(|pos| at + pos),
-            );
+            let mut pos = 0usize;
+            while pos + 32 <= buf.len() && found.len() < 32 {
+                let Some(rel) = finder.find(&buf[pos..]) else {
+                    break;
+                };
+                found.push(at + pos + rel);
+                pos += rel + 32;
+            }
             budget.cursor = (at + take) % size;
             visited += take;
             if found.len() == 32 {
@@ -529,20 +597,21 @@ impl VmiTlsContext {
         found
     }
 
-    fn read_slice(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
+    fn read_slice_into(&self, addr: usize, len: usize, out: &mut Vec<u8>) -> bool {
         let data = self.memory.data();
         let limit = self.memory_bytes.min(data.len());
         if addr >= limit || len == 0 {
-            return None;
+            return false;
         }
         let end = addr.saturating_add(len).min(limit);
-        let mut out = vec![0u8; end - addr];
-        for (i, b) in out.iter_mut().enumerate() {
-            unsafe {
-                *b = AtomicU8::from_ptr(data[addr + i].get()).load(Ordering::Relaxed);
-            }
-        }
-        Some(out)
+        out.resize(end - addr, 0);
+        crate::host::shared_mem_read(data, addr, out);
+        true
+    }
+
+    fn read_slice(&self, addr: usize, len: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_slice_into(addr, len, &mut out).then_some(out)
     }
 
     fn write_keylog(&self, label: &str, client_random: &[u8; 32], secret: &[u8]) {
@@ -568,33 +637,27 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
-/// Find all byte offsets in `haystack` equal to the 32-byte `needle` using a fast 8-byte prefilter.
+/// Find all non-overlapping byte offsets in `haystack` equal to the 32-byte `needle` via SIMD `memmem`.
 pub fn find_32byte_matches(haystack: &[u8], needle: &[u8; 32]) -> Vec<usize> {
     match_offsets(haystack, needle, usize::MAX)
 }
 
 fn match_offsets(haystack: &[u8], needle: &[u8; 32], cap: usize) -> Vec<usize> {
     let mut hits = Vec::new();
-    if haystack.len() < 32 {
+    if haystack.len() < 32 || cap == 0 {
         return hits;
     }
-    let first8 = u64::from_ne_bytes(needle[0..8].try_into().unwrap());
-    let b0 = needle[0];
-    let limit = haystack.len() - 32;
-    let mut i = 0;
-    while i <= limit {
-        if haystack[i] == b0 {
-            let cand8 = u64::from_ne_bytes(haystack[i..i + 8].try_into().unwrap());
-            if cand8 == first8 && &haystack[i..i + 32] == needle {
-                hits.push(i);
-                if hits.len() == cap {
-                    break;
-                }
-                i += 32;
-                continue;
-            }
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut pos = 0;
+    while pos + 32 <= haystack.len() {
+        let Some(rel) = finder.find(&haystack[pos..]) else {
+            break;
+        };
+        hits.push(pos + rel);
+        if hits.len() == cap {
+            break;
         }
-        i += 1;
+        pos += rel + 32;
     }
     hits
 }
@@ -866,6 +929,7 @@ impl VmiTlsInspector {
 
         // Pass 1: Search around every `client_random` match for TLS 1.3 client_app_traffic_secret
         // or TLS 1.2 master_secret
+        let mut scratch = Vec::with_capacity(2048);
         for &cr_addr in &hits {
             let base = cr_addr.saturating_sub(4096) & !3;
             let Some(mem) = ctx.read_slice(base, 20_480) else {
@@ -879,7 +943,7 @@ impl VmiTlsInspector {
                     continue;
                 }
                 for pos in (win_start..=(win_end - sec_len)).step_by(4) {
-                    if pos % 64 == 0 && Instant::now() >= deadline {
+                    if (pos & 1023) == 0 && Instant::now() >= deadline {
                         return;
                     }
                     let cand = &mem[pos..pos + sec_len];
@@ -888,7 +952,8 @@ impl VmiTlsInspector {
                     }
                     let tk = TrafficKey::from_tls13_secret(cipher, cand);
                     for (rec_idx, (hdr, payload)) in self.pending_tx_app.iter().enumerate() {
-                        if let Some((ct, plain)) = tk.decrypt_record_at(hdr, payload, 0)
+                        if let Some((ct, plain)) =
+                            tk.decrypt_record_with_buf(hdr, payload, 0, &mut scratch)
                             && ct == 0x17
                         {
                             self.ctx
@@ -919,7 +984,7 @@ impl VmiTlsInspector {
                     continue;
                 }
                 for pos in (win_start..=(win_end - 48)).step_by(4) {
-                    if pos % 64 == 0 && Instant::now() >= deadline {
+                    if (pos & 1023) == 0 && Instant::now() >= deadline {
                         return;
                     }
                     let cand = &mem[pos..pos + 48];
@@ -935,7 +1000,8 @@ impl VmiTlsInspector {
                     for (rec_idx, (hdr, payload)) in self.pending_tx_app.iter().enumerate() {
                         // In TLS 1.2, sequence 0 is Client Finished (0x16), so first AppData (0x17) is seq 1 (or 0 if renegotiated)
                         for try_seq in [1u64, 0u64, 2u64] {
-                            if let Some((_, plain)) = c_tk.decrypt_record_at(hdr, payload, try_seq)
+                            if let Some((_, plain)) =
+                                c_tk.decrypt_record_with_buf(hdr, payload, try_seq, &mut scratch)
                             {
                                 self.ctx.write_keylog("CLIENT_RANDOM", &client_random, cand);
                                 self.tx_secret_addr = Some(base + pos);
@@ -977,13 +1043,16 @@ impl VmiTlsInspector {
             let schedules = scan_aes_key_schedules(&mem, key_len);
             let iv_len = if sinfo.is_tls13 { 12 } else { 4 };
             for (k_off, key_bytes) in schedules {
+                let Some(base_tk) = TrafficKey::from_raw_key(cipher, sinfo.is_tls13, &key_bytes, [0u8; 12]) else {
+                    continue;
+                };
                 let win_start = k_off.saturating_sub(1024) & !3;
                 let win_end = (k_off + 1024).min(mem.len());
                 if win_end < win_start + iv_len {
                     continue;
                 }
                 for iv_pos in (win_start..=(win_end - iv_len)).step_by(4) {
-                    if iv_pos % 64 == 0 && Instant::now() >= deadline {
+                    if (iv_pos & 1023) == 0 && Instant::now() >= deadline {
                         return;
                     }
                     let mut iv = [0u8; 12];
@@ -992,16 +1061,14 @@ impl VmiTlsInspector {
                         continue;
                     }
                     let tk = TrafficKey {
-                        cipher,
-                        is_tls13: sinfo.is_tls13,
-                        key_bytes: key_bytes.clone(),
                         iv,
-                        seq: 0,
+                        ..base_tk.clone()
                     };
                     for (rec_idx, (hdr, payload)) in self.pending_tx_app.iter().enumerate() {
                         let seqs: &[u64] = if sinfo.is_tls13 { &[0] } else { &[1, 0] };
                         for &try_seq in seqs {
-                            if let Some((ct, plain)) = tk.decrypt_record_at(hdr, payload, try_seq)
+                            if let Some((ct, plain)) =
+                                tk.decrypt_record_with_buf(hdr, payload, try_seq, &mut scratch)
                                 && ct == 0x17
                             {
                                 self.tx_secret_addr = Some(base + k_off);
@@ -1125,12 +1192,13 @@ impl VmiTlsInspector {
             }
         }
 
+        let mut scratch = Vec::with_capacity(2048);
         for (_base, buf) in &windows {
             if buf.len() < sec_len {
                 continue;
             }
             for pos in (0..=(buf.len() - sec_len)).step_by(4) {
-                if pos % 64 == 0 && Instant::now() >= deadline {
+                if (pos & 1023) == 0 && Instant::now() >= deadline {
                     return;
                 }
                 let cand = &buf[pos..pos + sec_len];
@@ -1143,7 +1211,8 @@ impl VmiTlsInspector {
                 // records using server_app_traffic_secret before HTTP AppData (inner ct 0x17).
                 for &(rec_idx, (hdr, payload)) in &rx_targets {
                     for try_seq in 0u64..=4 {
-                        if let Some((ct, plain)) = tk.decrypt_record_at(hdr, payload, try_seq)
+                        if let Some((ct, plain)) =
+                            tk.decrypt_record_with_buf(hdr, payload, try_seq, &mut scratch)
                             && ct == 0x17
                         {
                             self.ctx
@@ -1307,21 +1376,27 @@ fn scan_high_entropy_tls13_secret(
                         pos += stride;
                     }
                     let mut iter_count = 0u32;
+                    let mut scratch = Vec::with_capacity(2048);
                     while pos <= end {
                         iter_count = iter_count.wrapping_add(1);
-                        if iter_count % 8 == 1
-                            && (found_ref.load(Ordering::Relaxed) || Instant::now() >= deadline)
-                        {
-                            return;
+                        if (iter_count & 1023) == 1 {
+                            if found_ref.load(Ordering::Relaxed)
+                                || ((iter_count & 4095) == 1 && Instant::now() >= deadline)
+                            {
+                                return;
+                            }
                         }
                         let cand = &mem[pos..pos + sec_len];
                         if is_high_entropy_secret(cand) {
                             let tk = TrafficKey::from_tls13_secret(cipher, cand);
                             for &(rec_idx, (hdr, payload)) in targets {
                                 for &try_seq in seqs {
-                                    if let Some((ct, plain)) =
-                                        tk.decrypt_record_at(hdr, payload, try_seq)
-                                        && ct == 0x17
+                                    if let Some((ct, plain)) = tk.decrypt_record_with_buf(
+                                        hdr,
+                                        payload,
+                                        try_seq,
+                                        &mut scratch,
+                                    ) && ct == 0x17
                                     {
                                         found_ref.store(true, Ordering::Relaxed);
                                         let mut guard = hit_ref.lock().unwrap();
@@ -1680,6 +1755,7 @@ impl MitmSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU8;
 
     #[test]
     fn certificate_budget_reuses_existing_names_at_capacity() -> Result<()> {
