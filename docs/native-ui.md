@@ -1,0 +1,91 @@
+# Native guest window
+
+`unkernel-rs ui` displays the Linux guest in a native host window. It shows the `hvc0` console until a graphical client supplies a frame. Guest applications can draw to `/dev/fb0`, and a Wayland compositor such as Sway can drive the virtio-gpu display through the virtual DRM device at `/dev/dri/card0`.
+
+## Open the window
+
+From the repository root, install the CLI with the optional `ui` Cargo feature and open a Debian guest.
+
+```sh
+cargo install --locked --path . --features ui
+unkernel-rs ui --distro debian --mem 848
+```
+
+Click **FB0 Test Pattern** to display a color gradient for eight seconds. This works on a fresh guest before installing a desktop. The toolbar identifies the active display source. On the Sway desktop shown below it reads `virtio-gpu`.
+
+| Control | What it does |
+| --- | --- |
+| `--width`, `--height`, `--fps` | Set the initial guest resolution and target refresh rate. The defaults are 1024 × 768 and 60 FPS. |
+| Window border or resolution menu | Drag the host window to request a guest mode matching the display area once the drag settles, or choose a preset from the toolbar. |
+| Keyboard, pointer and wheel | Send input to guest applications. Click a folder to select it and double-click to open it in Thunar. |
+| **F12** | Toggle the inspector to see display and input activity, list guest processes or run a guest command. Use `--no-inspector` to start with it closed. |
+| **Pause** and **RAM Snapshot** | Pause or resume the VM, or capture a checkpoint and restore it from the inspector. |
+
+Use `--no-virtio-gpu` to test framebuffer-only applications. Leave virtio-gpu enabled for Sway. Building with `--features full-gpu` also supports guest Vulkan presentation and adds the **Vulkan SPIR-V Demo** shown in the screenshots. The Debian walkthrough works with `ui` alone. Run `unkernel-rs ui --help` for the other VM options.
+
+## Run a Debian Wayland desktop
+
+The base Debian image starts at the console. To open Thunar automatically, install the desktop packages once on a persistent guest disk. From the host, start a root shell in the guest. The CLI creates the disk if it is missing.
+
+```sh
+unkernel-rs shell --distro debian --mem 848 --disk debian-ui.ext4 --allow-host deb.debian.org -u root
+```
+
+Run these commands **inside the Debian shell**. The Sway configuration opens Thunar at `/usr/share`, binds **Ctrl+Enter** to a terminal and **Ctrl+Shift+Space** to toggle the focused window between tiled and floating.
+
+```sh
+apt-get update
+apt-get install -y --no-install-recommends sway swaybg foot thunar seatd udev dbus-daemon fonts-dejavu-core adwaita-icon-theme
+
+cat > /etc/sway/unkernel.conf <<'EOF'
+include /etc/sway/config
+xwayland disable
+bindsym Ctrl+Return exec foot
+bindsym Ctrl+Shift+space floating toggle
+exec thunar /usr/share
+EOF
+```
+
+In the same shell, save the session launcher. It starts seatd without a virtual terminal, registers the DRM and input devices with udev, and runs Sway with the Pixman software renderer as the guest's regular user.
+
+```sh
+cat > /usr/local/bin/start-unkernel-wayland <<'EOF'
+#!/bin/sh
+set -eu
+exec </dev/null >/tmp/unkernel-wayland.log 2>&1
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+sudo -n install -d -m 700 -o "$(id -u)" -g "$(id -g)" "$XDG_RUNTIME_DIR"
+sudo -n env SEATD_VTBOUND=0 /etc/init.d/seatd restart
+if [ ! -S /run/udev/control ]; then
+    sudo -n /usr/lib/systemd/systemd-udevd --daemon
+fi
+sudo -n udevadm trigger --action=add --subsystem-match=drm
+sudo -n udevadm trigger --action=add --subsystem-match=input
+sudo -n udevadm settle
+export LIBSEAT_BACKEND=seatd WLR_BACKENDS=drm,libinput WLR_RENDERER=pixman
+export WLR_DRM_NO_MODIFIERS=1 WLR_NO_HARDWARE_CURSORS=1
+exec dbus-run-session -- sway --config /etc/sway/unkernel.conf
+EOF
+chmod +x /usr/local/bin/start-unkernel-wayland
+exit
+```
+
+Back on the **host**, open the same disk. The command after `--` runs in the guest. `setsid -f` lets the desktop keep running after the startup command returns. If the console stays visible, open the inspector and run `cat /tmp/unkernel-wayland.log` to read Sway's startup output.
+
+```sh
+unkernel-rs ui --distro debian --mem 848 --disk debian-ui.ext4 --no-inspector -- setsid -f /usr/local/bin/start-unkernel-wayland
+```
+
+## Folder clicks and resizing
+
+These captures show Thunar 4.20.2 running in Sway on an 848 MiB Debian guest on Windows. The test session loaded Thunar from a read-only application image. The walkthrough above installs it on the guest disk.
+
+**Resize the host window.** In `/usr/share`, single-click `applications` to select it, then double-click to open it. Narrowing the host window changed the guest output from 1024 × 768 to 828 × 773. Thunar kept the same nine files in view and rearranged them from six columns to four.
+
+![Thunar showing nine files in four columns in /usr/share/applications at 828 × 773](images/thunar-narrow.jpg)
+
+**Resize Thunar inside the guest.** Go up one directory, open `doc`, and toggle Thunar to floating. Drag its lower-right corner. Sway measured the content area growing from 652 × 401 to 874 × 533 while the guest output stayed at 1904 × 1087.
+
+| Before dragging the corner | After dragging the corner |
+| --- | --- |
+| ![Floating Thunar window with three columns of folders](images/thunar-floating.jpg) | ![The same Thunar window with five columns of folders after the drag](images/thunar-floating-resized.jpg) |

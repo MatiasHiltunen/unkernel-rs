@@ -124,13 +124,25 @@ unkernel-rs audit-pkg --ecosystem npm lodash --json
 }
 ```
 
+### Native guest window
+
+Build the optional `ui` feature to view a Linux guest in a native window and send it keyboard and mouse input. Run this from a checkout to open the Debian console.
+
+```sh
+cargo run --locked --release --features ui -- ui --distro debian --mem 848
+```
+
+Choose **FB0 Test Pattern** to check the display, or start a Wayland compositor inside the guest. The Debian walkthrough sets up Sway and Thunar and shows how the file manager responds to folder clicks and resizing. [Native UI guide](docs/native-ui.md)
+
+![Thunar open on the Debian Wayland desktop inside the native host window](docs/images/thunar-floating-resized.jpg)
+
 ---
 
 ## Honest Tradeoffs
 
 - **Where it shines:** Unprivileged, zero-KVM, zero-Docker, cross-OS Linux sandboxing inside nested VMs, CI runners, Kubernetes pods, or developer laptops for AI agent tools, MCP servers, untrusted scripts, and security labs.
 - **Where other tools win:** Guest userspace runs via emulated `aarch64` + Cranelift JIT. Heavy `cargo build`, `webpack`, or video encoding jobs belong on `/dev/kvm` microVMs (`Firecracker`, `libkrun`) or native OS sandboxing (`nono` / Landlock).
-- **Upstream ABI & scope:** Pinned and SHA-256-verified to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+). Headless by design (no GPU/audio/evdev; use `port_forwards` + Xvfb/x11vnc if you want a remote desktop).
+- **Upstream ABI & scope.** Pinned and SHA-256-verified to `unkernel v0.3.0-261130-3ef745b` (Alpine 3.24.4 / Linux 7.3.4+). The default build runs headless. The optional `ui` feature exposes the guest framebuffer, virtio-gpu display and evdev input in a native window.
 
 ---
 
