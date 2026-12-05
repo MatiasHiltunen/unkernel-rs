@@ -2483,7 +2483,8 @@ fn vsock_listen_accepts_guest_connection() {
 
 #[test]
 fn tcp_console_bridges_guest_console_io() {
-    use std::io::Read;
+    use std::io::ErrorKind;
+
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -2495,24 +2496,41 @@ fn tcp_console_bridges_guest_console_io() {
     let mut client =
         std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect to tcp_console");
     client
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_millis(200)))
         .unwrap();
-    // Give the accept loop a brief moment to register the writer
-    std::thread::sleep(Duration::from_millis(80));
-
-    let mut cmd = ExecOptions::shell("echo TCP_CON_OK > /dev/console");
-    cmd.user = Some("root".to_string());
-    let res = vm.exec(&cmd).expect("write to /dev/console");
-    assert_eq!(res.exit_code, Some(0));
+    let write_console = |marker: &str| {
+        let mut cmd = ExecOptions::shell(format!("echo {marker} > /dev/console"));
+        cmd.user = Some("root".to_string());
+        cmd.timeout_ms = Some(10_000);
+        let res = vm.exec(&cmd).expect("write to /dev/console");
+        assert_eq!(res.exit_code, Some(0), "{}", res.stderr_lossy());
+    };
 
     let mut buf = [0u8; 512];
     let mut got = String::new();
-    let dl = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < dl && !got.contains("TCP_CON_OK") {
+    let mut ready = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && !got.contains("TCP_CON_OK") {
+        if !ready {
+            write_console("TCP_CON_READY");
+        }
         match client.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
-            Err(_) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => panic!("read TCP console: {error}"),
+        }
+        // Send the payload once, after receiving proof that the client is registered.
+        if !ready && got.contains("TCP_CON_READY") {
+            ready = true;
+            write_console("TCP_CON_OK");
         }
     }
     drop(client);
@@ -2520,6 +2538,6 @@ fn tcp_console_bridges_guest_console_io() {
 
     assert!(
         got.contains("TCP_CON_OK"),
-        "expected TCP_CON_OK on tcp_console, got: {got:?}"
+        "expected TCP_CON_OK on tcp_console (ready={ready}), got: {got:?}"
     );
 }
