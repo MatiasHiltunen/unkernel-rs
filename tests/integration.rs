@@ -2555,15 +2555,17 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
 
     let vm = Arc::new(Vm::boot(cfg).expect("boot VM with display + input + virtio-gpu"));
 
-    // 1. Verify /dev/fb0, /dev/dri/card0 (with 320x240 EDID), and /dev/input/event0..2 probed cleanly.
+    // 1. Verify /dev/fb0, /dev/dri/card0 (with 320x240 EDID + resource_blob), /dev/kwshm, and /dev/input/event0..2.
     let mut probe_cmd = ExecOptions::shell(
         r#"
         set -e
         test -c /dev/fb0
         test -c /dev/dri/card0
+        test -c /dev/kwshm
         test -c /dev/input/event0
         test -c /dev/input/event1
         test -c /dev/input/event2
+        dmesg | grep -q '+resource_blob'
         echo detect > /sys/class/drm/card0-Virtual-1/status
         cat /sys/class/drm/card0-Virtual-1/status
         cat /sys/class/drm/card0-Virtual-1/modes
@@ -2669,6 +2671,32 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
     assert_eq!(in_res.exit_code, Some(0), "stderr={}", in_res.stderr_lossy());
     assert_eq!(in_res.stdout_lossy().trim(), "48");
     assert!(vm.input().stats().delivered >= 2);
+
+    // 5. Verify kwshm zero-copy host <-> guest /dev/shm page pinning over IRQ_SHM.
+    let shm = vm.shm();
+    assert!(shm.stats().probed, "kwshm should be probed by kernel");
+    let info = shm
+        .create("unkernel_zero_copy_test", 4096, 0o600, Duration::from_secs(5))
+        .expect("host kwshm create /dev/shm/unkernel_zero_copy_test");
+    assert!(info.writable);
+    assert_eq!(info.size, 4096);
+    shm.write(info.id, 0, b"HELLO_KWSHM_ZERO_COPY")
+        .expect("host direct SharedMemory write");
+
+    let mut shm_cmd = ExecOptions::shell(
+        "head -c 21 /dev/shm/unkernel_zero_copy_test; printf 'GUEST_REPLY_99' | dd of=/dev/shm/unkernel_zero_copy_test bs=1 seek=64 conv=notrunc 2>/dev/null",
+    );
+    shm_cmd.user = Some("root".to_string());
+    let shm_res = vm.exec(&shm_cmd).expect("guest read/write /dev/shm");
+    assert_eq!(shm_res.exit_code, Some(0), "stderr={}", shm_res.stderr_lossy());
+    assert_eq!(shm_res.stdout_lossy(), "HELLO_KWSHM_ZERO_COPY");
+
+    let mut reply = [0u8; 14];
+    shm.read(info.id, 64, &mut reply)
+        .expect("host direct SharedMemory read");
+    assert_eq!(&reply, b"GUEST_REPLY_99");
+    shm.close(info.id, Duration::from_secs(5))
+        .expect("close kwshm export");
 
     vm.terminate();
 }

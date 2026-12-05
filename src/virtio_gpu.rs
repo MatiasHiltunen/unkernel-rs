@@ -35,6 +35,10 @@ const CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 const CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
 const CMD_GET_CAPSET_INFO: u32 = 0x0108;
 const CMD_GET_EDID: u32 = 0x010a;
+const CMD_RESOURCE_CREATE_BLOB: u32 = 0x010c;
+const CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
+
+const BLOB_MEM_GUEST: u32 = 1;
 
 // Responses
 pub const RESP_OK_NODATA: u32 = 0x1100;
@@ -93,6 +97,9 @@ struct Resource2d {
     format: u32,
     width: u32,
     height: u32,
+    stride: u32,
+    is_blob: bool,
+    blob_offset: usize,
     backing: Vec<VirtqBuffer>,
     starts: Vec<usize>,
     host: Option<Arc<Mutex<Vec<u8>>>>,
@@ -252,11 +259,166 @@ impl VirtioGpu {
                         format,
                         width,
                         height,
+                        stride: width * 4,
+                        is_blob: false,
+                        blob_offset: 0,
                         backing: Vec::new(),
                         starts: Vec::new(),
                         host: None,
                     },
                 );
+                make_resp(RESP_OK_NODATA, HDR_LEN)
+            }
+            CMD_RESOURCE_CREATE_BLOB => {
+                if req.len() < HDR_LEN + 32 {
+                    inner.stats.errors += 1;
+                    return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
+                }
+                let id = read_u32(req, HDR_LEN);
+                let blob_mem = read_u32(req, HDR_LEN + 4);
+                let _blob_flags = read_u32(req, HDR_LEN + 8);
+                let nr_entries = read_u32(req, HDR_LEN + 12) as usize;
+                let _blob_id = read_u64(req, HDR_LEN + 16);
+                let size = read_u64(req, HDR_LEN + 24);
+                if blob_mem != BLOB_MEM_GUEST {
+                    return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_PARAMETER);
+                }
+                if id == 0 || inner.resources.contains_key(&id) {
+                    inner.stats.errors += 1;
+                    return make_resp(RESP_ERR_INVALID_RESOURCE_ID, HDR_LEN);
+                }
+                if inner.resources.len() >= MAX_RESOURCES {
+                    inner.stats.errors += 1;
+                    return make_resp(RESP_ERR_OUT_OF_MEMORY, HDR_LEN);
+                }
+                if size == 0
+                    || nr_entries > MAX_BACKING_ENTRIES
+                    || req.len() < HDR_LEN + 32 + nr_entries.saturating_mul(16)
+                {
+                    inner.stats.errors += 1;
+                    return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
+                }
+                let mem_len = memory.data().len();
+                let mut backing = Vec::with_capacity(nr_entries);
+                let mut starts = Vec::with_capacity(nr_entries);
+                let mut total = 0usize;
+                for i in 0..nr_entries {
+                    let at = HDR_LEN + 32 + i * 16;
+                    let addr_u64 = read_u64(req, at);
+                    let len = read_u32(req, at + 8) as usize;
+                    let Ok(addr) = usize::try_from(addr_u64) else {
+                        inner.stats.errors += 1;
+                        return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
+                    };
+                    if addr.checked_add(len).is_none_or(|e| e > mem_len) {
+                        inner.stats.errors += 1;
+                        return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
+                    }
+                    backing.push(VirtqBuffer { addr, len });
+                    starts.push(total);
+                    total = total.saturating_add(len);
+                }
+                inner.resources.insert(
+                    id,
+                    Resource2d {
+                        format: 1, // B8G8R8A8 default until SET_SCANOUT_BLOB specifies format
+                        width: 0,
+                        height: 0,
+                        stride: 0,
+                        is_blob: true,
+                        blob_offset: 0,
+                        backing,
+                        starts,
+                        host: None,
+                    },
+                );
+                make_resp(RESP_OK_NODATA, HDR_LEN)
+            }
+            CMD_SET_SCANOUT_BLOB => {
+                if req.len() < HDR_LEN + 72 {
+                    inner.stats.errors += 1;
+                    return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
+                }
+                let r = read_rect(req, HDR_LEN);
+                let scanout_id = read_u32(req, HDR_LEN + 16);
+                let res_id = read_u32(req, HDR_LEN + 20);
+                let width = read_u32(req, HDR_LEN + 24);
+                let height = read_u32(req, HDR_LEN + 28);
+                let format = read_u32(req, HDR_LEN + 32);
+                let stride0 = read_u32(req, HDR_LEN + 40);
+                let offset0 = read_u32(req, HDR_LEN + 56) as usize;
+                if scanout_id != 0 {
+                    inner.stats.errors += 1;
+                    return make_resp(RESP_ERR_INVALID_SCANOUT_ID, HDR_LEN);
+                }
+                if res_id == 0 || r.width == 0 || r.height == 0 {
+                    if inner.scanout.take().is_some() {
+                        self.display.set_virtio_scanout(None);
+                    }
+                    return make_resp(RESP_OK_NODATA, HDR_LEN);
+                }
+                if format_channel_order(format).is_none()
+                    || width == 0
+                    || height == 0
+                    || width > MAX_DIM
+                    || height > MAX_DIM
+                    || r.x.saturating_add(r.width) > width
+                    || r.y.saturating_add(r.height) > height
+                {
+                    inner.stats.errors += 1;
+                    return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
+                }
+                let stride = stride0.max(width * 4);
+                let Some(res) = inner.resources.get_mut(&res_id) else {
+                    return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_RESOURCE_ID);
+                };
+                let size_changed = res.width != width || res.height != height || res.host.is_none();
+                res.format = format;
+                res.width = width;
+                res.height = height;
+                res.stride = stride;
+                res.blob_offset = offset0;
+                if size_changed {
+                    res.host = Some(Arc::new(Mutex::new(vec![
+                        0u8;
+                        (width as usize) * (height as usize) * 4
+                    ])));
+                }
+                let host_buf = res.host.as_ref().unwrap().clone();
+                let full = Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                };
+                let copied = transfer_2d(res, full, offset0, memory, &mut inner.row_tmp);
+                inner.stats.transfer_bytes += copied as u64;
+
+                let same = inner
+                    .scanout
+                    .as_ref()
+                    .is_some_and(|s| s.resource_id == res_id && s.rect == r && !size_changed);
+                inner.scanout = Some(ActiveScanout {
+                    resource_id: res_id,
+                    rect: r,
+                });
+                if !same {
+                    let dst_stride = width * 4;
+                    let start = (r.y as usize) * (dst_stride as usize) + (r.x as usize) * 4;
+                    self.display.set_virtio_scanout(Some(ExternalScanout {
+                        kind: DisplaySourceKind::VirtioGpu,
+                        mode: DisplayMode {
+                            width: r.width,
+                            height: r.height,
+                            stride: dst_stride,
+                            format: FOURCC_XRGB8888,
+                        },
+                        offset: start,
+                        pixels: host_buf,
+                    }));
+                } else {
+                    self.display.notify_scanout_flush();
+                }
                 make_resp(RESP_OK_NODATA, HDR_LEN)
             }
             CMD_RESOURCE_UNREF => {
@@ -459,6 +621,7 @@ impl VirtioGpu {
                     inner.stats.errors += 1;
                     return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
                 }
+                let r = read_rect(req, HDR_LEN);
                 let res_id = read_u32(req, HDR_LEN + 16);
                 if !inner.resources.contains_key(&res_id) {
                     if inner
@@ -470,6 +633,35 @@ impl VirtioGpu {
                         self.display.notify_scanout_flush();
                     }
                     return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_RESOURCE_ID);
+                }
+                // Guest-backed blob resources skip TRANSFER_TO_HOST_2D: refresh directly from guest pages on flush.
+                if let Some(res) = inner.resources.get(&res_id)
+                    && res.is_blob
+                    && res.host.is_some()
+                    && res.width > 0
+                    && res.height > 0
+                {
+                    let flush_rect = if r.width > 0
+                        && r.height > 0
+                        && r.x.saturating_add(r.width) <= res.width
+                        && r.y.saturating_add(r.height) <= res.height
+                    {
+                        r
+                    } else {
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            width: res.width,
+                            height: res.height,
+                        }
+                    };
+                    let src_stride = (res.stride as usize).max((res.width as usize) * 4);
+                    let start_off = res
+                        .blob_offset
+                        .saturating_add((flush_rect.y as usize) * src_stride)
+                        .saturating_add((flush_rect.x as usize) * 4);
+                    let copied = transfer_2d(res, flush_rect, start_off, memory, &mut inner.row_tmp);
+                    inner.stats.transfer_bytes += copied as u64;
                 }
                 if inner
                     .scanout
@@ -516,6 +708,7 @@ impl VirtioDeviceModel for VirtioGpu {
 
     fn features(&self) -> u64 {
         VIRTIO_GPU_F_EDID
+            | VIRTIO_GPU_F_RESOURCE_BLOB
             | self
                 .backend
                 .as_ref()
@@ -624,7 +817,8 @@ fn transfer_2d(
     let Some(order) = format_channel_order(res.format) else {
         return 0;
     };
-    let stride = (res.width as usize) * 4;
+    let dst_stride = (res.width as usize) * 4;
+    let src_stride = (res.stride as usize).max(dst_stride);
     let row_bytes = (r.width as usize) * 4;
     let direct = order == [0, 1, 2];
     if !direct {
@@ -634,8 +828,8 @@ fn transfer_2d(
     let data = memory.data();
     let mut host = host_arc.lock().unwrap();
     for h in 0..r.height as usize {
-        let src_off = offset.saturating_add(h * stride);
-        let dst_off = ((r.y as usize) + h) * stride + (r.x as usize) * 4;
+        let src_off = offset.saturating_add(h * src_stride);
+        let dst_off = ((r.y as usize) + h) * dst_stride + (r.x as usize) * 4;
         if dst_off + row_bytes > host.len() {
             break;
         }

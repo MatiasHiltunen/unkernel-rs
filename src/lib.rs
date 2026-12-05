@@ -18,6 +18,7 @@ pub mod monitor;
 pub mod net;
 pub mod oci;
 pub mod sandbox;
+pub mod shm;
 mod snapshot;
 pub mod switch;
 pub mod tls_inspect;
@@ -52,6 +53,7 @@ pub use monitor::{
 };
 pub use net::{NetConfig, NetDevice, PortForward};
 pub use sandbox::{SandboxPathGrant, SandboxStatus, peak_rss_mib};
+pub use shm::{SHM_PAGE_SIZE, ShmHost, ShmInfo, ShmStats};
 pub use switch::{MacTableEntry, SwitchAttachment, SwitchPort, SwitchPortStats, VirtualSwitch};
 pub use tls_inspect::{MitmCa, VmiTlsContext};
 #[cfg(feature = "ui")]
@@ -61,4 +63,7 @@ pub use virtio_gpu::{Gpu3dBackend, VirtioGpu, VirtioGpuStats};
 pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
 pub use vsock::{VsockListener, VsockStream};
 #[cfg(feature = "vulkan")]
-pub use vulkan::{KWVK_VSOCK_PORT, VulkanAdapterInfo, VulkanDevice, VulkanHost, VulkanSession, VulkanStats};
+pub use vulkan::{
+    KWVK_VSOCK_PORT, VulkanAdapterInfo, VulkanDevice, VulkanHost, VulkanPlasmaDemo, VulkanSession,
+    VulkanStats,
+};

@@ -21,6 +21,7 @@ use crate::net::{
 use crate::sandbox::{
     SandboxPathGrant, SandboxStatus, apply_landlock, fill_random, init_rss_handle, peak_rss_mib,
 };
+use crate::shm::ShmHost;
 use crate::snapshot::{MAX_ARCHIVE_BYTES, MAX_QUOTED_BYTES, SnapshotArchive};
 use crate::switch::SwitchAttachment;
 use crate::tls_inspect::{MitmCa, VmiTlsContext};
@@ -104,6 +105,7 @@ const IRQ_CONSOLE_BIT: u32 = 1 << 1;
 const IRQ_NET_BIT: u32 = 1 << 2;
 const IRQ_INPUT_BIT: u32 = 1 << 5;
 const IRQ_VSOCK_BIT: u32 = 1 << 6;
+const IRQ_SHM_BIT: u32 = 1 << 7;
 const IRQ_SNAPSHOT_BIT: u32 = 1 << 8;
 const IRQ_VIRTIO_BIT: u32 = 1 << 10;
 const IRQ_DROP_CACHES_BIT: u32 = 1 << 11;
@@ -218,6 +220,8 @@ pub struct VmConfig {
     pub virtio_gpu: bool,
     /// Enable the native `ash` Vulkan host (`kwvk` over `AF_VSOCK:1018`, requires `--features vulkan`).
     pub vulkan: bool,
+    /// Enable the `kwshm` zero-copy shared-memory driver (`/dev/kwshm` + host `/dev/shm` pinning).
+    pub shm: bool,
 }
 
 impl Default for VmConfig {
@@ -254,6 +258,7 @@ impl Default for VmConfig {
             input: false,
             virtio_gpu: false,
             vulkan: false,
+            shm: false,
         }
     }
 }
@@ -1240,6 +1245,7 @@ struct VmState {
     input: Mutex<Option<Arc<InputHost>>>,
     virtio: Mutex<Option<Arc<VirtioHost>>>,
     virtio_gpu: Mutex<Option<(Arc<VirtioGpu>, usize)>>,
+    shm: Mutex<Option<Arc<ShmHost>>>,
     #[cfg(feature = "vulkan")]
     vulkan: Mutex<Option<Arc<crate::vulkan::VulkanHost>>>,
     console_log: Option<Mutex<VecDeque<u8>>>,
@@ -1566,6 +1572,9 @@ impl VmState {
             }
             if let Some(net) = self.net.lock().unwrap().as_ref() {
                 net.shutdown();
+            }
+            if let Some(shm) = self.shm.lock().unwrap().as_ref() {
+                shm.shutdown();
             }
             #[cfg(feature = "vulkan")]
             if let Some(vk) = self.vulkan.lock().unwrap().as_ref() {
@@ -2320,21 +2329,61 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         },
     )?;
 
-    linker.func_wrap("unkernel", "wasm_driver_shm_init", |_: i32| -> i32 {
-        -ENODEV
-    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_shm_init",
+        |caller: Caller<'_, TaskStore>, req_size: i32| -> i32 {
+            let guard = caller.data().vm.shm.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|s| s.driver_init(req_size))
+                .unwrap_or(-ENODEV)
+        },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_shm_request",
-        |_: i64, _: i32| -> i32 { 0 },
+        |caller: Caller<'_, TaskStore>, buf: i64, max: i32| -> i32 {
+            let shm = { caller.data().vm.shm.lock().unwrap().clone() };
+            shm.map(|s| s.driver_request(buf, max)).unwrap_or(0)
+        },
     )?;
-    linker.func_wrap("unkernel", "wasm_driver_shm_reply", |_: i32, _: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_shm_reply",
+        |caller: Caller<'_, TaskStore>, tag: i32, result: i32| {
+            let shm = { caller.data().vm.shm.lock().unwrap().clone() };
+            if let Some(s) = shm {
+                s.driver_reply(tag, result);
+            }
+        },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_shm_attach",
-        |_: i32, _: i32, _: i32, _: i64, _: i64, _: i32| {},
+        |caller: Caller<'_, TaskStore>,
+         id: i32,
+         flags: i32,
+         generation: i32,
+         size: i64,
+         pages: i64,
+         npages: i32| {
+            let shm = { caller.data().vm.shm.lock().unwrap().clone() };
+            if let Some(s) = shm {
+                s.driver_attach(id, flags, generation, size, pages, npages);
+            }
+        },
     )?;
-    linker.func_wrap("unkernel", "wasm_driver_shm_detach", |_: i32| {})?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_shm_detach",
+        |caller: Caller<'_, TaskStore>, id: i32| {
+            let shm = { caller.data().vm.shm.lock().unwrap().clone() };
+            if let Some(s) = shm {
+                s.driver_detach(id);
+            }
+        },
+    )?;
 
     // 6b. Opt-in user-space NAT networking (air-gapped when cfg.net.enabled == false)
     linker.func_wrap(
@@ -3548,6 +3597,7 @@ impl Vm {
             input: Mutex::new(None),
             virtio: Mutex::new(None),
             virtio_gpu: Mutex::new(None),
+            shm: Mutex::new(None),
             #[cfg(feature = "vulkan")]
             vulkan: Mutex::new(None),
             console_log: display_enabled.then(|| Mutex::new(VecDeque::with_capacity(8192))),
@@ -3566,6 +3616,14 @@ impl Vm {
 
         let input_host = InputHost::new(cfg.input, state.irq_callback(IRQ_INPUT_BIT));
         *state.input.lock().unwrap() = Some(input_host);
+
+        let shm_enabled = cfg.shm || display_enabled;
+        let shm_host = ShmHost::new(
+            shm_enabled,
+            state.memory.clone(),
+            state.irq_callback(IRQ_SHM_BIT),
+        );
+        *state.shm.lock().unwrap() = Some(shm_host);
 
         if cfg.virtio_gpu {
             let virtio_host =
@@ -4053,6 +4111,17 @@ impl Vm {
             .unwrap()
             .as_ref()
             .expect("input host initialized")
+            .clone()
+    }
+
+    /// Access the `kwshm` zero-copy shared-memory host (`/dev/kwshm` + `/dev/shm` page pinning).
+    pub fn shm(&self) -> Arc<ShmHost> {
+        self.state
+            .shm
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("shm host initialized")
             .clone()
     }
 

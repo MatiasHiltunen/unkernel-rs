@@ -484,12 +484,16 @@ struct UiApp {
     procs: Vec<ProcInfo>,
     last_poll: Instant,
     console_cache: String,
+    console_job: egui::text::LayoutJob,
     cmd_input: String,
     console_input: String,
     cmd_output: Arc<Mutex<String>>,
     cmd_running: Arc<Mutex<bool>>,
     status_banner: Arc<Mutex<String>>,
     ram_snapshots: Arc<Mutex<Vec<(String, usize, RamSnapshot)>>>,
+    restored_vm: Arc<Mutex<Option<(String, Arc<Vm>)>>>,
+    #[cfg(feature = "vulkan")]
+    vk_demo: Option<(crate::vulkan::VulkanPlasmaDemo, Instant)>,
 }
 
 impl UiApp {
@@ -509,12 +513,16 @@ impl UiApp {
             procs: Vec::new(),
             last_poll: Instant::now() - Duration::from_secs(1),
             console_cache: String::new(),
-            cmd_input: "ls -la /dev/fb0 /dev/dri /dev/input; uname -a".to_string(),
+            console_job: egui::text::LayoutJob::default(),
+            cmd_input: "ls -la /dev/fb0 /dev/dri /dev/input /dev/kwshm; uname -a".to_string(),
             console_input: String::new(),
             cmd_output: Arc::new(Mutex::new(String::new())),
             cmd_running: Arc::new(Mutex::new(false)),
             status_banner: Arc::new(Mutex::new(String::new())),
             ram_snapshots: Arc::new(Mutex::new(Vec::new())),
+            restored_vm: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "vulkan")]
+            vk_demo: None,
         }
     }
 
@@ -618,7 +626,56 @@ exec 3>&-
             .ok();
     }
 
+    fn spawn_restore_snapshot(&self, idx: usize) {
+        let entry = {
+            let guard = self.ram_snapshots.lock().unwrap();
+            guard.get(idx).map(|(n, _, s)| (n.clone(), s.clone()))
+        };
+        let Some((name, snap)) = entry else {
+            return;
+        };
+        let slot = self.restored_vm.clone();
+        let banner = self.status_banner.clone();
+        *banner.lock().unwrap() = format!("Restoring {name}...");
+        std::thread::Builder::new()
+            .name("unkernel-ui-restore".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                match snap.restore(None, None) {
+                    Ok(new_vm) => {
+                        let ms = t0.elapsed().as_millis();
+                        *slot.lock().unwrap() = Some((format!("{name} ({ms} ms)"), Arc::new(new_vm)));
+                    }
+                    Err(e) => {
+                        *banner.lock().unwrap() = format!("Restore {name} failed: {e:#}");
+                    }
+                }
+            })
+            .ok();
+    }
+
     fn render_frame(&mut self) {
+        // Hot-swap restored VM if a background RAM snapshot restore just completed.
+        if let Some((label, new_vm)) = self.restored_vm.lock().unwrap().take() {
+            #[cfg(feature = "vulkan")]
+            {
+                self.vk_demo = None;
+            }
+            let old_vm = std::mem::replace(&mut self.vm, new_vm);
+            std::thread::spawn(move || old_vm.terminate());
+            self.last_poll = Instant::now() - Duration::from_secs(1);
+            *self.status_banner.lock().unwrap() = format!("Restored live VM from {label}");
+        }
+
+        // Advance native Tier-3 ash Vulkan SPIR-V compute demo frame if toggled on.
+        #[cfg(feature = "vulkan")]
+        if let Some((ref mut demo, started)) = self.vk_demo {
+            if let Err(e) = demo.render_frame(started.elapsed().as_secs_f32()) {
+                *self.status_banner.lock().unwrap() = format!("Vulkan demo stopped: {e:#}");
+                self.vk_demo = None;
+            }
+        }
+
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -634,10 +691,14 @@ exec 3>&-
         }
         self.fps = self.frame_times.len() as f32;
 
-        if now.duration_since(self.last_poll) >= Duration::from_millis(400) {
+        if now.duration_since(self.last_poll) >= Duration::from_millis(250) {
             self.last_poll = now;
             self.procs = self.vm.active_processes();
-            self.console_cache = self.vm.console_log_snapshot();
+            let next_console = self.vm.console_log_snapshot();
+            if next_console != self.console_cache {
+                self.console_job = ansi_to_layout_job(&next_console);
+                self.console_cache = next_console;
+            }
         }
 
         let frame = match gpu.surface.get_current_texture() {
@@ -686,7 +747,7 @@ exec 3>&-
         let adapter_backend = gpu.adapter_backend.clone();
         let fps = self.fps;
         let procs = &self.procs;
-        let console_cache = &self.console_cache;
+        let console_job = &self.console_job;
         let cmd_input = &mut self.cmd_input;
         let console_input = &mut self.console_input;
         let cmd_output_text = self.cmd_output.lock().unwrap().clone();
@@ -699,10 +760,15 @@ exec 3>&-
             .iter()
             .map(|(n, b, _)| (n.clone(), *b))
             .collect();
+        #[cfg(feature = "vulkan")]
+        let vk_demo_active = self.vk_demo.is_some();
 
         let mut action_run_cmd: Option<String> = None;
         let mut action_fb_test = false;
+        #[cfg(feature = "vulkan")]
+        let mut action_toggle_vk_demo = false;
         let mut action_snapshot = false;
+        let mut action_restore_snap: Option<usize> = None;
         let mut action_resize: Option<(u32, u32)> = None;
         let mut new_canvas_rect: Option<egui::Rect> = None;
 
@@ -736,6 +802,17 @@ exec 3>&-
                         .clicked()
                     {
                         action_fb_test = true;
+                    }
+                    #[cfg(feature = "vulkan")]
+                    if vm.vulkan().is_some() {
+                        let label = if vk_demo_active {
+                            "Stop Vulkan Demo"
+                        } else {
+                            "Vulkan SPIR-V Demo"
+                        };
+                        if ui.selectable_label(vk_demo_active, label).clicked() {
+                            action_toggle_vk_demo = true;
+                        }
                     }
 
                     ui.separator();
@@ -853,6 +930,17 @@ exec 3>&-
                                         inp_stats.delivered
                                     ));
                                     ui.end_row();
+
+                                    let shm_stats = vm.shm().stats();
+                                    ui.label("SharedMem (kwshm)");
+                                    ui.label(format!(
+                                        "{} · exports={} rw={}K/{}K",
+                                        if shm_stats.probed { "ACTIVE" } else { "off" },
+                                        shm_stats.exports,
+                                        shm_stats.bytes_read / 1024,
+                                        shm_stats.bytes_written / 1024
+                                    ));
+                                    ui.end_row();
                                 });
 
                             #[cfg(feature = "vulkan")]
@@ -880,11 +968,16 @@ exec 3>&-
                             if !snap_summary.is_empty() {
                                 ui.separator();
                                 ui.heading("RAM Snapshots");
-                                for (name, bytes) in &snap_summary {
-                                    ui.label(format!(
-                                        "• {name} — {:.1} MiB compressed",
-                                        *bytes as f64 / (1024.0 * 1024.0)
-                                    ));
+                                for (idx, (name, bytes)) in snap_summary.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!(
+                                            "• {name} ({:.1} MiB)",
+                                            *bytes as f64 / (1024.0 * 1024.0)
+                                        ));
+                                        if ui.small_button("Restore").clicked() {
+                                            action_restore_snap = Some(idx);
+                                        }
+                                    });
                                 }
                             }
 
@@ -954,31 +1047,52 @@ exec 3>&-
                     new_canvas_rect = Some(resp.inner.rect);
                 } else {
                     ui.vertical(|ui| {
-                        ui.heading("Guest Display Idle (Console View)");
-                        ui.weak(
-                            "No guest program has opened /dev/fb0, /dev/dri/card0, or kwvk (AF_VSOCK:1018) yet. Click \"FB0 Test Pattern\" or run a graphical app.",
-                        );
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .id_salt("console_scroll")
-                            .stick_to_bottom(true)
-                            .max_height((ui.available_height() - 36.0).max(100.0))
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut console_cache.as_str())
-                                        .font(egui::TextStyle::Monospace)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            });
                         ui.horizontal(|ui| {
-                            ui.label("hvc0>");
-                            let r = ui.text_edit_singleline(console_input);
-                            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                                || ui.button("Send").clicked()
-                            {
+                            ui.heading("Guest Console (hvc0)");
+                            ui.weak(
+                                "— Click \"Vulkan SPIR-V Demo\" or \"FB0 Test Pattern\" above, or run any DRM/FB/Vulkan guest app",
+                            );
+                        });
+                        ui.separator();
+                        egui::Frame::new()
+                            .fill(egui::Color32::from_rgb(13, 17, 23))
+                            .inner_margin(egui::Margin::same(8))
+                            .corner_radius(4.0)
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("console_scroll")
+                                    .stick_to_bottom(true)
+                                    .max_height((ui.available_height() - 42.0).max(120.0))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.add(
+                                            egui::Label::new(console_job.clone())
+                                                .selectable(true)
+                                                .wrap(),
+                                        );
+                                    });
+                            });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.monospace("hvc0>");
+                            let r = ui.add(
+                                egui::TextEdit::singleline(console_input)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width((ui.available_width() - 180.0).max(160.0)),
+                            );
+                            let enter =
+                                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if enter || ui.button("Send").clicked() {
                                 let mut line = std::mem::take(console_input);
                                 line.push('\n');
                                 vm.push_console_input(line.as_bytes());
+                                r.request_focus();
+                            }
+                            if ui.button("Ctrl+C").clicked() {
+                                vm.push_console_input(&[0x03]);
+                            }
+                            if ui.button("Ctrl+D").clicked() {
+                                vm.push_console_input(&[0x04]);
                             }
                         });
                     });
@@ -1050,10 +1164,42 @@ exec 3>&-
             self.spawn_guest_cmd(cmd, false);
         }
         if action_fb_test {
+            #[cfg(feature = "vulkan")]
+            {
+                self.vk_demo = None;
+                self.vm.display().clear_vulkan_frame();
+            }
             self.spawn_fb0_test_pattern();
+        }
+        #[cfg(feature = "vulkan")]
+        if action_toggle_vk_demo {
+            if self.vk_demo.is_some() {
+                self.vk_demo = None;
+                self.vm.display().clear_vulkan_frame();
+                *self.status_banner.lock().unwrap() = "Vulkan SPIR-V demo stopped".to_string();
+            } else if let Some(vk) = self.vm.vulkan() {
+                let wanted = self.vm.display().wanted_size();
+                match vk.create_plasma_demo(wanted.width.min(1280), wanted.height.min(720)) {
+                    Ok(demo) => {
+                        let (w, h) = demo.dimensions();
+                        self.vk_demo = Some((demo, Instant::now()));
+                        *self.status_banner.lock().unwrap() = format!(
+                            "Running native ash Vulkan SPIR-V compute ({w}x{h} on {})",
+                            vk.adapter_info().device_name
+                        );
+                    }
+                    Err(e) => {
+                        *self.status_banner.lock().unwrap() =
+                            format!("Vulkan SPIR-V demo error: {e:#}");
+                    }
+                }
+            }
         }
         if action_snapshot {
             self.spawn_ram_snapshot();
+        }
+        if let Some(idx) = action_restore_snap {
+            self.spawn_restore_snapshot(idx);
         }
         if let Some((w, h)) = action_resize {
             self.vm.resize_display(DisplaySize {
@@ -1448,6 +1594,209 @@ fn install_system_fonts(ctx: &egui::Context) {
     ctx.set_fonts(build_system_font_definitions());
 }
 
+/// Convert raw guest serial/PTY bytes containing ANSI SGR color codes (`ESC[...m`) and
+/// VT100 control sequences (`ESC[6n`, OSC, `\r`) into a syntax-colored `egui::text::LayoutJob`.
+fn ansi_to_layout_job(raw: &str) -> egui::text::LayoutJob {
+    const DEFAULT_FG: egui::Color32 = egui::Color32::from_rgb(218, 224, 232);
+    const PALETTE_16: [egui::Color32; 16] = [
+        egui::Color32::from_rgb(36, 41, 47),    // 0 black
+        egui::Color32::from_rgb(248, 81, 73),   // 1 red
+        egui::Color32::from_rgb(63, 185, 80),   // 2 green
+        egui::Color32::from_rgb(210, 153, 34),  // 3 yellow
+        egui::Color32::from_rgb(88, 166, 255),  // 4 blue
+        egui::Color32::from_rgb(188, 140, 255), // 5 magenta
+        egui::Color32::from_rgb(57, 197, 207),  // 6 cyan
+        egui::Color32::from_rgb(201, 209, 217), // 7 white
+        egui::Color32::from_rgb(110, 118, 129), // 8 bright black
+        egui::Color32::from_rgb(255, 123, 114), // 9 bright red
+        egui::Color32::from_rgb(86, 211, 100),  // 10 bright green
+        egui::Color32::from_rgb(227, 179, 65),  // 11 bright yellow
+        egui::Color32::from_rgb(121, 192, 255), // 12 bright blue
+        egui::Color32::from_rgb(210, 168, 255), // 13 bright magenta
+        egui::Color32::from_rgb(86, 212, 221),  // 14 bright cyan
+        egui::Color32::from_rgb(240, 246, 252), // 15 bright white
+    ];
+
+    fn color_256(n: u32) -> egui::Color32 {
+        match n {
+            0..=15 => PALETTE_16[n as usize],
+            16..=231 => {
+                let idx = n - 16;
+                let r = idx / 36;
+                let g = (idx % 36) / 6;
+                let b = idx % 6;
+                let to_u8 = |v: u32| if v == 0 { 0 } else { (55 + v * 40) as u8 };
+                egui::Color32::from_rgb(to_u8(r), to_u8(g), to_u8(b))
+            }
+            232..=255 => {
+                let v = (8 + (n - 232) * 10) as u8;
+                egui::Color32::from_rgb(v, v, v)
+            }
+            _ => DEFAULT_FG,
+        }
+    }
+
+    let mut job = egui::text::LayoutJob::default();
+    let mut fg = DEFAULT_FG;
+    let mut bg = egui::Color32::TRANSPARENT;
+    let mut bold = false;
+    let mut underline = false;
+    let mut italic = false;
+
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut seg = String::new();
+
+    let flush = |job: &mut egui::text::LayoutJob,
+                 seg: &mut String,
+                 fg: egui::Color32,
+                 bg: egui::Color32,
+                 bold: bool,
+                 underline: bool,
+                 italic: bool| {
+        if seg.is_empty() {
+            return;
+        }
+        let color = if bold && fg == DEFAULT_FG {
+            egui::Color32::from_rgb(245, 248, 252)
+        } else {
+            fg
+        };
+        let mut fmt = egui::TextFormat {
+            font_id: egui::FontId::monospace(13.0),
+            color,
+            background: bg,
+            italics: italic,
+            ..Default::default()
+        };
+        if underline {
+            fmt.underline = egui::Stroke::new(1.0, color);
+        }
+        job.append(seg, 0.0, fmt);
+        seg.clear();
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            flush(&mut job, &mut seg, fg, bg, bold, underline, italic);
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI sequence: ESC [ params... final_byte (0x40..=0x7e)
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        let final_b = bytes[i];
+                        let params = &raw[start..i];
+                        i += 1;
+                        if final_b == b'm' {
+                            let nums: Vec<u32> = if params.is_empty() {
+                                vec![0]
+                            } else {
+                                params
+                                    .split(';')
+                                    .map(|p| p.parse::<u32>().unwrap_or(0))
+                                    .collect()
+                            };
+                            let mut k = 0;
+                            while k < nums.len() {
+                                match nums[k] {
+                                    0 => {
+                                        fg = DEFAULT_FG;
+                                        bg = egui::Color32::TRANSPARENT;
+                                        bold = false;
+                                        underline = false;
+                                        italic = false;
+                                    }
+                                    1 => bold = true,
+                                    3 => italic = true,
+                                    4 => underline = true,
+                                    22 => bold = false,
+                                    23 => italic = false,
+                                    24 => underline = false,
+                                    30..=37 => fg = PALETTE_16[(nums[k] - 30) as usize],
+                                    39 => fg = DEFAULT_FG,
+                                    40..=47 => bg = PALETTE_16[(nums[k] - 40) as usize],
+                                    49 => bg = egui::Color32::TRANSPARENT,
+                                    90..=97 => fg = PALETTE_16[(nums[k] - 90 + 8) as usize],
+                                    100..=107 => bg = PALETTE_16[(nums[k] - 100 + 8) as usize],
+                                    38 if k + 2 < nums.len() && nums[k + 1] == 5 => {
+                                        fg = color_256(nums[k + 2]);
+                                        k += 2;
+                                    }
+                                    48 if k + 2 < nums.len() && nums[k + 1] == 5 => {
+                                        bg = color_256(nums[k + 2]);
+                                        k += 2;
+                                    }
+                                    38 if k + 4 < nums.len() && nums[k + 1] == 2 => {
+                                        fg = egui::Color32::from_rgb(
+                                            nums[k + 2].min(255) as u8,
+                                            nums[k + 3].min(255) as u8,
+                                            nums[k + 4].min(255) as u8,
+                                        );
+                                        k += 4;
+                                    }
+                                    48 if k + 4 < nums.len() && nums[k + 1] == 2 => {
+                                        bg = egui::Color32::from_rgb(
+                                            nums[k + 2].min(255) as u8,
+                                            nums[k + 3].min(255) as u8,
+                                            nums[k + 4].min(255) as u8,
+                                        );
+                                        k += 4;
+                                    }
+                                    _ => {}
+                                }
+                                k += 1;
+                            }
+                        }
+                        // All other CSI sequences (e.g. ESC[6n DSR, ESC[K, ESC[?2004h) are stripped cleanly.
+                    }
+                }
+                b']' => {
+                    // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'\r' {
+            i += 1;
+            continue;
+        }
+        if b < 0x20 && b != b'\n' && b != b'\t' {
+            i += 1;
+            continue;
+        }
+        // Copy valid UTF-8 scalar cleanly.
+        let ch = raw[i..].chars().next().unwrap();
+        seg.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut job, &mut seg, fg, bg, bold, underline, italic);
+    job
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,6 +1815,26 @@ mod tests {
         assert!(
             !defs.families[&egui::FontFamily::Monospace].is_empty(),
             "monospace font family should not be empty"
+        );
+    }
+
+    #[test]
+    fn ansi_parser_strips_dsr_and_preserves_sgr_colors() {
+        let sample = "\x1b[36m~ \x1b[35m⇒\x1b[0m \x1b[6npwd\r\n/home/user\r\n";
+        let job = ansi_to_layout_job(sample);
+        assert_eq!(job.text, "~ ⇒ pwd\n/home/user\n");
+        assert!(
+            job.sections.len() >= 3,
+            "expected multiple colored SGR spans, got {}",
+            job.sections.len()
+        );
+        assert_eq!(
+            job.sections[0].format.color,
+            egui::Color32::from_rgb(57, 197, 207)
+        );
+        assert_eq!(
+            job.sections[1].format.color,
+            egui::Color32::from_rgb(188, 140, 255)
         );
     }
 }

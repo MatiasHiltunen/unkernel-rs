@@ -3240,6 +3240,7 @@ impl ParsedStage {
 /// Native `ash` Vulkan host listener bound to `AF_VSOCK` port `1018` (`kwvk`).
 pub struct VulkanHost {
     device: Arc<VulkanDevice>,
+    display: Arc<DisplayHost>,
     stats: Arc<AtomicStats>,
     stopped: Arc<AtomicBool>,
 }
@@ -3253,7 +3254,7 @@ impl VulkanHost {
         let listener = VsockListener::bind(vsock, KWVK_VSOCK_PORT);
 
         let dev_bg = device.clone();
-        let disp_bg = display;
+        let disp_bg = display.clone();
         let stats_bg = stats.clone();
         let stop_bg = stopped.clone();
         std::thread::Builder::new()
@@ -3284,6 +3285,7 @@ impl VulkanHost {
 
         Ok(Arc::new(Self {
             device,
+            display,
             stats,
             stopped,
         }))
@@ -3297,8 +3299,252 @@ impl VulkanHost {
         self.stats.snapshot()
     }
 
+    /// Create an interactive native SPIR-V compute plasma demo session backed by this host GPU.
+    pub fn create_plasma_demo(&self, width: u32, height: u32) -> Result<VulkanPlasmaDemo> {
+        VulkanPlasmaDemo::new(
+            self.device.clone(),
+            self.display.clone(),
+            self.stats.clone(),
+            width,
+            height,
+        )
+    }
+
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
+    }
+}
+
+/// Validated SPIR-V 1.0 compute shader (`local_size_x = 8, local_size_y = 8`) writing an animated
+/// plasma + ring-glow RGBA image into storage buffer `(set=0, binding=0)` using push constants
+/// `struct PC { uint w; uint h; float t; }`.
+const VULKAN_PLASMA_SPIRV: &[u8] = include_bytes!("vulkan_plasma.spv");
+
+/// Live native SPIR-V compute pipeline exercising the full `kwvk` -> `ash` Vulkan path
+/// (`vkCreateShaderModule`, `vkCreateComputePipelines`, `vkCmdDispatch`, `vkCmdCopyBufferToImage`,
+/// and `present` into [`DisplayHost`]) with zero WGSL translation.
+pub struct VulkanPlasmaDemo {
+    session: VulkanSession,
+    width: u32,
+    height: u32,
+    req_seq: u64,
+}
+
+impl VulkanPlasmaDemo {
+    fn new(
+        device: Arc<VulkanDevice>,
+        display: Arc<DisplayHost>,
+        stats: Arc<AtomicStats>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let width = width.clamp(64, 2048);
+        let height = height.clamp(64, 2048);
+        let mut session = VulkanSession::with_stats(device, display, stats);
+        let byte_size = (width as u64) * (height as u64) * 4;
+
+        let check_ok = |reply: Option<(Value, Vec<u8>)>, what: &str| -> Result<()> {
+            if let Some((v, _)) = reply
+                && let Some(err) = v.get("err").and_then(|e| e.as_str())
+            {
+                bail!("{what}: {err}");
+            }
+            Ok(())
+        };
+
+        // 1. Storage output buffer (id=1) + present image (id=2)
+        check_ok(
+            session.handle_message(
+                &json!({
+                    "op": "vkCreateBuffer",
+                    "r": 1,
+                    "id": 1,
+                    "size": byte_size,
+                    "usage": 0x20 | 0x01 // STORAGE_BUFFER | TRANSFER_SRC
+                }),
+                &[],
+            ),
+            "vkCreateBuffer",
+        )?;
+        check_ok(
+            session.handle_message(
+                &json!({
+                    "op": "vkCreateImage",
+                    "r": 2,
+                    "id": 2,
+                    "imageType": 1,
+                    "format": 37, // VK_FORMAT_R8G8B8A8_UNORM
+                    "extent": {"width": width, "height": height, "depth": 1},
+                    "mipLevels": 1,
+                    "arrayLayers": 1,
+                    "samples": 1,
+                    "usage": 0x01 | 0x02 // TRANSFER_SRC | TRANSFER_DST
+                }),
+                &[],
+            ),
+            "vkCreateImage",
+        )?;
+        // 2. Raw SPIR-V compute shader module (id=3)
+        check_ok(
+            session.handle_message(
+                &json!({"op": "vkCreateShaderModule", "r": 3, "id": 3}),
+                VULKAN_PLASMA_SPIRV,
+            ),
+            "vkCreateShaderModule",
+        )?;
+        // 3. Descriptor set layout (id=4): set 0, binding 0 = STORAGE_BUFFER (7), COMPUTE (0x20)
+        check_ok(
+            session.handle_message(
+                &json!({
+                    "op": "vkCreateDescriptorSetLayout",
+                    "r": 4,
+                    "id": 4,
+                    "bindings": [{
+                        "binding": 0,
+                        "descriptorType": 7,
+                        "descriptorCount": 1,
+                        "stageFlags": 0x20
+                    }]
+                }),
+                &[],
+            ),
+            "vkCreateDescriptorSetLayout",
+        )?;
+        // 4. Pipeline layout (id=5) with 12-byte compute push constants (w, h, t)
+        check_ok(
+            session.handle_message(
+                &json!({
+                    "op": "vkCreatePipelineLayout",
+                    "r": 5,
+                    "id": 5,
+                    "setLayouts": [4],
+                    "pushConstantRanges": [{
+                        "stageFlags": 0x20,
+                        "offset": 0,
+                        "size": 12
+                    }]
+                }),
+                &[],
+            ),
+            "vkCreatePipelineLayout",
+        )?;
+        // 5. Compute pipeline (id=6)
+        check_ok(
+            session.handle_message(
+                &json!({
+                    "op": "vkCreateComputePipelines",
+                    "r": 6,
+                    "id": 6,
+                    "layout": 5,
+                    "stage": {
+                        "stage": 0x20,
+                        "module": 3,
+                        "name": "main"
+                    }
+                }),
+                &[],
+            ),
+            "vkCreateComputePipelines",
+        )?;
+        // 6. Descriptor set (id=7) bound to storage buffer id=1
+        check_ok(
+            session.handle_message(
+                &json!({
+                    "op": "vkAllocateDescriptorSets",
+                    "r": 7,
+                    "sets": [{"id": 7, "layout": 4}]
+                }),
+                &[],
+            ),
+            "vkAllocateDescriptorSets",
+        )?;
+        check_ok(
+            session.handle_message(
+                &json!({
+                    "op": "vkUpdateDescriptorSets",
+                    "r": 8,
+                    "descriptorWrites": [{
+                        "dstSet": 7,
+                        "dstBinding": 0,
+                        "dstArrayElement": 0,
+                        "descriptorType": 7,
+                        "bufferInfo": [{"buffer": 1, "offset": 0, "range": -1}]
+                    }]
+                }),
+                &[],
+            ),
+            "vkUpdateDescriptorSets",
+        )?;
+
+        Ok(Self {
+            session,
+            width,
+            height,
+            req_seq: 100,
+        })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Dispatch the SPIR-V compute shader on the host GPU for `time_sec` and present into [`DisplayHost`].
+    pub fn render_frame(&mut self, time_sec: f32) -> Result<()> {
+        let mut pc = [0u8; 12];
+        pc[0..4].copy_from_slice(&self.width.to_le_bytes());
+        pc[4..8].copy_from_slice(&self.height.to_le_bytes());
+        pc[8..12].copy_from_slice(&time_sec.to_le_bytes());
+        let pc_vals: Vec<u8> = pc.to_vec();
+        let gx = self.width.div_ceil(8);
+        let gy = self.height.div_ceil(8);
+
+        self.req_seq += 1;
+        let sub_r = self.req_seq;
+        let sub = self.session.handle_message(
+            &json!({
+                "op": "vkQueueSubmit",
+                "r": sub_r,
+                "cmds": [
+                    {"c": "vkCmdBindPipeline", "pipelineBindPoint": 1, "pipeline": 6},
+                    {"c": "vkCmdBindDescriptorSets", "pipelineBindPoint": 1, "layout": 5, "firstSet": 0, "descriptorSets": [7]},
+                    {"c": "vkCmdPushConstants", "layout": 5, "stageFlags": 0x20, "offset": 0, "values": pc_vals},
+                    {"c": "vkCmdDispatch", "groupCountX": gx, "groupCountY": gy, "groupCountZ": 1},
+                    {"c": "vkCmdPipelineBarrier"},
+                    {
+                        "c": "vkCmdCopyBufferToImage",
+                        "srcBuffer": 1,
+                        "dstImage": 2,
+                        "regions": [{
+                            "bufferOffset": 0,
+                            "bufferRowLength": 0,
+                            "bufferImageHeight": 0,
+                            "imageSubresource": {"aspectMask": 1, "mipLevel": 0, "baseArrayLayer": 0, "layerCount": 1},
+                            "imageOffset": {"x": 0, "y": 0, "z": 0},
+                            "imageExtent": {"width": self.width, "height": self.height, "depth": 1}
+                        }]
+                    }
+                ]
+            }),
+            &[],
+        );
+        if let Some((v, _)) = sub
+            && let Some(err) = v.get("err").and_then(|e| e.as_str())
+        {
+            bail!("vkQueueSubmit(plasma): {err}");
+        }
+
+        self.req_seq += 1;
+        let pres_r = self.req_seq;
+        let pres = self.session.handle_message(
+            &json!({"op": "present", "r": pres_r, "image": 2, "readback": 0}),
+            &[],
+        );
+        if let Some((v, _)) = pres
+            && let Some(err) = v.get("err").and_then(|e| e.as_str())
+        {
+            bail!("present(plasma): {err}");
+        }
+        Ok(())
     }
 }
 
@@ -3765,5 +4011,43 @@ mod tests {
         assert_eq!(display.stats().vulkan_presents, 1);
 
         sess.handle_message(&json!({"op": "destroy", "ids": [10, 11, 20]}), &[]);
+    }
+
+    #[test]
+    fn native_ash_vulkan_spirv_compute_plasma_renders_animated_frames() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let display = DisplayHost::new(true, DisplaySize::default());
+        let stats = Arc::new(AtomicStats::new());
+        let mut demo = VulkanPlasmaDemo::new(dev, display.clone(), stats.clone(), 64, 64)
+            .expect("create SPIR-V compute plasma pipeline on host GPU");
+        demo.render_frame(0.0).expect("render frame t=0");
+        let s = stats.snapshot();
+        assert_eq!(s.shaders, 1);
+        assert_eq!(s.pipelines, 1);
+        assert_eq!(s.dispatches, 1);
+        assert_eq!(s.presents, 1);
+
+        let mut cfg = wasmtime::Config::new();
+        cfg.wasm_threads(true);
+        cfg.shared_memory(true);
+        let engine = wasmtime::Engine::new(&cfg).unwrap();
+        let mem = wasmtime::SharedMemory::new(&engine, wasmtime::MemoryType::shared(1, 1)).unwrap();
+
+        let frame0 = display.capture_frame(&mem).expect("captured frame t=0");
+        assert_eq!(frame0.meta.width, 64);
+        assert_eq!(frame0.meta.height, 64);
+        assert_eq!(frame0.pixels.len(), 64 * 64 * 4);
+        // Verify alpha=255 and non-uniform GPU-computed pixel values across the frame.
+        assert_eq!(frame0.pixels[3], 255);
+        assert_ne!(&frame0.pixels[0..4], &frame0.pixels[32 * 4..32 * 4 + 4]);
+
+        demo.render_frame(1.5).expect("render frame t=1.5");
+        let frame1 = display.capture_frame(&mem).expect("captured frame t=1.5");
+        assert_ne!(
+            frame0.pixels, frame1.pixels,
+            "animated compute frames at t=0 and t=1.5 must differ"
+        );
     }
 }
