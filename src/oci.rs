@@ -2,8 +2,8 @@
 //!
 //! Pulls public OCI/Docker images (Docker Hub, GHCR, Quay, Harbor) over HTTPS in pure Rust,
 //! selects the `linux/arm64` (or requested architecture) manifest from multi-arch indexes,
-//! unpacks gzip/plain tar layers with OCI whiteout handling into a local cache directory, and
-//! returns the cached rootfs path ready to be mounted `:cow` at `/mnt/oci`.
+//! caches verified blobs and unpacks gzip/plain tar layers with OCI whiteout handling into a
+//! private root filesystem ready to be mounted `:cow` at `/mnt/oci`.
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
@@ -18,7 +18,9 @@ use wasmtime::error::Context;
 use wasmtime::{Result, bail, format_err};
 
 pub(crate) mod metadata;
+pub(crate) mod mounts;
 mod registry;
+pub(crate) mod runtime;
 use metadata::{ImageMetadata, LINK_MODE};
 use registry::{MAX_JSON, Registry, copy_verified, descriptor, descriptor_json, read_json};
 
@@ -42,6 +44,8 @@ pub struct OciImageConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub working_dir: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,19 +69,29 @@ pub fn parse_image_ref(raw: &str) -> Result<ImageRef> {
         bail!("empty OCI image reference");
     }
 
-    // Split digest or tag
-    let (name_part, reference) = if let Some((n, d)) = raw.split_once('@') {
-        (n, d.to_string())
-    } else if let Some(colon) = raw.rfind(':') {
-        let after = &raw[colon + 1..];
-        if !after.contains('/') {
-            (&raw[..colon], after.to_string())
-        } else {
-            (raw, "latest".to_string())
-        }
-    } else {
-        (raw, "latest".to_string())
+    // A reference may include both a tag and a digest. The digest selects the
+    // manifest; the tag is still parsed and validated as part of the name.
+    let (tagged_name, digest) = raw
+        .split_once('@')
+        .map_or((raw, None), |(name, digest)| (name, Some(digest)));
+    let (name_part, tag) = match tagged_name.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => (name, Some(tag)),
+        _ => (tagged_name, None),
     };
+    if let Some(tag) = tag
+        && (tag.is_empty()
+            || tag.len() > 128
+            || tag.starts_with(['-', '.'])
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    {
+        bail!("invalid OCI image tag");
+    }
+    if let Some(digest) = digest {
+        registry::sha256(digest)?;
+    }
+    let reference = digest.or(tag).unwrap_or("latest").to_string();
 
     let (registry, repository) = match name_part.split_once('/') {
         Some((first, rest))
@@ -114,18 +128,6 @@ pub fn parse_image_ref(raw: &str) -> Result<ImageRef> {
     {
         bail!("invalid OCI repository");
     }
-    if raw.contains('@') {
-        registry::sha256(&reference)?;
-    } else if reference.is_empty()
-        || reference.len() > 128
-        || reference.starts_with(['-', '.'])
-        || !reference
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        bail!("invalid OCI image tag");
-    }
-
     Ok(ImageRef {
         registry,
         repository,
@@ -446,14 +448,15 @@ fn unpack_entry<R: Read>(
     Ok(())
 }
 
-/// Fetch (or load from cache) an OCI/Docker image rootfs for the given architecture (`"arm64"`).
 #[derive(Serialize, Deserialize)]
 struct ImageRecipe {
+    // Required so recipes written before platform validation are refreshed.
+    platform: String,
     config: OciImageConfig,
     layers: Vec<serde_json::Value>,
 }
 
-fn read_recipe(dir: &Dir, name: &str, key: &ring::hmac::Key) -> Option<ImageRecipe> {
+fn read_recipe(dir: &Dir, name: &str, key: &ring::hmac::Key, arch: &str) -> Option<ImageRecipe> {
     let mut file = cache_file(dir, name).ok()?;
     let mut tag = [0; 32];
     file.read_exact(&mut tag).ok()?;
@@ -463,7 +466,44 @@ fn read_recipe(dir: &Dir, name: &str, key: &ring::hmac::Key) -> Option<ImageReci
         return None;
     }
     ring::hmac::verify(key, &bytes, &tag).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let recipe: ImageRecipe = serde_json::from_slice(&bytes).ok()?;
+    (recipe.platform == format!("linux/{arch}")).then_some(recipe)
+}
+
+fn parse_image_config(value: &serde_json::Value, arch: &str) -> Result<OciImageConfig> {
+    let os = value
+        .get("os")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format_err!("OCI image config missing operating system"))?;
+    let architecture = value
+        .get("architecture")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format_err!("OCI image config missing architecture"))?;
+    if os != "linux" || architecture != arch {
+        bail!("OCI image platform {os}/{architecture} does not match linux/{arch}");
+    }
+
+    let mut config = OciImageConfig::default();
+    if let Some(c) = value.get("config") {
+        if let Some(envs) = c.get("Env").and_then(|v| v.as_array()) {
+            for e in envs.iter().filter_map(|v| v.as_str()) {
+                if let Some((k, v)) = e.split_once('=') {
+                    config.env.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+        if let Some(wd) = c.get("WorkingDir").and_then(|v| v.as_str())
+            && !wd.is_empty()
+        {
+            config.working_dir = Some(wd.to_string());
+        }
+        if let Some(user) = c.get("User").and_then(|v| v.as_str())
+            && !user.is_empty()
+        {
+            config.user = Some(user.to_string());
+        }
+    }
+    Ok(config)
 }
 
 fn cache_file(dir: &Dir, name: &str) -> io::Result<File> {
@@ -513,7 +553,7 @@ fn fetch_recipe(
                         .and_then(|v| v.as_str())
                         == Some(arch)
             })
-            .ok_or_else(|| format_err!("OCI index for {image_ref} has no manifests"))?;
+            .ok_or_else(|| format_err!("OCI index for {image_ref} has no linux/{arch} manifest"))?;
         manifest = descriptor_json(
             registry,
             &format!("{base}/manifests"),
@@ -522,36 +562,27 @@ fn fetch_recipe(
         )?;
     }
 
-    // 2. Fetch optional image config blob (env, workdir)
-    let mut img_cfg = OciImageConfig::default();
-    if let Some(config) = manifest.get("config") {
-        let val = descriptor_json(registry, &format!("{base}/blobs"), config, None)?;
-        if let Some(c) = val.get("config") {
-            if let Some(envs) = c.get("Env").and_then(|v| v.as_array()) {
-                for e in envs.iter().filter_map(|v| v.as_str()) {
-                    if let Some((k, v)) = e.split_once('=') {
-                        img_cfg.env.insert(k.to_string(), v.to_string());
-                    }
-                }
-            }
-            if let Some(wd) = c.get("WorkingDir").and_then(|v| v.as_str())
-                && !wd.is_empty()
-            {
-                img_cfg.working_dir = Some(wd.to_string());
-            }
-        }
-    }
+    // 2. Verify the config platform even for a direct, single-platform manifest.
+    // An index descriptor alone does not establish the platform of its image.
+    let config = manifest
+        .get("config")
+        .ok_or_else(|| format_err!("OCI manifest missing image config"))?;
+    let value = descriptor_json(registry, &format!("{base}/blobs"), config, None)?;
+    let img_cfg = parse_image_config(&value, arch)
+        .with_context(|| format!("validate OCI config for {image_ref}"))?;
 
     let layers = manifest
         .get_mut("layers")
         .and_then(|v| v.as_array_mut())
         .ok_or_else(|| format_err!("OCI manifest missing layers"))?;
     Ok(ImageRecipe {
+        platform: format!("linux/{arch}"),
         config: img_cfg,
         layers: std::mem::take(layers),
     })
 }
 
+/// Fetch (or load from cache) an OCI/Docker image for the requested Linux architecture.
 /// Each mount owns a fresh private extraction of verified blobs.
 pub fn fetch_oci_rootfs(
     image_ref: &str,
@@ -581,7 +612,7 @@ pub fn fetch_oci_rootfs(
     let base = format!("https://{}/v2/{}", parsed.registry, parsed.repository);
     let cached = signing_key
         .as_ref()
-        .and_then(|key| read_recipe(&dir, &recipe_name, key));
+        .and_then(|key| read_recipe(&dir, &recipe_name, key, arch));
     let mut from_cache = cached.is_some();
     let recipe = match cached {
         Some(recipe) => recipe,
@@ -701,6 +732,7 @@ mod tests {
         let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"test image one");
         let other = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"test image two");
         let recipe = ImageRecipe {
+            platform: "linux/arm64".to_string(),
             config: OciImageConfig::default(),
             layers: Vec::new(),
         };
@@ -708,11 +740,30 @@ mod tests {
         let mut signed = ring::hmac::sign(&key, &bytes).as_ref().to_vec();
         signed.extend(bytes);
         dir.write("manifest", &signed)?;
-        assert!(read_recipe(&dir, "manifest", &key).is_some());
-        assert!(read_recipe(&dir, "manifest", &other).is_none());
+        assert!(read_recipe(&dir, "manifest", &key, "arm64").is_some());
+        assert!(read_recipe(&dir, "manifest", &key, "amd64").is_none());
+        assert!(read_recipe(&dir, "manifest", &other, "arm64").is_none());
         signed.push(b' ');
         dir.write("manifest", signed)?;
-        assert!(read_recipe(&dir, "manifest", &key).is_none());
+        assert!(read_recipe(&dir, "manifest", &key, "arm64").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn cached_recipe_without_a_verified_platform_requires_refresh() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = Dir::open_ambient_dir(temp.path(), cap_tempfile::ambient_authority())?;
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"old image recipe");
+        // Earlier importers cached a recipe without checking a direct manifest's
+        // platform. A valid signature on that old format is not sufficient.
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "config": {"env": {}, "working_dir": null},
+            "layers": []
+        }))?;
+        let mut signed = ring::hmac::sign(&key, &bytes).as_ref().to_vec();
+        signed.extend(bytes);
+        dir.write("manifest", signed)?;
+        assert!(read_recipe(&dir, "manifest", &key, "arm64").is_none());
         Ok(())
     }
 
@@ -809,6 +860,107 @@ mod tests {
         assert_eq!(c.registry, "ghcr.io");
         assert_eq!(c.repository, "njannasch/app");
         assert_eq!(c.reference, "v1.2");
+    }
+
+    #[test]
+    fn digest_pins_take_precedence_over_tags() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        for (reference, registry, repository) in [
+            (
+                format!("alpine:3.21@{digest}"),
+                "registry-1.docker.io",
+                "library/alpine",
+            ),
+            (
+                format!("docker.io/alpine@{digest}"),
+                "registry-1.docker.io",
+                "library/alpine",
+            ),
+            (
+                format!("registry.example:5000/org/app:v1@{digest}"),
+                "registry.example:5000",
+                "org/app",
+            ),
+            (
+                format!("registry.example:5000/org/app@{digest}"),
+                "registry.example:5000",
+                "org/app",
+            ),
+        ] {
+            let parsed = parse_image_ref(&reference).unwrap();
+            assert_eq!(parsed.registry, registry);
+            assert_eq!(parsed.repository, repository);
+            assert_eq!(parsed.reference, digest);
+        }
+        for reference in [
+            format!("alpine:@{digest}"),
+            format!("alpine:-invalid@{digest}"),
+            "alpine:3.21@sha256:invalid".to_string(),
+        ] {
+            assert!(parse_image_ref(&reference).is_err(), "{reference}");
+        }
+    }
+
+    #[test]
+    fn image_config_checks_the_platform_and_retains_execution_defaults() -> Result<()> {
+        let config = parse_image_config(
+            &serde_json::json!({
+                "os": "linux",
+                "architecture": "arm64",
+                "config": {
+                    "Env": ["PATH=/app/bin:/usr/bin", "VALUE=a=b", "VALUE=last"],
+                    "WorkingDir": "/app",
+                    "User": "1000:1000"
+                }
+            }),
+            "arm64",
+        )?;
+        assert_eq!(
+            config.env.get("PATH").map(String::as_str),
+            Some("/app/bin:/usr/bin")
+        );
+        assert_eq!(config.env.get("VALUE").map(String::as_str), Some("last"));
+        assert_eq!(config.working_dir.as_deref(), Some("/app"));
+        assert_eq!(config.user.as_deref(), Some("1000:1000"));
+
+        let config = parse_image_config(
+            &serde_json::json!({"os": "linux", "architecture": "arm64"}),
+            "arm64",
+        )?;
+        assert!(config.env.is_empty());
+        assert!(config.working_dir.is_none());
+        assert!(config.user.is_none());
+
+        let config = parse_image_config(
+            &serde_json::json!({
+                "os": "linux",
+                "architecture": "arm64",
+                "config": {"User": ""}
+            }),
+            "arm64",
+        )?;
+        assert!(config.user.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn image_config_rejects_wrong_or_missing_platform_before_unpacking() {
+        for (os, arch) in [("linux", "amd64"), ("windows", "arm64")] {
+            let error = parse_image_config(
+                &serde_json::json!({"os": os, "architecture": arch}),
+                "arm64",
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(&format!("{os}/{arch}")));
+            assert!(error.to_string().contains("does not match linux/arm64"));
+        }
+        for config in [
+            serde_json::json!({"os": "linux"}),
+            serde_json::json!({"architecture": "arm64"}),
+            serde_json::json!({"os": "linux", "architecture": null}),
+        ] {
+            assert!(parse_image_config(&config, "arm64").is_err());
+        }
     }
 
     #[test]

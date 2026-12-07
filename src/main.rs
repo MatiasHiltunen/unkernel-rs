@@ -39,7 +39,7 @@ struct CommonVmArgs {
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(unkernel_rs::host::MAX_VCPUS)))]
     cpus: u32,
 
-    /// Distro image name to boot (e.g. "alpine", "debian", or "none")
+    /// Base distro to boot (alpine, debian, freebsd, or none); --image requires Linux
     #[arg(long, default_value = "alpine")]
     distro: String,
 
@@ -47,7 +47,10 @@ struct CommonVmArgs {
     #[arg(long)]
     distro_file: Option<PathBuf>,
 
-    /// Pull & run an OCI/Docker image (e.g. alpine:3.21, python:3.13-alpine) over HTTPS without Docker
+    /// OCI/Docker linux/arm64 rootfs for guest commands (e.g. alpine:3.21); fetch also caches it
+    ///
+    /// Commands run inside the image. Its Entrypoint/Cmd are not started automatically.
+    /// The base Linux distro still provides the kernel, services, and serial console.
     #[arg(long)]
     image: Option<String>,
 
@@ -325,7 +328,7 @@ impl CommonVmArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Download and verify the kernel and distro image, then export compiled code
+    /// Download and verify the kernel, base distro, and optional --image, then export compiled code
     Fetch {
         #[command(flatten)]
         vm: CommonVmArgs,
@@ -343,7 +346,7 @@ enum Commands {
         #[command(flatten)]
         vm: CommonVmArgs,
 
-        /// Guest user name or UID (default: "user"; use "root" for isolated fake-root)
+        /// Guest user (default: "user" without --image; OCI images currently require root/0)
         #[arg(short = 'u', long)]
         user: Option<String>,
 
@@ -385,7 +388,7 @@ enum Commands {
         #[command(flatten)]
         vm: CommonVmArgs,
 
-        /// Guest user name or UID (default: "user")
+        /// Guest user (default: "user" without --image; OCI images currently require root/0)
         #[arg(short = 'u', long)]
         user: Option<String>,
 
@@ -418,7 +421,7 @@ enum Commands {
         #[arg(long)]
         setup: Option<String>,
 
-        /// Guest user to run the MCP server as
+        /// Guest user to run the MCP server as (OCI images currently require root/0)
         #[arg(short = 'u', long)]
         user: Option<String>,
 
@@ -764,6 +767,19 @@ fn cmd_ui(
 }
 
 fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
+    if args.image.is_some() && args.distro == "freebsd" {
+        bail!("--image requires a Linux base distro; it cannot be used with --distro freebsd");
+    }
+    let cache_root = args.cache_dir.clone().unwrap_or_else(default_cache_dir);
+    let image_status = args
+        .image
+        .as_deref()
+        .map(|image| {
+            unkernel_rs::oci::fetch_oci_rootfs(image, "arm64", &cache_root, args.offline)
+                .map(|rootfs| rootfs.from_cache)
+        })
+        .transpose()?;
+
     let mut wt_cfg = Config::new();
     wt_cfg.wasm_threads(true);
     wt_cfg.shared_memory(true);
@@ -771,7 +787,6 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
     wt_cfg.epoch_interruption(true);
     let engine = Engine::new(&wt_cfg)?;
 
-    let cache_root = args.cache_dir.clone().unwrap_or_else(default_cache_dir);
     let distro = if args.distro == "none" {
         None
     } else {
@@ -810,6 +825,17 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
             .unwrap_or_else(|| "none".into()),
         art.initrd.len() / 1024
     );
+    if let Some(from_cache) = image_status {
+        println!(
+            "  image:     {} (linux/arm64; {})",
+            args.image.as_deref().unwrap_or_default(),
+            if from_cache {
+                "verified cached layers"
+            } else {
+                "verified and fetched layers"
+            }
+        );
+    }
     Ok(0)
 }
 

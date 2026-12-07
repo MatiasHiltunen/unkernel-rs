@@ -25,7 +25,7 @@ cargo add unkernel-rs
 ## Why `unkernel-rs`?
 
 - **Draft-mode workspaces (`:cow`):** Mount host folders in an in-memory Copy-on-Write overlay — review diffs, commit the good edits, or discard everything.
-- **Run Docker Hub & OCI images without Docker (`--image`):** Pull and run any `linux/arm64` image (`alpine:3.21`, `ubuntu:24.04`, `python:3.13-alpine`, `node:22-alpine`) over HTTPS with zero Docker daemon — plus native `--distro alpine`, `debian`, and `freebsd`.
+- **Use Docker Hub & OCI images without Docker (`--image`):** Pull a `linux/arm64` command rootfs (`alpine:3.21`, `ubuntu:24.04`, `python:3.13-alpine`, `node:22-alpine`) over HTTPS with zero Docker daemon — plus native `--distro alpine`, `debian`, and `freebsd`. OCI imports support gzip and uncompressed tar layers; commands currently run as root.
 - **Live-RAM checkpoints (`ram_snapshot`) & `< 1 ms` warm pools (`VmPool`):** Save a running VM's memory & `/tmp` state to a ~5 MB file and resume in ~40 ms, or keep pre-warmed branches ready for `< 1 ms` acquire.
 - **Parallel Linux workloads** can use 1–16 vCPUs. The default is one. Set `--cpus 4` in the CLI, `Vm(cpus=4)` in Python, or `VmConfig { cpus: 4, ..Default::default() }` in Rust. Live-RAM checkpoints restore the saved CPU count.
 - **Sandbox untrusted MCP servers (`wrap-mcp`):** Lock third-party `npx` / `uvx` stdio MCP servers inside an air-gapped or domain-allowlisted micro-VM.
@@ -94,7 +94,7 @@ fn main() -> wasmtime::Result<()> {
 ### CLI & MCP (`unkernel-rs`)
 
 ```bash
-# Run any Docker/OCI image without Docker
+# Run a command in a Docker/OCI image without Docker
 unkernel-rs exec --image alpine:3.21 -- cat /etc/os-release
 
 # Trap outbound HTTP/HTTPS locally (200 OK, zero egress, full decrypted payload audit)
@@ -190,7 +190,11 @@ Upstream `unkernel` relies on V8/Node's experimental WebAssembly JSPI (`WebAssem
 # Download & SHA-256 verify pinned unkernel.wasm + alpine.erofs and build .cwasm cache
 unkernel-rs fetch
 
-# List downloaded distro images and their paths, including in offline sessions
+# Fetch an OCI image and its base Linux runtime for later offline use
+unkernel-rs fetch --image alpine:3.21
+unkernel-rs exec --offline --image alpine:3.21 -- cat /etc/os-release
+
+# List downloaded base distro disk images and their paths (does not list OCI layers)
 unkernel-rs images
 
 # Boot four vCPUs and check the number available to guest programs
@@ -216,7 +220,7 @@ unkernel-rs exec --sandbox --net --allow-host alpinelinux.org \
   --disk ./state.ext4 -u root -- apk add --no-cache jq
 unkernel-rs exec --sandbox --offline --disk ./state.ext4 --disk-snapshot -- jq --version
 
-# Boot Debian 13, FreeBSD 16, or any Docker Hub / OCI image (--image)
+# Boot Debian 13 or FreeBSD 16, or use an OCI command rootfs (--image)
 unkernel-rs exec --distro debian --mem 384 -- uname -a
 unkernel-rs exec --distro freebsd --tcp-console 127.0.0.1:2323 -- true
 unkernel-rs exec --image alpine:3.21 -- cat /etc/os-release
@@ -232,7 +236,11 @@ The CLI and Python share a per-user cache. Set `UNKERNEL_RS_CACHE_DIR` to change
 
 Compiled kernels are authenticated with a per-user key held outside the artifact cache. If the key is unavailable or a cache entry fails verification, the host compiles from Wasm. Single-CPU and multi-CPU kernels have separate entries. Use `--no-disk-cache` or `Vm(no_disk_cache=True)` for in-process reuse only.
 
-OCI pulls verify the size and SHA-256 of each referenced manifest, config, and layer before use. A pull can contain up to 128 layers, 512 MiB per compressed layer, 2 GiB of compressed layers in total, and 4 GiB of decoded tar data. Run each `--image` once online after upgrading to populate the verified cache for `--offline`. Each boot verifies the cached layer contents and unpacks them into a private root filesystem. Windows imports also retain Linux symlinks and permissions.
+`--image` selects a `linux/arm64` OCI root filesystem for commands run by `exec`, `shell`, `serve`, `mcp`, `wrap-mcp`, and the UI command runner. The selected Linux `--distro` (Alpine by default) still boots the VM and provides its kernel services and serial console; `--image` cannot be combined with `--distro freebsd`. The UI display and serial console belong to this base VM. Commands supplied explicitly by the CLI or API run inside the image; image `Entrypoint` and `Cmd` are not started automatically. `shell --image` opens `sh` inside the image, so that image must include a shell. Image environment variables and `WorkingDir` supply command defaults; explicit environment and working-directory options override them. Host mounts keep their configured guest paths inside the image, including `:cow` workspace operations.
+
+OCI commands currently run as root inside the disposable VM. An explicit command user overrides the image's `User`; if neither is set, the default is root. A non-root user is rejected instead of silently running as root. To use an image that declares a non-root `User`, explicitly pass `--user root` or set the API command's `user` to `"root"`.
+
+OCI pulls verify the size and SHA-256 of each referenced manifest, config, and layer before use, and check the image config's Linux architecture even for a single-platform manifest. A pull can contain up to 128 layers, 512 MiB per compressed layer, 2 GiB of compressed layers in total, and 4 GiB of decoded tar data. Use `fetch --image IMAGE` online after upgrading to populate the verified OCI cache and the base runtime before running with `--offline`; older cached recipes need one online refresh to record their verified platform. The same `--cache-dir` and `UNKERNEL_RS_CACHE_DIR` settings apply to both. `images` lists base distro disk images; OCI manifests and layers use a separate cache format. Each boot verifies the cached layer contents and unpacks them into a private root filesystem. Image writes are disposable unless retained in a `VmSnapshot` (`.uksnap`); RAM-only snapshots (`.ukram`) do not capture image filesystem writes. `--disk` stores the base distro's overlay and does not persist the OCI root filesystem. Windows imports also retain Linux symlinks and permissions.
 
 With `--allow-host`, outbound connections require a current DNS answer and a matching TLS server name or HTTP/1.x `Host` header. Plain HTTP supports origin-form requests and fixed-length bodies. Protocol upgrades and chunked request bodies are rejected under this policy.
 

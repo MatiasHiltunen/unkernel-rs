@@ -11,7 +11,8 @@ use crate::fs9p::{P9_VSOCK_PORT, P9Server, WorkspaceDiff, WorkspaceSnapshot};
 use crate::input::InputHost;
 use crate::jit::{JitStats, SharedJitState, TaskJitState};
 use crate::kwtty::{
-    ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_stdio_pipes,
+    ExecOptions, ExecResult, exec_subprocess, run_interactive_pty, run_interactive_pty_with_env,
+    run_stdio_pipes,
 };
 use crate::monitor::{ApprovalDecision, ApprovalRequest, Monitor, MonitorConfig, PauseController};
 use crate::net::{
@@ -173,7 +174,9 @@ pub struct VmConfig {
     pub distro_file: Option<PathBuf>,
     /// Optional OCI/Docker image reference (e.g. `"alpine:3.21"`, `"python:3.13-alpine"`).
     /// Pulled over HTTPS without Docker, cached locally, mounted `:cow` at `/mnt/oci`, and
-    /// used as the chroot rootfs for `vm.exec()`.
+    /// used as the command rootfs for captured, interactive PTY, and streaming stdio sessions.
+    /// Commands inherit image environment/working-directory defaults; explicit options win.
+    /// OCI commands currently require root; unsupported users fail instead of being elevated.
     pub image: Option<String>,
     pub bundle_file: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
@@ -3438,6 +3441,14 @@ impl Vm {
                 cfg.memory_mib
             );
         }
+        if cfg.image.is_some() {
+            if cfg.distro.as_deref() == Some("freebsd") {
+                bail!("--image requires a Linux base distro, not freebsd");
+            }
+            for mount in &cfg.mounts {
+                crate::oci::mounts::validate_mount_path(&mount.guest_path)?;
+            }
+        }
         let forwards = bind_port_forwards(&cfg.net.port_forwards)?;
 
         // Keep the effective runtime policy and clear transient snapshot payloads.
@@ -3453,30 +3464,17 @@ impl Vm {
         let mut oci_staging = None;
         if let Some(image_ref) = &cfg.image {
             let oci = crate::oci::fetch_oci_rootfs(image_ref, "arm64", &cache_root, cfg.offline)?;
-            let existing = cfg
-                .mounts
-                .iter()
-                .position(|m| m.guest_path.trim_end_matches('/') == "/mnt/oci");
             if let Some(metadata) = oci.metadata() {
-                let index = existing.unwrap_or(cfg.mounts.len());
-                if existing.is_none()
-                    || (cfg.mounts[index].copy_on_write
-                        && std::fs::canonicalize(&cfg.mounts[index].host_path)?
-                            == std::fs::canonicalize(&oci.rootfs_dir)?)
-                {
-                    image_mount = Some((index, metadata));
-                }
+                image_mount = Some((cfg.mounts.len(), metadata));
             }
             oci_staging = Some(oci.staging);
             oci_config = Some(oci.config);
-            if existing.is_none() {
-                cfg.mounts.push(MountSpec {
-                    host_path: oci.rootfs_dir,
-                    guest_path: "/mnt/oci".to_string(),
-                    read_only: false,
-                    copy_on_write: true,
-                });
-            }
+            cfg.mounts.push(MountSpec {
+                host_path: oci.rootfs_dir,
+                guest_path: crate::oci::runtime::ROOT.to_string(),
+                read_only: false,
+                copy_on_write: true,
+            });
         }
         let (artifacts, module_load_ms) = load_cached_artifacts(&engine, &cfg, &cache_root)?;
 
@@ -3974,19 +3972,19 @@ impl Vm {
         }
 
         if oci_config.is_some() {
-            let mut prep_oci = ExecOptions::shell(
-                "mkdir -p /mnt/oci/proc /mnt/oci/dev /mnt/oci/sys /mnt/oci/etc/ssl/certs && \
-                 mount -t proc proc /mnt/oci/proc 2>/dev/null || true; \
-                 mount --bind /dev /mnt/oci/dev 2>/dev/null || true; \
-                 mount --bind /sys /mnt/oci/sys 2>/dev/null || true; \
-                 cp /etc/resolv.conf /mnt/oci/etc/resolv.conf 2>/dev/null || true; \
-                 if [ -f /etc/ssl/certs/ca-certificates.crt ]; then \
-                   cat /etc/ssl/certs/ca-certificates.crt >> /mnt/oci/etc/ssl/certs/ca-certificates.crt 2>/dev/null || true; \
-                 fi",
-            );
-            prep_oci.user = Some("root".to_string());
-            prep_oci.timeout_ms = Some(15_000);
-            let _ = exec_subprocess(&vsock, &prep_oci);
+            let setup = (|| -> Result<()> {
+                crate::oci::runtime::prepare_guest(&vsock)?;
+                for mount in &cfg.mounts {
+                    if mount.guest_path != crate::oci::runtime::ROOT {
+                        crate::oci::mounts::bind_mount(&vsock, &mount.guest_path)?;
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = setup {
+                state.stop_workers(1);
+                return Err(error);
+            }
         }
 
         // Auto-calibrate Level-3 VMI task_struct offsets directly from SharedMemory once boot +
@@ -4027,18 +4025,7 @@ impl Vm {
             bail!("VM has already exited");
         }
         let res = if let Some(oci) = &self.oci_config {
-            let mut wrapped = opts.clone();
-            let mut chroot_args = vec!["/mnt/oci".to_string(), opts.program.clone()];
-            chroot_args.extend(opts.args.iter().cloned());
-            wrapped.program = "chroot".to_string();
-            wrapped.args = chroot_args;
-            wrapped.user = Some("root".to_string());
-            for (k, v) in &oci.env {
-                wrapped.env.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            if wrapped.cwd.is_none() {
-                wrapped.cwd = oci.working_dir.clone();
-            }
+            let wrapped = crate::oci::runtime::prepare_exec(oci, opts)?;
             exec_subprocess(&self.vsock, &wrapped)
         } else {
             exec_subprocess(&self.vsock, opts)
@@ -4056,12 +4043,22 @@ impl Vm {
         guest_path: &str,
         read_only: bool,
     ) -> Result<()> {
+        if self.oci_config.is_some() {
+            crate::oci::mounts::validate_mount_path(guest_path)?;
+        }
         self.p9
-            .mount_in_guest(&self.vsock, host_path, guest_path, read_only, 15_000)
+            .mount_in_guest(&self.vsock, host_path, guest_path, read_only, 15_000)?;
+        if self.oci_config.is_some() {
+            crate::oci::mounts::bind_mount(&self.vsock, guest_path)?;
+        }
+        Ok(())
     }
 
     /// Dynamically mount an additional host directory in copy-on-write (`:cow`) staging mode.
     pub fn mount_cow(&self, host_path: &std::path::Path, guest_path: &str) -> Result<()> {
+        if self.oci_config.is_some() {
+            crate::oci::mounts::validate_mount_path(guest_path)?;
+        }
         self.p9.mount_in_guest_ext(
             &self.vsock,
             host_path,
@@ -4070,7 +4067,11 @@ impl Vm {
             true,
             None,
             15_000,
-        )
+        )?;
+        if self.oci_config.is_some() {
+            crate::oci::mounts::bind_mount(&self.vsock, guest_path)?;
+        }
+        Ok(())
     }
 
     /// Capture a full live-RAM kernel checkpoint via `unkernel`'s cooperative `wasm_snapshot_point`
@@ -4249,8 +4250,7 @@ impl Vm {
                 let mut opts = ExecOptions::new("sync", Vec::<String>::new());
                 opts.user = Some("root".to_string());
                 opts.timeout_ms = Some(5_000);
-                let result = self
-                    .exec(&opts)
+                let result = exec_subprocess(&self.vsock, &opts)
                     .context("flush guest disk before snapshot")?;
                 if result.exit_code != Some(0) || result.signal.is_some() {
                     bail!(
@@ -4363,13 +4363,35 @@ impl Vm {
         program: Option<&str>,
         args: &[String],
     ) -> Result<i32> {
-        run_interactive_pty(&self.vsock, cols, rows, user, cwd, program, args)
+        if let Some(image) = &self.oci_config {
+            let mut opts = ExecOptions::new(program.unwrap_or("/bin/sh"), args.iter().cloned());
+            opts.user = user.map(str::to_string);
+            opts.cwd = cwd.map(str::to_string);
+            let wrapped = crate::oci::runtime::prepare_exec(image, &opts)?;
+            run_interactive_pty_with_env(
+                &self.vsock,
+                cols,
+                rows,
+                wrapped.user.as_deref(),
+                wrapped.cwd.as_deref(),
+                Some(&wrapped.program),
+                &wrapped.args,
+                &wrapped.env,
+            )
+        } else {
+            run_interactive_pty(&self.vsock, cols, rows, user, cwd, program, args)
+        }
     }
 
     /// Run a guest command with raw non-PTY bidirectional stdio pipes bridged directly to host
     /// stdin/stdout/stderr (ideal for sandboxing stdio JSON-RPC MCP servers via `wrap-mcp`).
     pub fn run_stdio_pipes(&self, opts: &ExecOptions) -> Result<i32> {
-        run_stdio_pipes(&self.vsock, opts)
+        if let Some(image) = &self.oci_config {
+            let wrapped = crate::oci::runtime::prepare_exec(image, opts)?;
+            run_stdio_pipes(&self.vsock, &wrapped)
+        } else {
+            run_stdio_pipes(&self.vsock, opts)
+        }
     }
 
     pub fn jit_stats(&self) -> JitStats {
