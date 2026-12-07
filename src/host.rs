@@ -1885,9 +1885,9 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
             }
             // A fresh instance runs the Wasm data-segment initializer. CPU 0
             // reserves this word at boot and wasm-ld sets it to 2 on completion.
-            if !vm
+            if vm
                 .atomic_word(data.init_flag_val as usize)
-                .is_some_and(|word| word.load(Ordering::Acquire) == 2u32.to_le())
+                .is_none_or(|word| word.load(Ordering::Acquire) != 2u32.to_le())
             {
                 bail!("cannot start vCPU {id}: shared kernel data is not initialized");
             }
