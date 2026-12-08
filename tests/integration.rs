@@ -2240,12 +2240,123 @@ fn oci_image_import_runs_alpine_without_docker() {
     cfg.offline = false;
     cfg.image = Some("alpine:3.21".to_string());
 
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("input.txt"), b"mounted input\n").unwrap();
+    cfg.mounts.push(MountSpec {
+        host_path: workspace.path().to_owned(),
+        guest_path: "/workspace".to_string(),
+        read_only: false,
+        copy_on_write: true,
+    });
+
     let vm = Vm::boot(cfg.clone()).expect("boot VM with zero-daemon OCI image alpine:3.21");
     let res = vm
         .exec(&ExecOptions::shell(
             "test -L /bin/sh && test -x /bin/busybox && ! test -x /etc/passwd && cat /etc/os-release",
         ))
         .expect("exec inside OCI chroot");
+
+    // The working directory and PATH must be interpreted inside the image,
+    // after the absolute base helper has entered the chroot.
+    let mut command = ExecOptions::new(
+        "/bin/sh",
+        [
+            "-c",
+            "printf '%s\\n' \"$PWD\" \"$MARKER\" \"$1\"; /bin/cat input.txt; echo staged > output.txt",
+            "oci-test",
+            "' literal $(echo wrong) ; spaces",
+        ],
+    );
+    command.cwd = Some("/workspace".into());
+    command.env.insert("PATH".into(), "/image-only-bin".into());
+    command
+        .env
+        .insert("MARKER".into(), "caller override".into());
+    let workspace_result = vm.exec(&command).unwrap();
+    assert_eq!(
+        workspace_result.exit_code,
+        Some(0),
+        "{}",
+        workspace_result.stderr_lossy()
+    );
+    assert_eq!(
+        workspace_result.stdout_lossy(),
+        "/workspace\ncaller override\n' literal $(echo wrong) ; spaces\nmounted input\n"
+    );
+    assert!(!workspace.path().join("output.txt").exists());
+    assert_eq!(
+        vm.read_workspace_file("/workspace", "output.txt").unwrap(),
+        Some(b"staged\n".to_vec())
+    );
+    command.cwd = Some("/does-not-exist".into());
+    assert_ne!(vm.exec(&command).unwrap().exit_code, Some(0));
+    command.user = Some("nobody".into());
+    assert!(
+        vm.exec(&command)
+            .unwrap_err()
+            .to_string()
+            .contains("only root")
+    );
+
+    // Applying a working directory must not depend on an image-provided shell.
+    let removed = vm
+        .exec(&ExecOptions::new("/bin/busybox", ["rm", "/bin/sh"]))
+        .unwrap();
+    assert_eq!(removed.exit_code, Some(0), "{}", removed.stderr_lossy());
+    let mut no_shell = ExecOptions::new("/bin/busybox", ["pwd"]);
+    no_shell.cwd = Some("/etc".into());
+    let result = vm.exec(&no_shell).unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
+    assert_eq!(result.stdout_lossy(), "/etc\n");
+    let restored = vm
+        .exec(&ExecOptions::new(
+            "/bin/busybox",
+            ["ln", "-s", "busybox", "/bin/sh"],
+        ))
+        .unwrap();
+    assert_eq!(restored.exit_code, Some(0), "{}", restored.stderr_lossy());
+
+    let dynamic = TempDir::new().unwrap();
+    std::fs::write(dynamic.path().join("dynamic.txt"), b"dynamic mount\n").unwrap();
+    vm.mount(dynamic.path(), "/dynamic read-only", true)
+        .unwrap();
+    let mounted = vm
+        .exec(&ExecOptions::shell(
+            "cat '/dynamic read-only/dynamic.txt'; ! echo write > '/dynamic read-only/denied.txt'",
+        ))
+        .unwrap();
+    assert_eq!(mounted.exit_code, Some(0), "{}", mounted.stderr_lossy());
+    assert_eq!(mounted.stdout_lossy(), "dynamic mount\n");
+    vm.mount_cow(dynamic.path(), "/dynamic-cow").unwrap();
+    let mounted = vm
+        .exec(&ExecOptions::shell(
+            "echo changed > /dynamic-cow/dynamic.txt",
+        ))
+        .unwrap();
+    assert_eq!(mounted.exit_code, Some(0), "{}", mounted.stderr_lossy());
+    assert_eq!(
+        vm.read_workspace_file("/dynamic-cow", "dynamic.txt")
+            .unwrap(),
+        Some(b"changed\n".to_vec())
+    );
+    assert_eq!(
+        std::fs::read(dynamic.path().join("dynamic.txt")).unwrap(),
+        b"dynamic mount\n"
+    );
+    let alias = vm
+        .exec(&ExecOptions::shell(
+            "mkdir -p /image-data && ln -s /image-data /image-alias",
+        ))
+        .unwrap();
+    assert_eq!(alias.exit_code, Some(0), "{}", alias.stderr_lossy());
+    vm.mount_cow(dynamic.path(), "/image-alias").unwrap();
+    let aliased = vm
+        .exec(&ExecOptions::shell(
+            "cat /image-alias/dynamic.txt /image-data/dynamic.txt",
+        ))
+        .unwrap();
+    assert_eq!(aliased.exit_code, Some(0), "{}", aliased.stderr_lossy());
+    assert_eq!(aliased.stdout_lossy(), "dynamic mount\ndynamic mount\n");
     vm.shutdown();
 
     assert_eq!(
@@ -2263,7 +2374,7 @@ fn oci_image_import_runs_alpine_without_docker() {
     let offline = Vm::boot(cfg.clone()).expect("boot cached OCI image offline");
     let result = offline
         .exec(&ExecOptions::shell(
-            "readlink /bin/sh && cat /etc/alpine-release && echo from-image > /tmp/oci-note",
+            "readlink /bin/sh && cat /etc/alpine-release && echo from-image > /tmp/oci-note && echo from-workspace > /workspace/snapshot-note",
         ))
         .unwrap();
     assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
@@ -2279,13 +2390,108 @@ fn oci_image_import_runs_alpine_without_docker() {
         .unwrap();
     let result = branch
         .exec(&ExecOptions::shell(
-            "test -L /bin/sh && cat /etc/alpine-release /tmp/oci-note",
+            "test -L /bin/sh && cat /etc/alpine-release /tmp/oci-note /workspace/snapshot-note",
         ))
         .unwrap();
     assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
     assert!(result.stdout_lossy().contains("3.21"));
     assert!(result.stdout_lossy().contains("from-image"));
+    assert!(result.stdout_lossy().contains("from-workspace"));
+    assert!(!workspace.path().join("snapshot-note").exists());
     branch.shutdown();
+
+    let mut minimal_cfg = cfg.clone();
+    minimal_cfg.distro = None;
+    minimal_cfg.mounts.clear();
+    let minimal =
+        Vm::boot(minimal_cfg).expect("OCI image on the built-in base without a distro disk");
+    let moved = minimal
+        .exec(&ExecOptions::new(
+            "/bin/busybox",
+            ["sh", "-c", "mkdir -p /app && mv /bin/busybox /app/busybox"],
+        ))
+        .unwrap();
+    assert_eq!(moved.exit_code, Some(0), "{}", moved.stderr_lossy());
+    let mut command = ExecOptions::new("/app/busybox", ["pwd"]);
+    command.cwd = Some("/app".into());
+    let result = minimal.exec(&command).unwrap();
+    assert_eq!(result.exit_code, Some(0), "{}", result.stderr_lossy());
+    assert_eq!(result.stdout_lossy(), "/app\n");
+    minimal.shutdown();
+
+    // Fetch verifies the same recipe/blobs that offline command sessions use.
+    let fetched = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .args(["fetch", "--offline", "--image", "alpine:3.21"])
+        .output()
+        .unwrap();
+    assert!(
+        fetched.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fetched.stderr)
+    );
+    assert!(String::from_utf8_lossy(&fetched.stdout).contains("alpine:3.21"));
+
+    let streamed = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .args([
+            "wrap-mcp",
+            "--offline",
+            "--image",
+            "alpine:3.21",
+            "--vm-timeout-ms",
+            "30000",
+            "--setup",
+            "echo prepared-in-image > /tmp/oci-setup",
+            "--cwd",
+            "/etc",
+            "--env",
+            "PATH=/image-only-bin",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '%s\\n' \"$PWD\"; /bin/cat alpine-release /tmp/oci-setup",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        streamed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&streamed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&streamed.stdout);
+    assert!(stdout.starts_with("/etc\n3.21."), "{stdout}");
+    assert!(stdout.contains("prepared-in-image"), "{stdout}");
+
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_unkernel-rs"))
+        .args([
+            "shell",
+            "--offline",
+            "--image",
+            "alpine:3.21",
+            "--vm-timeout-ms",
+            "30000",
+            "--cwd",
+            "/etc",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    shell
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"printf 'image-cwd=%s\\n' \"$PWD\"; cat alpine-release; exit\n")
+        .unwrap();
+    let shell = shell.wait_with_output().unwrap();
+    assert!(
+        shell.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shell.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&shell.stdout);
+    assert!(stdout.contains("image-cwd=/etc"), "{stdout}");
+    assert!(stdout.contains("3.21."), "{stdout}");
 }
 
 #[test]

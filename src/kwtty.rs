@@ -495,6 +495,29 @@ pub fn run_interactive_pty(
     program: Option<&str>,
     args: &[String],
 ) -> Result<i32> {
+    run_interactive_pty_with_env(
+        vsock,
+        cols,
+        rows,
+        user,
+        cwd,
+        program,
+        args,
+        &BTreeMap::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_interactive_pty_with_env(
+    vsock: &Arc<VsockHost>,
+    cols: u16,
+    rows: u16,
+    user: Option<&str>,
+    cwd: Option<&str>,
+    program: Option<&str>,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+) -> Result<i32> {
     use std::io::{Read, Write};
 
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -509,7 +532,7 @@ pub fn run_interactive_pty(
         args,
         cwd,
         user,
-        &BTreeMap::new(),
+        env,
     )?;
     let open_frame = encode_frame(FRAME_OPEN, 0, &open_payload)?;
     stream
