@@ -1,0 +1,3851 @@
+diff --git a/build-system.zig b/build-system.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..e310b2be943336bf94e5b0ac9e52fb0b74d7d071
+--- /dev/null
++++ b/build-system.zig
+@@ -0,0 +1,61 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel-rs contributors
++const std = @import("std");
++
++pub fn build(b: *std.Build) void {
++    const optimize = b.option(std.builtin.OptimizeMode, "optimize", "System runtime optimization (default ReleaseSafe)") orelse .ReleaseSafe;
++    const options = b.addOptions();
++    options.addOption(bool, "system", true);
++    options.addOption(bool, "a64_ref", true);
++    options.addOption(u32, "a64_fuzz", 0);
++    options.addOption(u64, "a64_fuzz_seed", 1);
++    options.addOption(bool, "stats", false);
++    // The existing JIT uses the EL0/Sv48 translation contract. Do not enable it
++    // for a system CPU until all generated accesses use the system MMU too.
++    options.addOption(bool, "jit", false);
++    options.addOption(u32, "jit_threshold", 1 << 17);
++    options.addOption(u32, "jit_grow", 0);
++    options.addOption(u32, "jit_chain_grow_shift", 0);
++    const opts = options.createModule();
++    const wasm = b.resolveTargetQuery(.{
++        .cpu_arch = .wasm64,
++        .os_tag = .freestanding,
++        .cpu_model = .{ .explicit = &std.Target.wasm.cpu.mvp },
++        .cpu_features_add = std.Target.wasm.featureSet(&.{ .bulk_memory, .sign_ext, .nontrapping_fptoint, .mutable_globals }),
++    });
++    const runtime = b.addExecutable(.{
++        .name = "unkernel-machine",
++        .root_module = module(b, "src/system_root.zig", wasm, optimize, opts),
++    });
++    runtime.entry = .disabled;
++    runtime.rdynamic = true;
++    runtime.import_memory = true;
++    runtime.export_memory = true;
++    runtime.initial_memory = 64 * 1024 * 1024;
++    runtime.max_memory = 16 * 1024 * 1024 * 1024;
++    runtime.stack_size = 2 * 1024 * 1024;
++    b.installArtifact(runtime);
++
++    const native = b.standardTargetOptions(.{});
++    const unit = b.addTest(.{
++        .name = "system-unit",
++        .root_module = module(b, "src/tests_system.zig", native, .ReleaseSafe, opts),
++        .filters = &.{"system "},
++    });
++    const run = b.addRunArtifact(unit);
++    const test_step = b.step("test", "Run ARM64 system CPU, MMU and device tests");
++    test_step.dependOn(&run.step);
++}
++
++fn module(b: *std.Build, path: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, options: *std.Build.Module) *std.Build.Module {
++    const header = b.addTranslateC(.{ .root_source_file = b.path("include/kw_emu.h"), .target = target, .optimize = optimize, .link_libc = false });
++    return b.createModule(.{
++        .root_source_file = b.path(path),
++        .target = target,
++        .optimize = optimize,
++        .single_threaded = true,
++        .stack_protector = false,
++        .strip = optimize != .Debug,
++        .imports = &.{ .{ .name = "kw_h", .module = header.createModule() }, .{ .name = "kwemu_options", .module = options } },
++    });
++}
+diff --git a/src/a64/branch.zig b/src/a64/branch.zig
+index 4313893e3829b9bd10196dc2466163f254a96520..db2be5c740ba1845e981fcfb6ac61474e2c11693 100644
+--- a/src/a64/branch.zig
++++ b/src/a64/branch.zig
+@@ -18,6 +18,10 @@ const c = @import("common.zig");
+ const core = @import("../cpu/core.zig");
+ 
+ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
++    const options = @import("kwemu_options");
++    if (@hasDecl(options, "system") and options.system) {
++        if (try @import("../system/cpu.zig").branchInstruction(s, inst)) |result| return result;
++    }
+     if (inst & 0x7c00_0000 == 0x1400_0000) return branchImm(s, inst);
+     if (inst & 0x7e00_0000 == 0x3400_0000) return cmpBranch(s, inst);
+     if (inst & 0x7e00_0000 == 0x3600_0000) return testBranch(s, inst);
+diff --git a/src/a64/common.zig b/src/a64/common.zig
+index f135fd0ed773ec6a6546fdc563e1be98d73d6bd2..900b2eb1f37c038f4ffc5042181d9e6b12864edd 100644
+--- a/src/a64/common.zig
++++ b/src/a64/common.zig
+@@ -411,7 +411,7 @@ pub fn load128(s: St, va: u64) Error!u128 {
+ }
+ /// 16 bytes at va, all or nothing.
+ pub fn store128(s: St, va: u64, v: u128) Error!void {
+-    try probeWrite(s, va, 16);
++    try probeWriteElements(s, va, 16, 8);
+     const h = lanes(u64, v);
+     try s.m.store(u64, va, h[0]);
+     try s.m.store(u64, va +% 8, h[1]);
+@@ -419,10 +419,17 @@ pub fn store128(s: St, va: u64, v: u128) Error!void {
+ /// Fault now, before anything is written, unless all of [va, va + len) is
+ /// writable (len in 1..4096).
+ pub fn probeWrite(s: St, va: u64, len: u64) Error!void {
++    if (kwemu.system_mode) return s.m.probeRange(va, len, .write);
+     try s.m.probe(va, .write);
+     const last = va +% (len - 1);
+     if (last >> 12 != va >> 12) try s.m.probe(last, .write);
+ }
++/// A composite store must preflight the same scalar widths it will write.
++/// The legacy process MMU keeps its original endpoint-only probe behavior.
++pub fn probeWriteElements(s: St, va: u64, len: u64, element_size: u8) Error!void {
++    if (kwemu.system_mode) return s.m.probeElements(va, len, element_size, .write);
++    return probeWrite(s, va, len);
++}
+ /// Whether va is a multiple of `size` (a power of two); if not, records an
+ /// alignment fault (the caller returns .trap).
+ pub inline fn checkAlign(s: St, va: u64, size: u64) bool {
+diff --git a/src/a64/ldst.zig b/src/a64/ldst.zig
+index e0b7f4f98872e745d23484338f741fee40d1bece..7d479567839db36e6d571b897f8028b05452268d 100644
+--- a/src/a64/ldst.zig
++++ b/src/a64/ldst.zig
+@@ -125,7 +125,7 @@ fn pair(s: c.St, inst: u32) c.Error!c.Exit {
+             c.setX(s, t2, v2);
+         }
+     } else {
+-        try c.probeWrite(s, va, 2 * size);
++        try c.probeWriteElements(s, va, 2 * size, @intCast(@min(size, 8)));
+         if (simd) {
+             try storeV(s, scale, va, c.vq(s, t));
+             try storeV(s, scale, va +% size, c.vq(s, t2));
+diff --git a/src/a64/simd_ldst.zig b/src/a64/simd_ldst.zig
+index 22194fd13d704146ac252213477defd0c9f5a597..74af8e2bd7de3c481d5d19f16336d901bfd20227 100644
+--- a/src/a64/simd_ldst.zig
++++ b/src/a64/simd_ldst.zig
+@@ -86,7 +86,7 @@ fn multiple(s: c.St, inst: u32) c.Error!c.Exit {
+                 if (q) buf[2 * r + 1] = h[1];
+             }
+         }
+-        try c.probeWrite(s, base, 8 * @as(u64, words));
++        try c.probeWriteElements(s, base, 8 * @as(u64, words), 8);
+         for (0..8) |i| {
+             if (i >= words) break;
+             try c.store(s, u64, base +% 8 * i, buf[i]);
+@@ -201,7 +201,7 @@ fn single(s: c.St, inst: u32) c.Error!c.Exit {
+             if (k >= selem) break;
+             el[k] = mv.elem(c.vq(s, (t + @as(u32, @intCast(k))) & 31), scale, index);
+         }
+-        if (selem > 1) try c.probeWrite(s, base, ebytes * selem);
++        if (selem > 1) try c.probeWriteElements(s, base, ebytes * selem, @intCast(ebytes));
+         for (0..4) |k| {
+             if (k >= selem) break;
+             try storeN(s, scale, base +% ebytes * k, el[k]);
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index 52ec469d1f63a25e988b24151b0036ef69ebc86b..9188371c9c03e2de32a248c23805f4b522a531bf 100644
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -21,6 +21,8 @@
+ const std = @import("std");
+ const core = @import("../cpu/core.zig");
+ const c = @import("kw_h"); // include/kw_emu.h via translate-c
++const build_options = @import("kwemu_options");
++pub const system_mode = if (@hasDecl(build_options, "system")) build_options.system else false;
+ 
+ pub const abi_version: u32 = 4;
+ pub const cpu_size: usize = 9 << 20;
+@@ -399,6 +401,10 @@ pub const Cpu = extern struct {
+     flush_all: u32,
+     priv: Priv,
+ 
++    inline fn systemCpu(self: *Cpu) *@import("../system/cpu.zig").Cpu {
++        return @alignCast(@fieldParentPtr("core", self));
++    }
++
+     // ---- TLB ------------------------------------------------------------------
+ 
+     pub fn flushAll(self: *Cpu) void {
+@@ -478,6 +484,12 @@ pub const Cpu = extern struct {
+     /// (an unmapped va has no decoded code that could still be trusted: its
+     /// unmap was flushed).
+     pub fn icInvalidate(self: *Cpu, va: u64) void {
++        if (system_mode) {
++            // System mode currently fetches every instruction through its
++            // own MMU; never follow the Linux Sv48 table format here.
++            self.flushAll();
++            return;
++        }
+         gx(self, Gx.ic_inval, 1);
+         const vpn = va >> page_shift;
+         for (self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2]) |*e| {
+@@ -496,6 +508,7 @@ pub const Cpu = extern struct {
+     /// Host address of the page mapped at `va` (any permission), without a
+     /// fault or a TLB fill; null if it is not mapped.
+     fn hostPageOf(self: *Cpu, va: u64) ?u64 {
++        if (system_mode) return null;
+         const vpn = va >> page_shift;
+         const x = self.priv.tlb_x[2 * @as(usize, @intCast(vpn & (tlb_n - 1))) ..][0..2];
+         for (x) |e| if (e.tag == vpn) return (vpn << page_shift) +% e.add;
+@@ -519,6 +532,7 @@ pub const Cpu = extern struct {
+     /// Host address of `va` if the read TLB maps all `len` bytes from it
+     /// within one page (else null: take the per-access path).
+     pub inline fn readFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
++        if (system_mode) return null;
+         const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
+         return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
+     }
+@@ -526,6 +540,7 @@ pub const Cpu = extern struct {
+     /// within one page and the page holds no decoded code (else null: take
+     /// the per-access path, which tracks stores into code).
+     pub inline fn writeFast(self: *Cpu, va: u64, comptime len: u64) ?u64 {
++        if (system_mode) return null;
+         const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
+         return if (e.tag == (va +% (len - 1)) >> page_shift) va +% e.add else null;
+     }
+@@ -553,6 +568,7 @@ pub const Cpu = extern struct {
+     /// Walk the page table for `va` and fill the TLB. Returns the host
+     /// address of the page.
+     noinline fn translate(self: *Cpu, va: u64, access: core.Access) core.Error!u64 {
++        if (system_mode) @compileError("system mode must use the checked AArch64 MMU, not the Linux Sv48 TLB");
+         switch (access) {
+             .read => count(self, "walks_r", 1),
+             .write => count(self, "walks_w", 1),
+@@ -1022,6 +1038,10 @@ pub const Cpu = extern struct {
+     // ---- memory interface used by the ISA's instructions ----------------------
+ 
+     pub inline fn load(self: *Cpu, comptime T: type, va: u64) core.Error!T {
++        if (system_mode) {
++            const cpu = self.systemCpu();
++            return cpu.memory.load(cpu, T, va);
++        }
+         const e = &self.priv.tlb_r[@intCast((va >> page_shift) & (dtlb_n - 1))];
+         if (e.tag == (va +% (@sizeOf(T) - 1)) >> page_shift) return hostLoad(T, va +% e.add);
+         return self.loadSlow(T, va);
+@@ -1040,6 +1060,11 @@ pub const Cpu = extern struct {
+ 
+     /// Returns true if the store hit decoded code (the block must end).
+     pub inline fn storeChk(self: *Cpu, comptime T: type, va: u64, v: T) core.Error!bool {
++        if (system_mode) {
++            const cpu = self.systemCpu();
++            try cpu.memory.store(cpu, T, va, v);
++            return false;
++        }
+         const e = &self.priv.tlb_w[@intCast((va >> page_shift) & (dtlb_n - 1))];
+         if (e.tag == (va +% (@sizeOf(T) - 1)) >> page_shift) {
+             hostStore(T, va +% e.add, v);
+@@ -1071,17 +1096,29 @@ pub const Cpu = extern struct {
+     /// The instruction word at `va`, which is 4-byte aligned (the A64
+     /// callers check pc first), so it stays in its page.
+     pub inline fn fetch(self: *Cpu, va: u64) core.Error!u32 {
++        if (system_mode) {
++            const cpu = self.systemCpu();
++            return cpu.memory.fetch(cpu, va);
++        }
+         return hostLoad(u32, try self.execHost(va));
+     }
+ 
+     /// For an atomic load (a load-exclusive when CPUs share the memory):
+     /// read permission, in-page.
+     pub inline fn readPtr(self: *Cpu, comptime T: type, va: u64) core.Error!*allowzero align(1) T {
++        if (system_mode) {
++            const cpu = self.systemCpu();
++            return cpu.memory.readPtr(cpu, T, va);
++        }
+         return @ptrFromInt(@as(usize, @intCast(try self.readHost(va))));
+     }
+ 
+     /// In-page read-modify-write (aligned atomics). W implies R in a valid PTE.
+     pub inline fn rmwPtr(self: *Cpu, comptime T: type, va: u64) core.Error!*allowzero align(1) T {
++        if (system_mode) {
++            const cpu = self.systemCpu();
++            return cpu.memory.rmwPtr(cpu, T, va);
++        }
+         return @ptrFromInt(@as(usize, @intCast(try self.writeHost(va, @sizeOf(T)))));
+     }
+ 
+@@ -1090,6 +1127,10 @@ pub const Cpu = extern struct {
+     /// store into decoded code). Instructions with several accesses (A64
+     /// pairs, structures) probe every page before their first store.
+     pub fn probe(self: *Cpu, va: u64, access: core.Access) core.Error!void {
++        if (system_mode) {
++            const cpu = self.systemCpu();
++            return cpu.memory.probe(cpu, va, access);
++        }
+         switch (access) {
+             .read => _ = try self.readHost(va),
+             .write => {
+@@ -1100,6 +1141,28 @@ pub const Cpu = extern struct {
+         }
+     }
+ 
++    /// Full preflight for instructions that perform multiple stores.
++    pub fn probeRange(self: *Cpu, va: u64, len: u64, access: core.Access) core.Error!void {
++        if (system_mode) {
++            const cpu = self.systemCpu();
++            return cpu.memory.probeRange(cpu, va, len, access);
++        }
++        if (len == 0) return;
++        try self.probe(va, access);
++        const last = va +% (len - 1);
++        if (last >> page_shift != va >> page_shift) try self.probe(last, access);
++    }
++
++    /// System composite stores validate the width of every scalar access
++    /// as well as permissions, before committing any element.
++    pub fn probeElements(self: *Cpu, va: u64, len: u64, element_size: u8, access: core.Access) core.Error!void {
++        if (system_mode) {
++            const cpu = self.systemCpu();
++            return cpu.memory.probeElements(cpu, va, len, element_size, access);
++        }
++        return self.probeRange(va, len, access);
++    }
++
+     // ---- block lookup / decode --------------------------------------------------
+     //
+     // The cache machinery (block table, generations, revalidation, code-page
+@@ -1173,7 +1236,6 @@ pub const Cpu = extern struct {
+         comptime std.debug.assert(@sizeOf(T) == @sizeOf(Slot) and @alignOf(T) <= @alignOf(Slot));
+         return @ptrCast(&self.priv.ops);
+     }
+-
+ };
+ 
+ comptime {
+@@ -1209,7 +1271,10 @@ comptime {
+ 
+ pub fn cpuInit(cpu: *Cpu) void {
+     const words: [*]volatile u64 = @ptrCast(cpu);
+-    for (0..cpu_size / 8) |i| words[i] = 0;
++    // The kernel C ABI owns a padded KW_CPU_SIZE allocation. System mode
++    // embeds the actual Zig struct followed by architectural CPU state.
++    const bytes = if (system_mode) @sizeOf(Cpu) else cpu_size;
++    for (0..bytes / 8) |i| words[i] = 0;
+     cpu.priv.hart = .{}; // no exclusive monitor open
+     cpu.priv.gen = 1;
+     cpu.priv.nursery = nops - ten_default;
+diff --git a/src/system/cpu.zig b/src/system/cpu.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5c8faf3f04dfe27a80e2cf5d635b3ec59e55ddc
+--- /dev/null
++++ b/src/system/cpu.zig
+@@ -0,0 +1,653 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel contributors
++//! Standalone AArch64 EL0/EL1 execution. Integer, FP, SIMD and atomic
++//! instructions use the existing reference decoder; system instructions
++//! and architectural exceptions belong to this machine, never Linux.
++
++const std = @import("std");
++const core = @import("../cpu/core.zig");
++const kwemu = @import("../emu/kwemu.zig");
++const a64 = @import("../a64/common.zig");
++const decode = @import("../a64/decode.zig");
++const branch = @import("../a64/branch.zig");
++const memory_mod = @import("memory.zig");
++const gic_mod = @import("gic.zig");
++pub const state = @import("state.zig");
++const P = state.Pstate;
++const S = state.Sctlr;
++const R = state.Register;
++
++pub const RunResult = enum(u32) {
++    budget = 0,
++    wfi = 1,
++    wfe = 2,
++    hvc = 3,
++    smc = 4,
++    powered_off = 5,
++};
++
++pub const StepResult = struct {
++    retired: bool,
++    exception: bool,
++    reason: ?RunResult = null,
++};
++
++pub const Cpu = struct {
++    core: kwemu.Cpu,
++    regs: a64.Regs,
++    sys: state.SysRegs,
++    memory: *memory_mod.Memory,
++    gic: ?*gic_mod.Gic,
++    /// NZCV is always in regs.nzcv; getPstate merges it when saving state.
++    pstate: u64,
++    fault: state.Fault,
++    id: u32,
++    pending_interrupts: u32,
++    /// Supplied by the machine clock, shared in value by all vCPUs.
++    counter: u64,
++    steps: u64,
++    call_imm: u16,
++    unprivileged_access: bool,
++    atomic_rmw: bool,
++    cache_maintenance: bool,
++    powered_on: bool,
++    send_event: bool,
++    event: bool,
++    sleeping: ?RunResult,
++    pending_exit: ?RunResult,
++    exception_taken: bool,
++    exception_retired: bool,
++
++    pub fn init(self: *Cpu, memory: *memory_mod.Memory, id: u32, entry: u64) void {
++        self.memory = memory;
++        self.gic = null;
++        self.id = id;
++        self.reset(entry);
++    }
++
++    pub fn reset(self: *Cpu, entry: u64) void {
++        kwemu.cpuInit(&self.core);
++        self.core.priv.a64.isa = a64.implemented;
++        self.regs = .{};
++        self.regs.pc = entry;
++        self.sys = .{};
++        self.pstate = P.reset;
++        self.fault = .{};
++        self.pending_interrupts = 0;
++        self.core.irq_pending = &self.pending_interrupts;
++        self.counter = 0;
++        self.steps = 0;
++        self.call_imm = 0;
++        self.unprivileged_access = false;
++        self.atomic_rmw = false;
++        self.cache_maintenance = false;
++        self.powered_on = true;
++        self.send_event = false;
++        self.event = false;
++        self.sleeping = null;
++        self.pending_exit = null;
++        self.exception_taken = false;
++        self.exception_retired = false;
++    }
++
++    pub fn currentEl(self: *const Cpu) u2 {
++        return @truncate((self.pstate & P.el) >> 2);
++    }
++
++    pub fn getPstate(self: *const Cpu) u64 {
++        return self.pstate | self.regs.nzcv;
++    }
++
++    fn bank(self: *const Cpu) u1 {
++        return @intFromBool(self.currentEl() != 0 and self.pstate & P.sp != 0);
++    }
++
++    pub fn setPstate(self: *Cpu, value: u64) void {
++        if (self.bank() == 0) self.sys.sp_el0 = self.regs.sp else self.sys.sp_el1 = self.regs.sp;
++        self.pstate = value & (P.supported & ~P.nzcv);
++        self.regs.nzcv = @truncate(value & P.nzcv);
++        self.regs.sp = if (self.bank() == 0) self.sys.sp_el0 else self.sys.sp_el1;
++        self.invalidate();
++    }
++
++    pub fn invalidate(self: *Cpu) void {
++        self.core.flushAll();
++        kwemu.clearReservation(&self.core);
++    }
++
++    pub fn setIrq(self: *Cpu, asserted: bool) void {
++        if (asserted) self.pending_interrupts |= 1 else self.pending_interrupts &= ~@as(u32, 1);
++    }
++
++    pub fn setFiq(self: *Cpu, asserted: bool) void {
++        if (asserted) self.pending_interrupts |= 2 else self.pending_interrupts &= ~@as(u32, 2);
++    }
++
++    pub fn wakeEvent(self: *Cpu) void {
++        self.event = true;
++    }
++
++    pub fn setCounter(self: *Cpu, value: u64) void {
++        if (self.eventDelay()) |delay| {
++            if (value -% self.counter >= delay) self.event = true;
++        }
++        self.counter = value;
++    }
++
++    /// Ticks to the next CNTKCTL event-stream transition. The scheduler uses
++    /// this when all PEs sleep; setCounter also handles jumps across the edge.
++    pub fn eventDelay(self: *const Cpu) ?u64 {
++        const ctl = self.sys.cntkctl_el1;
++        if (ctl & 4 == 0) return null;
++        const bit: u6 = @intCast((ctl >> 4) & 15);
++        const period = @as(u64, 2) << bit;
++        const edge = if (ctl & 8 == 0) @as(u64, 1) << bit else 0;
++        const distance = (edge -% self.counter) & (period - 1);
++        return if (distance == 0) period else distance;
++    }
++
++    pub fn timerPending(self: *const Cpu, virtual: bool) bool {
++        const ctl = if (virtual) self.sys.cntv_ctl_el0 else self.sys.cntp_ctl_el0;
++        const cval = if (virtual) self.sys.cntv_cval_el0 else self.sys.cntp_cval_el0;
++        return ctl & 3 == 1 and self.counter >= cval;
++    }
++
++    /// One instruction attempt or one asynchronous exception. A synchronous
++    /// fault leaves PC at the EL1 vector and registers at the precise boundary.
++    pub fn step(self: *Cpu) StepResult {
++        self.pending_exit = null;
++        self.exception_taken = false;
++        self.exception_retired = false;
++        self.unprivileged_access = false;
++        self.atomic_rmw = false;
++        self.cache_maintenance = false;
++        if (!self.powered_on) return .{ .retired = false, .exception = false, .reason = .powered_off };
++        self.steps +%= 1;
++        self.setCounter(self.counter +% 1);
++        if (self.gic) |gic| {
++            gic.setPpi(self.id, 27, self.timerPending(true));
++            gic.setPpi(self.id, 30, self.timerPending(false));
++            self.setIrq(gic.irqPending(self.id));
++            self.setFiq(gic.fiqPending(self.id));
++        }
++        if (self.pending_interrupts & 2 != 0 and self.pstate & P.f == 0) {
++            self.enterException(.fiq, 0, self.regs.pc, null);
++            return .{ .retired = false, .exception = true };
++        }
++        if (self.pending_interrupts & 1 != 0 and self.pstate & P.i == 0) {
++            self.enterException(.irq, 0, self.regs.pc, null);
++            return .{ .retired = false, .exception = true };
++        }
++        if (self.sleeping) |reason| {
++            if (self.pending_interrupts != 0 or (reason == .wfe and self.event)) {
++                if (reason == .wfe) self.event = false;
++                self.sleeping = null;
++            } else return .{ .retired = false, .exception = false, .reason = reason };
++        }
++        if (self.pstate & P.il != 0) {
++            self.enterException(.synchronous, state.syndrome(0, 0), self.regs.pc, null);
++            return .{ .retired = false, .exception = true };
++        }
++        if (self.regs.pc & 3 != 0) {
++            self.enterException(.synchronous, state.syndrome(0x22, 0), self.regs.pc, self.regs.pc);
++            return .{ .retired = false, .exception = true };
++        }
++        const inst = self.core.fetch(self.regs.pc) catch {
++            self.abort();
++            return .{ .retired = false, .exception = true };
++        };
++        const group = decode.route(inst);
++        if (usesFp(inst, group) and !self.fpAllowed()) {
++            self.enterException(.synchronous, state.syndrome(0x07, 0), self.regs.pc, null);
++            return .{ .retired = false, .exception = true };
++        }
++        // Literal loads use PC, not the encoding's [9:5] as a base register.
++        const uses_sp = (group == .ldst or group == .simd_ldst) and
++            inst & 0x3b00_0000 != 0x1800_0000 and a64.rn(inst) == 31;
++        const sa = if (self.currentEl() == 0) S.sa0 else S.sa;
++        if (uses_sp and self.regs.sp & 15 != 0 and self.sys.sctlr_el1 & sa != 0) {
++            self.enterException(.synchronous, state.syndrome(0x26, 0), self.regs.pc, null);
++            return .{ .retired = false, .exception = true };
++        }
++        // LDTR/STTR are explicit EL0-permission accesses while executing at EL1.
++        self.unprivileged_access = inst & 0x3f20_0c00 == 0x3800_0800;
++        self.atomic_rmw = group == .ldst and isAtomicRmw(inst);
++        defer {
++            self.unprivileged_access = false;
++            self.atomic_rmw = false;
++        }
++        const instruction_state = self.context();
++        const result = decode.exec(instruction_state, inst) catch {
++            self.abort();
++            return .{ .retired = false, .exception = true };
++        };
++        var retired = true;
++        if (result == .trap) {
++            switch (self.core.priv.hart.trap) {
++                .syscall => self.enterException(.synchronous, state.syndrome(0x15, @as(u16, @truncate(inst >> 5))), self.regs.pc +% 4, null),
++                .breakpoint => {
++                    self.enterException(.synchronous, state.syndrome(0x3c, @as(u16, @truncate(inst >> 5))), self.regs.pc, null);
++                    retired = false;
++                },
++                .misaligned => {
++                    self.fault = .{ .address = self.core.priv.hart.trap_val, .access = .read, .status = 0x21 };
++                    // A read would also fault for an atomic RMW alignment
++                    // error, so its WnR is 0. Store-only forms use WnR=1.
++                    if (group == .ldst and !self.atomic_rmw and !a64.bit(inst, 22)) self.fault.access = .write;
++                    self.abort();
++                    retired = false;
++                },
++                else => {
++                    self.enterException(.synchronous, state.syndrome(0, 0), self.regs.pc, null);
++                    retired = false;
++                },
++            }
++        } else if (self.exception_taken) retired = self.exception_retired;
++        if (retired) self.core.icount +%= 1;
++        return .{ .retired = retired, .exception = self.exception_taken, .reason = self.pending_exit };
++    }
++
++    pub fn run(self: *Cpu, budget: u64) RunResult {
++        self.core.budget = budget;
++        while (self.core.budget != 0) {
++            self.core.budget -= 1;
++            const result = self.step();
++            if (result.reason) |reason| return reason;
++        }
++        return .budget;
++    }
++
++    pub fn enterException(self: *Cpu, kind: state.Exception, esr: u64, return_pc: u64, far: ?u64) void {
++        const old = self.getPstate();
++        const base: u64 = if (self.currentEl() == 0) 0x400 else if (self.bank() == 0) 0 else 0x200;
++        self.sys.spsr_el1 = old;
++        self.sys.elr_el1 = return_pc;
++        if (kind == .synchronous or kind == .serror) self.sys.esr_el1 = esr;
++        if (far) |address| self.sys.far_el1 = address;
++        var next = (old & (P.nzcv | P.pan)) | P.daif | 5;
++        if (self.sys.sctlr_el1 & S.span == 0) next |= P.pan;
++        self.setPstate(next);
++        self.regs.pc = (self.sys.vbar_el1 & ~@as(u64, 0x7ff)) +% base +% (@as(u64, @intFromEnum(kind)) * 0x80);
++        self.sleeping = null;
++        self.exception_taken = true;
++    }
++
++    fn abort(self: *Cpu) void {
++        const lower = self.currentEl() == 0;
++        const ec: u6 = if (self.fault.access == .exec)
++            (if (lower) @as(u6, 0x20) else 0x21)
++        else
++            (if (lower) @as(u6, 0x24) else 0x25);
++        var iss: u25 = self.fault.status;
++        if (self.fault.access == .write) iss |= 1 << 6;
++        if (self.cache_maintenance) iss |= (1 << 8) | (1 << 6);
++        if (self.fault.s1ptw) iss |= 1 << 7;
++        if (self.fault.external) iss |= 1 << 9;
++        self.enterException(.synchronous, state.syndrome(ec, iss), self.regs.pc, self.fault.address);
++    }
++
++    fn context(self: *Cpu) a64.St {
++        return .{ .r = &self.regs, .h = &self.core.priv.hart, .m = &self.core };
++    }
++
++    fn fpAllowed(self: *const Cpu) bool {
++        const fpen = (self.sys.cpacr_el1 >> 20) & 3;
++        return fpen == 3 or (fpen == 1 and self.currentEl() == 1);
++    }
++
++    fn trapSystem(self: *Cpu, inst: u32) a64.Exit {
++        const iss: u25 = (@as(u25, @intCast(a64.bits(inst, 20, 19))) << 20) |
++            (@as(u25, @intCast(a64.bits(inst, 7, 5))) << 17) |
++            (@as(u25, @intCast(a64.bits(inst, 18, 16))) << 14) |
++            (@as(u25, @intCast(a64.bits(inst, 15, 12))) << 10) |
++            (@as(u25, @intCast(a64.rd(inst))) << 5) |
++            (@as(u25, @intCast(a64.bits(inst, 11, 8))) << 1) |
++            @as(u25, @intFromBool(a64.bit(inst, 21)));
++        self.enterException(.synchronous, state.syndrome(0x18, iss), self.regs.pc, null);
++        return .jump;
++    }
++
++    fn returnException(self: *Cpu, inst: u32) a64.Exit {
++        if (self.currentEl() == 0) return a64.ill(self.context(), inst);
++        const saved = self.sys.spsr_el1;
++        const mode = saved & 0x1f;
++        if (mode != 0 and mode != 4 and mode != 5) {
++            // Illegal exception return: remain at the current EL, copy NZCV
++            // and masks, set IL, and fault when fetching the return target.
++            self.setPstate((self.pstate & 0x1f) | (saved & (P.nzcv | P.daif | P.pan)) | P.il);
++        } else self.setPstate(saved);
++        self.regs.pc = self.sys.elr_el1;
++        return .jump;
++    }
++
++    fn timerControl(self: *const Cpu, virtual: bool) u64 {
++        const ctl = if (virtual) self.sys.cntv_ctl_el0 else self.sys.cntp_ctl_el0;
++        const cval = if (virtual) self.sys.cntv_cval_el0 else self.sys.cntp_cval_el0;
++        return (ctl & 3) | if (ctl & 1 != 0 and self.counter >= cval) @as(u64, 4) else 0;
++    }
++
++    /// The supported register set is explicit. Unknown encodings stay UNDEFINED.
++    fn readRegister(self: *Cpu, key: u16) ?u64 {
++        return switch (key) {
++            R.midr => 0x000f_0000,
++            R.mpidr => 0x8000_0000 | self.id,
++            R.revidr => 0,
++            R.id_aa64pfr0 => 0x11 | if (self.gic != null) @as(u64, 1 << 24) else 0,
++            // DFR0 is deliberately unsupported: DebugVer=0 is reserved,
++            // while DebugVer=6 would claim unimplemented debug semantics.
++            R.id_aa64pfr1, R.id_aa64dfr1, R.id_aa64isar1, R.id_aa64isar2, R.id_aa64mmfr2 => 0,
++            R.id_aa64isar0 => branch.idAa64isar0(self.context()),
++            R.id_aa64mmfr0 => 0x0f00_0005, // PA48, ASID8, little endian, 4K only.
++            R.id_aa64mmfr1 => 1 << 20, // PAN.
++            R.sctlr => self.sys.sctlr_el1,
++            R.actlr => 0, // No implementation-defined auxiliary controls.
++            R.cpacr => self.sys.cpacr_el1,
++            R.ttbr0 => self.sys.ttbr0_el1,
++            R.ttbr1 => self.sys.ttbr1_el1,
++            R.tcr => self.sys.tcr_el1,
++            R.spsr => self.sys.spsr_el1,
++            R.elr => self.sys.elr_el1,
++            R.sp_el0 => self.sys.sp_el0,
++            R.spsel => self.pstate & P.sp,
++            R.currentel => self.pstate & P.el,
++            R.pan => self.pstate & P.pan,
++            R.nzcv => self.regs.nzcv,
++            R.daif => self.pstate & P.daif,
++            R.fpcr => self.regs.fpcr,
++            R.fpsr => self.regs.fpsr,
++            R.esr => self.sys.esr_el1,
++            R.far => self.sys.far_el1,
++            R.par => self.sys.par_el1,
++            R.mair => self.sys.mair_el1,
++            R.amair => self.sys.amair_el1,
++            R.vbar => self.sys.vbar_el1,
++            R.contextidr => self.sys.contextidr_el1,
++            R.tpidr_el1 => self.sys.tpidr_el1,
++            R.tpidr_el0 => self.regs.tpidr_el0,
++            R.tpidrro_el0 => self.sys.tpidrro_el0,
++            R.ctr => branch.ctr,
++            R.dczid => branch.dczid | if (self.currentEl() == 0 and self.sys.sctlr_el1 & S.dze == 0) @as(u64, 16) else 0,
++            R.ccsidr, R.clidr => 0, // No architecturally visible data/instruction cache.
++            R.csselr => self.sys.csselr_el1,
++            R.cntfrq => self.sys.cntfrq_el0,
++            R.cntpct, R.cntvct => self.counter,
++            R.cntkctl => self.sys.cntkctl_el1,
++            R.cntp_tval => @as(u32, @truncate(self.sys.cntp_cval_el0 -% self.counter)),
++            R.cntv_tval => @as(u32, @truncate(self.sys.cntv_cval_el0 -% self.counter)),
++            R.cntp_ctl => self.timerControl(false),
++            R.cntv_ctl => self.timerControl(true),
++            R.cntp_cval => self.sys.cntp_cval_el0,
++            R.cntv_cval => self.sys.cntv_cval_el0,
++            else => null,
++        };
++    }
++
++    fn writeRegister(self: *Cpu, key: u16, value: u64) bool {
++        switch (key) {
++            R.sctlr => {
++                self.sys.sctlr_el1 = (value & S.writable) | S.res1;
++                self.invalidate();
++            },
++            R.actlr => {}, // The declared auxiliary-control register is RAZ/WI.
++            R.cpacr => self.sys.cpacr_el1 = value & (3 << 20),
++            R.ttbr0 => {
++                self.sys.ttbr0_el1 = value & 0x00ff_ffff_ffff_fffe;
++                self.invalidate();
++            },
++            R.ttbr1 => {
++                self.sys.ttbr1_el1 = value & 0x00ff_ffff_ffff_fffe;
++                self.invalidate();
++            },
++            R.tcr => {
++                self.sys.tcr_el1 = value & 0x0000_0067_ffff_ffbf;
++                self.invalidate();
++            },
++            R.spsr => self.sys.spsr_el1 = value & P.supported,
++            R.elr => self.sys.elr_el1 = value,
++            R.sp_el0 => self.sys.sp_el0 = value,
++            R.spsel => self.setPstate((self.getPstate() & ~P.sp) | (value & P.sp)),
++            R.pan => self.setPstate((self.getPstate() & ~P.pan) | (value & P.pan)),
++            R.nzcv => self.regs.nzcv = @truncate(value & P.nzcv),
++            R.daif => self.pstate = (self.pstate & ~P.daif) | (value & P.daif),
++            R.fpcr => self.regs.fpcr = @as(u32, @truncate(value)) & a64.FPCR_MASK,
++            R.fpsr => self.regs.fpsr = @as(u32, @truncate(value)) & a64.FPSR_MASK,
++            R.esr => self.sys.esr_el1 = @as(u32, @truncate(value)),
++            R.far => self.sys.far_el1 = value,
++            R.par => self.sys.par_el1 = value,
++            R.mair => self.sys.mair_el1 = value,
++            R.amair => self.sys.amair_el1 = value,
++            R.vbar => self.sys.vbar_el1 = value & ~@as(u64, 0x7ff),
++            R.contextidr => self.sys.contextidr_el1 = @as(u32, @truncate(value)),
++            R.tpidr_el1 => self.sys.tpidr_el1 = value,
++            R.tpidr_el0 => self.regs.tpidr_el0 = value,
++            R.tpidrro_el0 => self.sys.tpidrro_el0 = value,
++            R.csselr => self.sys.csselr_el1 = value & 15,
++            R.cntfrq => self.sys.cntfrq_el0 = @as(u32, @truncate(value)),
++            R.cntkctl => self.sys.cntkctl_el1 = value & 0x3ff,
++            R.cntp_tval => self.sys.cntp_cval_el0 = self.counter +% core.sext(@as(u32, @truncate(value)), 32),
++            R.cntv_tval => self.sys.cntv_cval_el0 = self.counter +% core.sext(@as(u32, @truncate(value)), 32),
++            R.cntp_ctl => self.sys.cntp_ctl_el0 = @as(u32, @truncate(value)) & 3,
++            R.cntv_ctl => self.sys.cntv_ctl_el0 = @as(u32, @truncate(value)) & 3,
++            R.cntp_cval => self.sys.cntp_cval_el0 = value,
++            R.cntv_cval => self.sys.cntv_cval_el0 = value,
++            else => return false,
++        }
++        return true;
++    }
++
++    fn registerAllowed(self: *Cpu, key: u16, write: bool) bool {
++        if (self.currentEl() != 0) return true;
++        return switch (key) {
++            R.tpidr_el0, R.nzcv, R.fpcr, R.fpsr => true,
++            R.tpidrro_el0, R.dczid => !write,
++            R.cntfrq => !write and self.sys.cntkctl_el1 & 3 != 0,
++            R.ctr => !write and self.sys.sctlr_el1 & S.uct != 0,
++            R.daif => self.sys.sctlr_el1 & S.uma != 0,
++            R.cntpct => !write and self.sys.cntkctl_el1 & 1 != 0,
++            R.cntvct => !write and self.sys.cntkctl_el1 & 2 != 0,
++            R.cntp_tval, R.cntp_ctl, R.cntp_cval => self.sys.cntkctl_el1 & (1 << 9) != 0,
++            R.cntv_tval, R.cntv_ctl, R.cntv_cval => self.sys.cntkctl_el1 & (1 << 8) != 0,
++            else => false,
++        };
++    }
++
++    fn systemRegister(self: *Cpu, inst: u32) a64.Exit {
++        const key: u16 = @truncate(inst >> 5);
++        const read = a64.bit(inst, 21);
++        if (gic_mod.isSysreg(key)) {
++            const gic = self.gic orelse return a64.ill(self.context(), inst);
++            if (self.currentEl() == 0) return a64.ill(self.context(), inst);
++            // Recognition and privilege checks precede any controller read:
++            // reading IAR acknowledges, so it cannot be used to probe a
++            // write's validity or an inaccessible register's existence.
++            if (read) {
++                const value = gic.readSysreg(self.id, key) orelse return a64.ill(self.context(), inst);
++                a64.setX(self.context(), a64.rd(inst), value);
++            } else if (!gic.writeSysreg(self.id, key, a64.xr(self.context(), a64.rd(inst)))) {
++                return a64.ill(self.context(), inst);
++            }
++            return .next;
++        }
++        const value = self.readRegister(key) orelse return a64.ill(self.context(), inst);
++        if (!self.registerAllowed(key, !read)) {
++            // EL1-only registers are UNDEFINED at EL0. EC=0x18 is reserved
++            // for the specific EL0 accesses that an architectural trap
++            // control disables, not every privileged register access.
++            switch (key) {
++                R.daif, R.cntp_tval, R.cntp_ctl, R.cntp_cval,
++                R.cntv_tval, R.cntv_ctl, R.cntv_cval => return self.trapSystem(inst),
++                R.ctr, R.cntfrq, R.cntpct, R.cntvct => if (read) return self.trapSystem(inst),
++                else => {},
++            }
++            return a64.ill(self.context(), inst);
++        }
++        if (key == R.sp_el0 and self.bank() == 0) return a64.ill(self.context(), inst);
++        if ((key == R.fpcr or key == R.fpsr) and !self.fpAllowed()) {
++            self.enterException(.synchronous, state.syndrome(0x07, 0), self.regs.pc, null);
++            return .jump;
++        }
++        if (read) a64.setX(self.context(), a64.rd(inst), value) else {
++            if (!self.writeRegister(key, a64.xr(self.context(), a64.rd(inst)))) return a64.ill(self.context(), inst);
++        }
++        return .next;
++    }
++
++    fn hint(self: *Cpu, inst: u32) a64.Exit {
++        const op = a64.bits(inst, 11, 5);
++        switch (op) {
++            2, 3 => {
++                const wfe = op == 2;
++                if (wfe and self.event) {
++                    self.event = false;
++                    return .next;
++                }
++                if (self.pending_interrupts != 0) return .next;
++                const permit = if (wfe) S.ntwe else S.ntwi;
++                if (self.currentEl() == 0 and self.sys.sctlr_el1 & permit == 0) {
++                    self.enterException(.synchronous, state.syndrome(1, @intFromBool(wfe)), self.regs.pc, null);
++                    return .jump;
++                }
++                self.sleeping = if (wfe) .wfe else .wfi;
++                self.pending_exit = self.sleeping;
++            },
++            4 => {
++                self.event = true;
++                self.send_event = true;
++            },
++            5 => self.event = true,
++            // With PAuth/BTI and other hint extensions absent, their hint
++            // encodings and the reserved hint space are architecturally NOP.
++            else => {},
++        }
++        return .next;
++    }
++
++    fn pstateImmediate(self: *Cpu, inst: u32) a64.Exit {
++        const op1 = a64.bits(inst, 18, 16);
++        const op2 = a64.bits(inst, 7, 5);
++        const imm = a64.bits(inst, 11, 8);
++        if (op1 == 3 and (op2 == 6 or op2 == 7)) {
++            if (self.currentEl() == 0 and self.sys.sctlr_el1 & S.uma == 0) return self.trapSystem(inst);
++            const bits = @as(u64, imm) << 6;
++            if (op2 == 6) self.pstate |= bits else self.pstate &= ~bits;
++        } else if (op1 == 0 and (op2 == 4 or op2 == 5) and imm <= 1) {
++            if (self.currentEl() == 0) return a64.ill(self.context(), inst);
++            const bit: u64 = if (op2 == 4) P.pan else P.sp;
++            self.setPstate((self.getPstate() & ~bit) | if (imm != 0) bit else 0);
++        } else return a64.ill(self.context(), inst);
++        return .next;
++    }
++
++    fn systemOperation(self: *Cpu, inst: u32) a64.Error!a64.Exit {
++        const op1 = a64.bits(inst, 18, 16);
++        const crn = a64.bits(inst, 15, 12);
++        const crm = a64.bits(inst, 11, 8);
++        const op2 = a64.bits(inst, 7, 5);
++        const value = a64.xr(self.context(), a64.rd(inst));
++        if (crn == 8 and op1 == 0 and (crm == 3 or crm == 7) and
++            (op2 == 0 or op2 == 1 or op2 == 2 or op2 == 3 or op2 == 5 or op2 == 7))
++        {
++            if (self.currentEl() == 0) return a64.ill(self.context(), inst);
++            self.invalidate(); // No retained translation in the system reference runner.
++            return .next;
++        }
++        if (crn == 7 and crm == 8 and op1 == 0 and op2 <= 3) {
++            if (self.currentEl() == 0) return a64.ill(self.context(), inst);
++            const access: core.Access = if (op2 & 1 == 0) .read else .write;
++            var ctx = memory_mod.Context.fromCpu(self);
++            ctx.el = if (op2 >= 2) 0 else 1;
++            ctx.pan = false;
++            const translated = self.memory.translate(ctx, value, access, &self.fault) catch {
++                self.sys.par_el1 = 1 | (@as(u64, self.fault.status) << 1);
++                return .next;
++            };
++            // PAR includes the translated memory attributes and NS=1. The
++            // returned PA is guest physical, never a pointer into this runtime.
++            self.sys.par_el1 = (translated.pa & 0x0000_ffff_ffff_f000) | (1 << 11) | (1 << 9) |
++                (@as(u64, translated.shareability) << 7) | (@as(u64, translated.attribute) << 56);
++            return .next;
++        }
++        if (crn == 7 and op1 == 0 and op2 == 0 and (crm == 1 or crm == 5)) {
++            if (self.currentEl() == 0) return a64.ill(self.context(), inst);
++            self.invalidate(); // IC IALLUIS/IALLU on coherent instruction backing.
++            return .next;
++        }
++        if (crn == 7 and op1 == 0 and (crm == 6 or crm == 10 or crm == 14) and op2 == 2) {
++            if (self.currentEl() == 0) return a64.ill(self.context(), inst);
++            return .next; // DC *SW: this profile exposes no data cache.
++        }
++        if (crn == 7 and op1 == 0 and crm == 6 and op2 == 1) {
++            if (self.currentEl() == 0) return a64.ill(self.context(), inst);
++            self.cache_maintenance = true;
++            try self.core.probe(value, .write); // DC IVAC requires write permission.
++            return .next;
++        }
++        if (crn == 7 and op1 == 3 and op2 == 1) {
++            if (crm == 4) {
++                if (self.currentEl() == 0 and self.sys.sctlr_el1 & S.dze == 0) return self.trapSystem(inst);
++                const translated = try self.memory.translate(memory_mod.Context.fromCpu(self), value, .write, &self.fault);
++                if (translated.device()) {
++                    self.fault = .{ .address = value, .access = .write, .status = 0x21 };
++                    return error.PageFault;
++                }
++                try branch.dcZva(self.context(), value);
++                return .next;
++            }
++            if (crm == 5 or crm == 10 or crm == 11 or crm == 14) {
++                if (self.currentEl() == 0 and self.sys.sctlr_el1 & S.uci == 0) return self.trapSystem(inst);
++                self.cache_maintenance = true;
++                if (crm == 5) self.invalidate() else try self.core.probe(value, .read);
++                return .next;
++            }
++        }
++        return a64.ill(self.context(), inst);
++    }
++};
++
++fn usesFp(inst: u32, group: decode.Group) bool {
++    return switch (group) {
++        .fp, .simd_move, .simd_arith, .simd_ldst, .crypto => true,
++        .ldst => inst & (1 << 26) != 0,
++        else => false,
++    };
++}
++
++fn isAtomicRmw(inst: u32) bool {
++    // In LSE instructions bit 22 denotes release ordering, not load/store.
++    // All LD<op>/SWP and CAS/CASP forms perform a read-modify-write access.
++    if (inst & 0x3f20_0c00 == 0x3820_0000) return true;
++    if (inst & 0x3f00_0000 == 0x0800_0000 and a64.bit(inst, 21) and
++        (a64.bit(inst, 23) or a64.bits(inst, 31, 30) < 2)) return true;
++    return false;
++}
++
++/// Compile-time system-mode hook in the shared branch decoder. Ordinary
++/// branches and SVC/BRK keep using the reference semantics and its trap record.
++pub fn branchInstruction(s: a64.St, inst: u32) a64.Error!?a64.Exit {
++    const self: *Cpu = @alignCast(@fieldParentPtr("core", s.m));
++    if (inst == 0xd69f_03e0) return self.returnException(inst);
++    if (inst & 0xffe0_001f == 0xd400_0002 or inst & 0xffe0_001f == 0xd400_0003) {
++        if (self.currentEl() == 0) return a64.ill(s, inst);
++        self.call_imm = @truncate(inst >> 5);
++        self.pending_exit = if (inst & 31 == 2) .hvc else .smc;
++        return .next;
++    }
++    if (inst & 0xffc0_0000 != 0xd500_0000) return null;
++    const op0 = a64.bits(inst, 20, 19);
++    if (op0 >= 2) return self.systemRegister(inst);
++    if (op0 == 1) {
++        if (a64.bit(inst, 21)) return a64.ill(s, inst);
++        return try self.systemOperation(inst);
++    }
++    if (a64.bit(inst, 21) or a64.rd(inst) != 31) return a64.ill(s, inst);
++    const crn = a64.bits(inst, 15, 12);
++    if (crn == 4) return self.pstateImmediate(inst);
++    if (crn == 2 and a64.bits(inst, 18, 16) == 3) return self.hint(inst);
++    // Shared CLREX/DMB/DSB/ISB semantics are valid for this profile.
++    if (crn == 3) return null;
++    return a64.ill(s, inst);
++}
++
++test {
++    _ = @import("cpu_tests.zig");
++}
+diff --git a/src/system/cpu_tests.zig b/src/system/cpu_tests.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..379fa6d57f6d365fc80d43810daf94d068c99f6a
+--- /dev/null
++++ b/src/system/cpu_tests.zig
+@@ -0,0 +1,471 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel contributors
++//! Architectural boundary tests for the standalone machine, using actual
++//! A64 instruction words through the complete upstream decoder.
++
++const std = @import("std");
++const t = std.testing;
++const cpu_mod = @import("cpu.zig");
++const memory_mod = @import("memory.zig");
++const gic_mod = @import("gic.zig");
++const state = @import("state.zig");
++const R = state.Register;
++const P = state.Pstate;
++const base = memory_mod.ram_gpa;
++
++const Machine = struct {
++    cpu: *cpu_mod.Cpu,
++    memory: *memory_mod.Memory,
++    ram: []u8,
++
++    fn init() !Machine {
++        const ram = try t.allocator.alloc(u8, 64 * 1024);
++        errdefer t.allocator.free(ram);
++        @memset(ram, 0);
++        const memory = try t.allocator.create(memory_mod.Memory);
++        errdefer t.allocator.destroy(memory);
++        memory.* = memory_mod.Memory.init(ram);
++        const cpu = try t.allocator.create(cpu_mod.Cpu);
++        errdefer t.allocator.destroy(cpu);
++        cpu.init(memory, 0, base);
++        cpu.sys.vbar_el1 = base + 0x800;
++        return .{ .cpu = cpu, .memory = memory, .ram = ram };
++    }
++
++    fn deinit(self: *Machine) void {
++        t.allocator.destroy(self.cpu);
++        t.allocator.destroy(self.memory);
++        t.allocator.free(self.ram);
++    }
++
++    fn code(self: *Machine, offset: usize, words: []const u32) void {
++        for (words, 0..) |word, i| std.mem.writeInt(u32, self.ram[offset + i * 4 ..][0..4], word, .little);
++    }
++
++    fn identityNormal(self: *Machine) void {
++        // A 4KiB L0 table points to a 4KiB L1 table. L1[1] maps the
++        // 1GiB region at 0x40000000 as EL1 RW, AF=1, Normal WB memory.
++        std.mem.writeInt(u64, self.ram[0x1000..][0..8], (base + 0x2000) | 3, .little);
++        std.mem.writeInt(u64, self.ram[0x2008..][0..8], base | 1 | (1 << 10) | (3 << 8), .little);
++        self.cpu.sys.ttbr0_el1 = base + 0x1000;
++        self.cpu.sys.tcr_el1 = 16 | (16 << 16) | (1 << 23) | (@as(u64, 2) << 30) | (@as(u64, 5) << 32);
++        self.cpu.sys.mair_el1 = 0xff;
++        self.cpu.sys.sctlr_el1 |= state.Sctlr.m;
++    }
++};
++
++fn mrs(key: u16, rt: u5) u32 {
++    return 0xd520_0000 | (@as(u32, key) << 5) | rt;
++}
++fn msr(key: u16, rt: u5) u32 {
++    return 0xd500_0000 | (@as(u32, key) << 5) | rt;
++}
++
++test "system CPU EL0 SVC enters EL1 vector and ERET restores PC PSTATE and SP" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ 0xd280_0123, 0xd400_2461, 0x9100_0463 }); // x3=9; svc #0x123; add x3,x3,#1
++    m.code(0xc00, &.{ mrs(R.esr, 4), mrs(R.elr, 5), 0xb100_1c63, 0xd69f_03e0 }); // adds x3,x3,#7; eret
++    m.cpu.regs.sp = base + 0xf000;
++    m.cpu.sys.sp_el0 = base + 0xe000;
++    m.cpu.setPstate(0x9000_0000);
++    try t.expectEqual(cpu_mod.RunResult.budget, m.cpu.run(7));
++    try t.expectEqual(@as(u64, 17), m.cpu.regs.x[3]);
++    try t.expectEqual(state.syndrome(0x15, 0x123), m.cpu.regs.x[4]);
++    try t.expectEqual(base + 8, m.cpu.regs.x[5]);
++    try t.expectEqual(base + 12, m.cpu.regs.pc);
++    try t.expectEqual(@as(u64, 0x9000_0000), m.cpu.getPstate());
++    try t.expectEqual(base + 0xe000, m.cpu.regs.sp);
++    try t.expectEqual(base + 0xf000, m.cpu.sys.sp_el1);
++    try t.expectEqual(@as(u64, 7), m.cpu.core.icount);
++}
++
++test "system CPU undefined instructions select EL1t and EL1h vector slots" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{0}); // UDF.
++    m.cpu.setPstate(4);
++    const first = m.cpu.step();
++    try t.expect(first.exception and !first.retired);
++    try t.expectEqual(base + 0x800, m.cpu.regs.pc);
++    try t.expectEqual(@as(u64, 4), m.cpu.sys.spsr_el1);
++    try t.expectEqual(state.syndrome(0, 0), m.cpu.sys.esr_el1);
++    m.cpu.regs.pc = base;
++    const second = m.cpu.step();
++    try t.expect(second.exception and !second.retired);
++    try t.expectEqual(base + 0xa00, m.cpu.regs.pc);
++    try t.expectEqual(base, m.cpu.sys.elr_el1);
++}
++
++test "system CPU sysreg access distinguishes undefined privilege from enabled traps" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{mrs(R.sctlr, 7)});
++    m.cpu.regs.x[7] = 0xfeed;
++    m.cpu.setPstate(0);
++    const result = m.cpu.step();
++    try t.expect(result.exception and !result.retired);
++    try t.expectEqual(@as(u64, 0xfeed), m.cpu.regs.x[7]);
++    // EL1-only registers are UNDEFINED at EL0, not generic sysreg traps.
++    try t.expectEqual(state.syndrome(0, 0), m.cpu.sys.esr_el1);
++    try t.expectEqual(base, m.cpu.sys.elr_el1);
++    m.cpu.regs.pc = base;
++    m.cpu.setPstate(0);
++    m.code(0, &.{mrs(R.ctr, 7)});
++    _ = m.cpu.step();
++    // MRS CTR_EL0 traps because SCTLR.UCT=0. op0=3, op1=3, CRn=0,
++    // CRm=0, op2=1, Rt=7, read=1 are carried in the system-access ISS.
++    try t.expectEqual(state.syndrome(0x18, (3 << 20) | (1 << 17) | (3 << 14) | (7 << 5) | 1), m.cpu.sys.esr_el1);
++    try t.expectEqual(@as(u64, 0xfeed), m.cpu.regs.x[7]);
++    m.cpu.regs.pc = base;
++    m.code(0, &.{mrs(state.sysreg(3, 0, 15, 15, 7), 7)});
++    _ = m.cpu.step();
++    try t.expectEqual(state.syndrome(0, 0), m.cpu.sys.esr_el1);
++}
++
++test "system CPU SPSel DAIF PAN and system-register masks" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.cpu.regs.sp = 0x1110;
++    m.cpu.sys.sp_el0 = 0x2220;
++    m.code(0, &.{ 0xd500_40bf, 0xd503_42ff, 0xd500_419f, 0xd500_41bf, msr(R.tcr, 0), mrs(R.tcr, 1) });
++    m.cpu.regs.x[0] = std.math.maxInt(u64);
++    _ = m.cpu.step(); // SPSel=0.
++    try t.expectEqual(@as(u64, 0x2220), m.cpu.regs.sp);
++    _ = m.cpu.step(); // DAIFClr #2.
++    try t.expectEqual(@as(u64, 0), m.cpu.pstate & P.i);
++    _ = m.cpu.step(); // PAN=1.
++    try t.expect(m.cpu.pstate & P.pan != 0);
++    _ = m.cpu.step(); // SPSel=1.
++    try t.expectEqual(@as(u64, 0x1110), m.cpu.regs.sp);
++    _ = m.cpu.run(2);
++    try t.expectEqual(@as(u64, 0), m.cpu.regs.x[1] & ((@as(u64, 1) << 36) | (@as(u64, 3) << 39) | (@as(u64, 1) << 59)));
++    try t.expect(m.cpu.regs.x[1] & (1 << 22) != 0); // A1 remains implemented.
++}
++
++test "system CPU WFE event latch SEV and masked WFI wakeup" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ 0xd503_205f, 0xd503_209f, 0xd503_205f, 0xd503_207f, 0xd503_201f });
++    try t.expectEqual(cpu_mod.RunResult.wfe, m.cpu.run(8));
++    try t.expectEqual(base + 4, m.cpu.regs.pc);
++    try t.expectEqual(cpu_mod.RunResult.wfe, m.cpu.run(8));
++    try t.expectEqual(@as(u64, 1), m.cpu.core.icount);
++    m.cpu.wakeEvent();
++    try t.expectEqual(cpu_mod.RunResult.wfi, m.cpu.run(8));
++    try t.expect(m.cpu.send_event);
++    try t.expectEqual(base + 16, m.cpu.regs.pc);
++    m.cpu.setIrq(true); // Masked IRQ still wakes WFI, without taking it.
++    try t.expectEqual(cpu_mod.RunResult.budget, m.cpu.run(1));
++    try t.expectEqual(base + 20, m.cpu.regs.pc);
++}
++
++test "system CPU WFE consumes a preexisting event before checking the EL0 trap control" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ 0xd503_205f, 0xd503_205f });
++    m.cpu.setPstate(0);
++    m.cpu.wakeEvent();
++    const consumed = m.cpu.step();
++    try t.expect(consumed.retired and !consumed.exception and !m.cpu.event);
++    const trapped = m.cpu.step();
++    try t.expect(!trapped.retired and trapped.exception);
++    try t.expectEqual(state.syndrome(1, 1), m.cpu.sys.esr_el1);
++    try t.expectEqual(base + 4, m.cpu.sys.elr_el1);
++}
++
++test "system CPU counter event stream wakes WFE on selected rising and falling transitions" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ 0xd503_205f, 0xd503_201f, 0xd503_205f });
++    m.cpu.sys.cntkctl_el1 = 4 | (2 << 4); // Enable, rising bit2.
++    try t.expectEqual(@as(?u64, 4), m.cpu.eventDelay());
++    try t.expectEqual(cpu_mod.RunResult.wfe, m.cpu.run(1));
++    try t.expectEqual(@as(?u64, 3), m.cpu.eventDelay());
++    m.cpu.setCounter(3);
++    try t.expect(!m.cpu.event);
++    try t.expect(m.cpu.step().retired); // Tick 4 sets event and resumes NOP.
++    try t.expect(m.cpu.sleeping == null and !m.cpu.event);
++    try t.expectEqual(base + 8, m.cpu.regs.pc);
++    m.cpu.sys.cntkctl_el1 |= 8; // Falling bit2, at tick8.
++    try t.expectEqual(@as(?u64, 4), m.cpu.eventDelay());
++    try t.expectEqual(cpu_mod.RunResult.wfe, m.cpu.run(1));
++    m.cpu.setCounter(8); // Scheduler can jump to an edge while all PEs sleep.
++    try t.expect(m.cpu.event);
++}
++
++test "system CPU CNTFRQ EL0 access follows either enabled counter control" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{mrs(R.cntfrq, 0)});
++    for (0..4) |ctl| {
++        m.cpu.regs.pc = base;
++        m.cpu.setPstate(0);
++        m.cpu.sys.cntkctl_el1 = ctl;
++        const result = m.cpu.step();
++        if (ctl == 0) {
++            try t.expect(result.exception and !result.retired);
++            try t.expectEqual(@as(u64, 0x18), m.cpu.sys.esr_el1 >> 26);
++        } else {
++            try t.expect(result.retired and !result.exception);
++            try t.expectEqual(@as(u64, 100_000_000), m.cpu.regs.x[0]);
++        }
++    }
++}
++
++test "system CPU IRQ vectors save next instruction and respect masks" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ 0xd503_201f, 0xd503_201f });
++    m.cpu.setIrq(true);
++    _ = m.cpu.step(); // Reset masks IRQ.
++    try t.expectEqual(base + 4, m.cpu.regs.pc);
++    m.cpu.pstate &= ~P.i;
++    const result = m.cpu.step();
++    try t.expect(result.exception and !result.retired);
++    try t.expectEqual(base + 0xa80, m.cpu.regs.pc);
++    try t.expectEqual(base + 4, m.cpu.sys.elr_el1);
++    try t.expect(m.cpu.pstate & P.i != 0);
++}
++
++test "system CPU precise external data and instruction aborts" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{0xf940_0020}); // ldr x0,[x1]
++    m.cpu.regs.x[0] = 0xcafe;
++    m.cpu.regs.x[1] = 0x1234_0000;
++    const result = m.cpu.step();
++    try t.expect(result.exception and !result.retired);
++    try t.expectEqual(@as(u64, 0xcafe), m.cpu.regs.x[0]);
++    try t.expectEqual(@as(u64, 0x1234_0000), m.cpu.sys.far_el1);
++    try t.expectEqual(@as(u64, 0x25), m.cpu.sys.esr_el1 >> 26);
++    try t.expectEqual(@as(u64, 0x10), m.cpu.sys.esr_el1 & 0x3f);
++    m.cpu.regs.pc = 0x1234_0000;
++    _ = m.cpu.step();
++    try t.expectEqual(@as(u64, 0x21), m.cpu.sys.esr_el1 >> 26);
++    try t.expectEqual(@as(u64, 0x1234_0000), m.cpu.sys.elr_el1);
++}
++
++test "system CPU PC SP and atomic alignment faults have architectural syndromes" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.cpu.regs.pc = base + 1;
++    const pc_fault = m.cpu.step();
++    try t.expect(pc_fault.exception and !pc_fault.retired);
++    try t.expectEqual(state.syndrome(0x22, 0), m.cpu.sys.esr_el1);
++    try t.expectEqual(base + 1, m.cpu.sys.elr_el1);
++    try t.expectEqual(base + 1, m.cpu.sys.far_el1);
++
++    m.code(0, &.{0xf900_03e0}); // STR X0,[SP].
++    m.cpu.regs.pc = base;
++    m.cpu.regs.sp = base + 0x1001;
++    m.cpu.sys.sctlr_el1 |= state.Sctlr.sa;
++    const sp_fault = m.cpu.step();
++    try t.expect(sp_fault.exception and !sp_fault.retired);
++    try t.expectEqual(state.syndrome(0x26, 0), m.cpu.sys.esr_el1);
++    try t.expectEqual(base, m.cpu.sys.elr_el1);
++
++    // Both the read and write parts of an atomic RMW require alignment:
++    // WnR is 0 because a read would generate the reported fault as well.
++    for ([_]u32{ 0xc8e0_fc22, 0xf8e0_0022 }) |inst| { // CASAL/LDADDAL X0,X2,[X1].
++        m.code(0, &.{inst});
++        m.cpu.regs.pc = base;
++        m.cpu.regs.x[0] = 0x5555;
++        m.cpu.regs.x[1] = base + 0x1001;
++        m.cpu.regs.x[2] = 0xaaaa;
++        const atomic_fault = m.cpu.step();
++        try t.expect(atomic_fault.exception and !atomic_fault.retired);
++        try t.expectEqual(state.syndrome(0x25, 0x21), m.cpu.sys.esr_el1);
++        try t.expectEqual(base + 0x1001, m.cpu.sys.far_el1);
++        try t.expectEqual(@as(u64, 0x5555), m.cpu.regs.x[0]);
++        try t.expectEqual(@as(u64, 0xaaaa), m.cpu.regs.x[2]);
++    }
++}
++
++test "system CPU FP trap and complete decoder FP NEON execution" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ 0x1e62_2820, 0x4f00_e5e3, 0x4e20_5863 }); // fadd d0,d1,d2; movi v3.16b,#15; cnt v3.16b,v3.16b
++    m.cpu.regs.v[1] = @as(u64, @bitCast(@as(f64, 1.5)));
++    m.cpu.regs.v[2] = @as(u64, @bitCast(@as(f64, 2.25)));
++    const trapped = m.cpu.step();
++    try t.expect(trapped.exception and !trapped.retired);
++    try t.expectEqual(state.syndrome(7, 0), m.cpu.sys.esr_el1);
++    m.cpu.sys.cpacr_el1 = 3 << 20;
++    m.cpu.regs.pc = base;
++    _ = m.cpu.run(3);
++    try t.expectEqual(@as(u128, @as(u64, @bitCast(@as(f64, 3.75)))), m.cpu.regs.v[0]);
++    const lanes: [16]u8 = @bitCast(m.cpu.regs.v[3]);
++    for (lanes) |v| try t.expectEqual(@as(u8, 4), v);
++}
++
++test "system CPU timer registers use machine clock and signed TVAL" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ msr(R.cntp_tval, 0), msr(R.cntp_ctl, 1), mrs(R.cntp_ctl, 2), mrs(R.cntvct, 3) });
++    m.cpu.setCounter(100);
++    m.cpu.regs.x[0] = 10;
++    m.cpu.regs.x[1] = 1;
++    _ = m.cpu.run(4);
++    try t.expectEqual(@as(u64, 111), m.cpu.sys.cntp_cval_el0);
++    try t.expectEqual(@as(u64, 1), m.cpu.regs.x[2]);
++    try t.expectEqual(@as(u64, 104), m.cpu.regs.x[3]);
++    try t.expect(!m.cpu.timerPending(false));
++    m.cpu.setCounter(111);
++    try t.expect(m.cpu.timerPending(false));
++    m.cpu.regs.pc = base;
++    m.cpu.regs.x[0] = 0xffff_ffff;
++    _ = m.cpu.step();
++    try t.expectEqual(@as(u64, 111), m.cpu.sys.cntp_cval_el0);
++    try t.expect(m.cpu.timerPending(false));
++    // CVAL comparison is unsigned, even though TVAL is signed. Arm's
++    // Generic Timer definition explicitly permits underflow to a far-future
++    // CVAL when a negative TVAL's magnitude exceeds the current counter.
++    m.cpu.setCounter(0);
++    m.cpu.regs.pc = base;
++    m.cpu.regs.x[0] = 0xffff_fffe;
++    _ = m.cpu.step();
++    try t.expectEqual(std.math.maxInt(u64), m.cpu.sys.cntp_cval_el0);
++    try t.expect(!m.cpu.timerPending(false));
++    m.cpu.setCounter(std.math.maxInt(u64));
++    try t.expect(m.cpu.timerPending(false));
++    m.cpu.setCounter(0);
++    try t.expect(!m.cpu.timerPending(false));
++}
++
++test "system CPU HVC SMC exit only from EL1 and ordinary exceptions stay internal" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ 0xd400_0002, 0xd400_0003 });
++    try t.expectEqual(cpu_mod.RunResult.hvc, m.cpu.run(10));
++    try t.expectEqual(base + 4, m.cpu.regs.pc);
++    try t.expectEqual(cpu_mod.RunResult.smc, m.cpu.run(10));
++    m.cpu.regs.pc = base;
++    m.cpu.setPstate(0);
++    const result = m.cpu.step();
++    try t.expect(result.exception and result.reason == null and !result.retired);
++    try t.expectEqual(state.syndrome(0, 0), m.cpu.sys.esr_el1);
++}
++
++test "system CPU illegal ERET leaves EL unchanged and faults at return address" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{0xd69f_03e0});
++    m.cpu.sys.spsr_el1 = 0x10; // AArch32 is absent from the advertised profile.
++    m.cpu.sys.elr_el1 = base + 4;
++    const returned = m.cpu.step();
++    try t.expect(returned.retired and !returned.exception);
++    try t.expectEqual(@as(u2, 1), m.cpu.currentEl());
++    try t.expect(m.cpu.pstate & P.il != 0);
++    const faulted = m.cpu.step();
++    try t.expect(faulted.exception and !faulted.retired);
++    try t.expectEqual(base + 4, m.cpu.sys.elr_el1);
++    try t.expectEqual(state.syndrome(0, 0), m.cpu.sys.esr_el1);
++}
++
++fn enablePhysicalTimerInterrupt(gic: *gic_mod.Gic) !void {
++    const dist = gic_mod.distributor_base;
++    const redist = gic_mod.redistributor_base;
++    const sgi = redist + 0x10000;
++    try t.expect(gic.writeMmio(0, dist, 4, 2)); // GICD_CTLR.EnableGrp1.
++    try t.expect(gic.writeMmio(0, redist + 0x14, 4, 0)); // GICR_WAKER awake.
++    try t.expect(gic.writeMmio(0, sgi + 0x80, 4, 1 << 30)); // IGROUPR0.
++    try t.expect(gic.writeMmio(0, sgi + 0x100, 4, 1 << 30)); // ISENABLER0.
++    try t.expect(gic.writeMmio(0, sgi + 0x400 + 30, 1, 0x80)); // IPRIORITYR.
++    try t.expect(gic.writeSysreg(0, gic_mod.Register.pmr, 0xff));
++    try t.expect(gic.writeSysreg(0, gic_mod.Register.igrpen1, 1));
++}
++
++test "system CPU GIC timer wakes WFI and guest IAR EOI ERET resumes execution" {
++    var m = try Machine.init();
++    defer m.deinit();
++    var gic = gic_mod.Gic.init(1);
++    try enablePhysicalTimerInterrupt(&gic);
++    m.cpu.gic = &gic;
++    m.code(0, &.{ msr(R.cntp_tval, 0), msr(R.cntp_ctl, 1), 0xd503_42ff, 0xd503_207f, 0xd280_0aa6 });
++    m.code(0xa80, &.{ mrs(gic_mod.Register.iar1, 4), msr(R.cntp_ctl, 31), msr(gic_mod.Register.eoir1, 4), 0xd69f_03e0 });
++    m.cpu.setCounter(100);
++    m.cpu.regs.x[0] = 6;
++    m.cpu.regs.x[1] = 1;
++    try t.expectEqual(cpu_mod.RunResult.wfi, m.cpu.run(20));
++    try t.expectEqual(base + 16, m.cpu.regs.pc);
++    try t.expectEqual(@as(u64, 107), m.cpu.sys.cntp_cval_el0);
++    try t.expect(!gic.irqPending(0));
++    m.cpu.setCounter(106);
++    try t.expectEqual(cpu_mod.RunResult.budget, m.cpu.run(6));
++    try t.expectEqual(@as(u64, 30), m.cpu.regs.x[4]);
++    try t.expectEqual(@as(u64, 0x55), m.cpu.regs.x[6]);
++    try t.expectEqual(base + 20, m.cpu.regs.pc);
++    try t.expectEqual(base + 16, m.cpu.sys.elr_el1);
++    try t.expectEqual(@as(u64, 0), m.cpu.pstate & P.i);
++    try t.expect(!gic.irqPending(0));
++    try t.expectEqual(@as(?u64, gic_mod.spurious), gic.readSysreg(0, gic_mod.Register.hppir1));
++}
++
++test "system CPU inaccessible IAR reads and writes never acknowledge a GIC interrupt" {
++    var m = try Machine.init();
++    defer m.deinit();
++    var gic = gic_mod.Gic.init(1);
++    try enablePhysicalTimerInterrupt(&gic);
++    m.cpu.gic = &gic;
++    m.cpu.sys.cntp_ctl_el0 = 1;
++    m.cpu.sys.cntp_cval_el0 = 0;
++    m.code(0, &.{msr(gic_mod.Register.iar1, 0)}); // Read-only.
++    try t.expect(m.cpu.step().exception);
++    try t.expectEqual(state.syndrome(0, 0), m.cpu.sys.esr_el1);
++    try t.expectEqual(@as(?u64, 30), gic.readSysreg(0, gic_mod.Register.hppir1));
++    m.cpu.regs.pc = base;
++    m.cpu.setPstate(P.daif);
++    m.code(0, &.{mrs(gic_mod.Register.iar1, 0)}); // EL0 is UNDEFINED.
++    try t.expect(m.cpu.step().exception);
++    try t.expectEqual(state.syndrome(0, 0), m.cpu.sys.esr_el1);
++    try t.expectEqual(@as(?u64, 30), gic.readSysreg(0, gic_mod.Register.hppir1));
++    m.cpu.regs.pc = base;
++    try t.expect(m.cpu.step().retired); // Exception entry restored EL1h.
++    try t.expectEqual(@as(u64, 30), m.cpu.regs.x[0]);
++    try t.expectEqual(@as(?u64, gic_mod.spurious), gic.readSysreg(0, gic_mod.Register.hppir1));
++}
++
++test "system CPU feature reads expose only attached GIC and reject absent debug semantics" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.code(0, &.{ mrs(R.id_aa64pfr0, 0), mrs(R.id_aa64dfr0, 1) });
++    try t.expect(m.cpu.step().retired);
++    try t.expectEqual(@as(u64, 0x11), m.cpu.regs.x[0]);
++    try t.expect(m.cpu.step().exception);
++    try t.expectEqual(state.syndrome(0, 0), m.cpu.sys.esr_el1);
++    var gic = gic_mod.Gic.init(1);
++    m.cpu.gic = &gic;
++    m.cpu.reset(base);
++    try t.expect(m.cpu.gic == &gic);
++    try t.expect(m.cpu.step().retired);
++    try t.expectEqual(@as(u64, 0x0100_0011), m.cpu.regs.x[0]);
++}
++
++test "system CPU cache-maintenance faults set CM and WnR while DC ZVA is a store" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.cpu.regs.x[0] = 0x3000_0000; // Unassigned physical memory.
++    for ([_]u32{ 0xd508_7620, 0xd50b_7a20 }) |inst| { // DC IVAC/CVAC X0.
++        m.code(0, &.{inst});
++        m.cpu.regs.pc = base;
++        try t.expect(m.cpu.step().exception);
++        try t.expectEqual(state.syndrome(0x25, 0x10 | (1 << 9) | (1 << 8) | (1 << 6)), m.cpu.sys.esr_el1);
++        try t.expectEqual(@as(u64, 0x3000_0000), m.cpu.sys.far_el1);
++    }
++    m.code(0, &.{0xd50b_7420}); // DC ZVA X0.
++    m.cpu.regs.pc = base;
++    try t.expect(m.cpu.step().exception);
++    try t.expectEqual(state.syndrome(0x25, 0x21 | (1 << 6)), m.cpu.sys.esr_el1);
++
++    // DC ZVA must fault on Device memory even when aligned; with a Normal
++    // mapping it zeroes exactly the containing 64-byte block.
++    m.identityNormal();
++    @memset(m.ram[0x4fc0..0x5080], 0xaa);
++    m.cpu.regs.pc = base;
++    m.cpu.regs.x[0] = base + 0x5023;
++    try t.expect(m.cpu.step().retired);
++    for (m.ram[0x5000..0x5040]) |v| try t.expectEqual(@as(u8, 0), v);
++    try t.expectEqual(@as(u8, 0xaa), m.ram[0x4fff]);
++    try t.expectEqual(@as(u8, 0xaa), m.ram[0x5040]);
++}
+diff --git a/src/system/gic.zig b/src/system/gic.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..e213a25b84b57ef32fbf9bde10eba4fd69f9c1c7
+--- /dev/null
++++ b/src/system/gic.zig
+@@ -0,0 +1,756 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel contributors
++//! Deterministic GICv3 wired-interrupt profile: one Security state, affinity
++//! routing, two PEs, 16 SGIs + 16 PPIs per PE and 96 SPIs. Five priority
++//! bits, Group 0/FIQ and Group 1/IRQ, split/combined EOI, no LPIs or ITS.
++//! The cooperative machine executor owns this state; no concurrent calls.
++//! Register layout and state transitions follow Arm IHI 0069. Unsupported
++//! register spaces do not become successful dummy device transactions.
++
++const std = @import("std");
++const core = @import("../cpu/core.zig");
++const state = @import("state.zig");
++
++pub const distributor_base: u64 = 0x0800_0000;
++pub const redistributor_base: u64 = 0x080a_0000;
++pub const redistributor_stride: u64 = 0x0002_0000;
++pub const max_cpus = 2;
++pub const intid_count = 128;
++pub const spurious: u32 = 1023;
++const priority_mask: u8 = 0xf8;
++const no_owner: u8 = 0xff;
++
++pub const Register = struct {
++    pub const pmr = state.sysreg(3, 0, 4, 6, 0);
++    pub const iar0 = state.sysreg(3, 0, 12, 8, 0);
++    pub const eoir0 = state.sysreg(3, 0, 12, 8, 1);
++    pub const hppir0 = state.sysreg(3, 0, 12, 8, 2);
++    pub const bpr0 = state.sysreg(3, 0, 12, 8, 3);
++    pub const apr0 = state.sysreg(3, 0, 12, 8, 4);
++    pub const apr1 = state.sysreg(3, 0, 12, 9, 0);
++    pub const dir = state.sysreg(3, 0, 12, 11, 1);
++    pub const rpr = state.sysreg(3, 0, 12, 11, 3);
++    pub const sgi1r = state.sysreg(3, 0, 12, 11, 5);
++    pub const sgi0r = state.sysreg(3, 0, 12, 11, 7);
++    pub const iar1 = state.sysreg(3, 0, 12, 12, 0);
++    pub const eoir1 = state.sysreg(3, 0, 12, 12, 1);
++    pub const hppir1 = state.sysreg(3, 0, 12, 12, 2);
++    pub const bpr1 = state.sysreg(3, 0, 12, 12, 3);
++    pub const ctlr = state.sysreg(3, 0, 12, 12, 4);
++    pub const sre = state.sysreg(3, 0, 12, 12, 5);
++    pub const igrpen0 = state.sysreg(3, 0, 12, 12, 6);
++    pub const igrpen1 = state.sysreg(3, 0, 12, 12, 7);
++};
++
++/// Pure recognition: checking an encoding must never read IAR and acknowledge.
++pub fn isSysreg(encoding: u16) bool {
++    return switch (encoding) {
++        Register.pmr, Register.iar0, Register.eoir0, Register.hppir0, Register.bpr0, Register.apr0, Register.apr1, Register.dir, Register.rpr, Register.sgi0r, Register.sgi1r, Register.iar1, Register.eoir1, Register.hppir1, Register.bpr1, Register.ctlr, Register.sre, Register.igrpen0, Register.igrpen1 => true,
++        else => false,
++    };
++}
++
++const Interrupt = struct {
++    enabled: bool = false,
++    group1: bool = false,
++    pending_latch: bool = false,
++    asserted: bool = false,
++    edge: bool = false,
++    active: bool = false,
++    owner: u8 = no_owner,
++    priority: u8 = 0,
++    route: u64 = 0,
++
++    fn pending(self: *const Interrupt) bool {
++        return self.pending_latch or (!self.edge and self.asserted);
++    }
++
++    fn setLevel(self: *Interrupt, high: bool) void {
++        if (self.edge and high and !self.asserted) self.pending_latch = true;
++        self.asserted = high;
++    }
++};
++
++const CpuInterface = struct {
++    pmr: u8 = 0,
++    bpr0: u3 = 2,
++    // The Non-secure BPR1 encoding is offset by one from BPR0.
++    bpr1: u3 = 3,
++    ctlr: u2 = 0,
++    group_enable: [2]bool = .{ false, false },
++    apr: [2]u32 = .{ 0, 0 },
++    sleeping: bool = true,
++
++    fn runningPriority(self: *const CpuInterface) u8 {
++        const active = self.apr[0] | self.apr[1];
++        return if (active == 0) 0xff else @as(u8, @intCast(@ctz(active))) * 8;
++    }
++
++    fn groupPriority(self: *const CpuInterface, priority: u8, group: u1) u8 {
++        const shift: u4 = if (group == 0 or self.ctlr & 1 != 0)
++            @as(u4, self.bpr0) + 1
++        else
++            self.bpr1;
++        return priority & @as(u8, @truncate(@as(u16, 0xff) << shift));
++    }
++};
++
++pub const Gic = struct {
++    cpu_count: u32 = 1,
++    group_enable: [2]bool = .{ false, false },
++    private: [max_cpus][32]Interrupt = undefined,
++    spi: [intid_count - 32]Interrupt = undefined,
++    cpu: [max_cpus]CpuInterface = undefined,
++
++    pub fn init(cpu_count: u32) Gic {
++        std.debug.assert(cpu_count >= 1 and cpu_count <= max_cpus);
++        var result: Gic = .{ .cpu_count = cpu_count };
++        result.reset();
++        return result;
++    }
++
++    pub fn reset(self: *Gic) void {
++        self.group_enable = .{ false, false };
++        for (&self.spi) |*irq| irq.* = .{};
++        for (0..max_cpus) |cpu| self.resetCpu(@intCast(cpu));
++    }
++
++    pub fn resetCpu(self: *Gic, cpu: u32) void {
++        if (cpu >= max_cpus) return;
++        self.cpu[cpu] = .{};
++        for (&self.private[cpu], 0..) |*irq, id| irq.* = .{ .edge = id < 16 };
++        for (&self.spi) |*irq| {
++            if (irq.active and irq.owner == cpu) {
++                irq.active = false;
++                irq.owner = no_owner;
++            }
++        }
++    }
++
++    fn interrupt(self: *Gic, cpu: u32, id: u32) ?*Interrupt {
++        if (cpu >= self.cpu_count or id >= intid_count) return null;
++        return if (id < 32) &self.private[cpu][id] else &self.spi[id - 32];
++    }
++
++    pub fn setPpi(self: *Gic, cpu: u32, id: u32, high: bool) void {
++        if (id < 16 or id >= 32 or cpu >= self.cpu_count) return;
++        self.private[cpu][id].setLevel(high);
++    }
++
++    pub fn setSpi(self: *Gic, id: u32, high: bool) void {
++        if (id < 32 or id >= intid_count) return;
++        self.spi[id - 32].setLevel(high);
++    }
++
++    fn targets(irq: *const Interrupt, cpu: u32) bool {
++        // This profile has only Aff0=0,1. With No1N=1, IRM is RAZ/WI
++        // and the written affinity explicitly selects the destination.
++        return irq.route == cpu;
++    }
++
++    fn highestPending(self: *const Gic, cpu: u32) u32 {
++        if (cpu >= self.cpu_count or self.cpu[cpu].sleeping) return spurious;
++        var best: u32 = spurious;
++        var best_priority: u16 = 256;
++        for (0..intid_count) |index| {
++            const irq = if (index < 32) &self.private[cpu][index] else &self.spi[index - 32];
++            const group = @intFromBool(irq.group1);
++            if (!self.group_enable[group] or !self.cpu[cpu].group_enable[group] or
++                !irq.enabled or irq.active or !irq.pending()) continue;
++            if (index >= 32 and !targets(irq, cpu)) continue;
++            // Equal priorities select the lowest INTID, deterministically.
++            if (irq.priority < best_priority) {
++                best = @intCast(index);
++                best_priority = irq.priority;
++            }
++        }
++        return best;
++    }
++
++    fn highestForGroup(self: *const Gic, cpu: u32, group: u1) u32 {
++        // IAR/HPPIR select across both enabled groups before applying the
++        // register's group view. A lower-priority interrupt must not be
++        // acknowledged through the other register while the best is pending.
++        const id = self.highestPending(cpu);
++        if (id == spurious) return id;
++        const irq = if (id < 32) &self.private[cpu][id] else &self.spi[id - 32];
++        return if (@intFromBool(irq.group1) == group) id else spurious;
++    }
++
++    fn deliverable(self: *const Gic, cpu: u32, group: u1) u32 {
++        const id = self.highestForGroup(cpu, group);
++        if (id == spurious) return id;
++        const irq = if (id < 32) &self.private[cpu][id] else &self.spi[id - 32];
++        const interface = &self.cpu[cpu];
++        if (irq.priority >= interface.pmr) return spurious;
++        if (interface.groupPriority(irq.priority, group) >= interface.runningPriority()) return spurious;
++        return id;
++    }
++
++    pub fn irqPending(self: *const Gic, cpu: u32) bool {
++        return self.deliverable(cpu, 1) != spurious;
++    }
++
++    pub fn fiqPending(self: *const Gic, cpu: u32) bool {
++        return self.deliverable(cpu, 0) != spurious;
++    }
++
++    fn acknowledge(self: *Gic, cpu: u32, group: u1) u32 {
++        const id = self.deliverable(cpu, group);
++        if (id == spurious) return id;
++        const irq = self.interrupt(cpu, id).?;
++        irq.pending_latch = false;
++        irq.active = true;
++        irq.owner = @intCast(cpu);
++        const priority = self.cpu[cpu].groupPriority(irq.priority, group);
++        self.cpu[cpu].apr[group] |= @as(u32, 1) << @as(u5, @intCast(priority >> 3));
++        return id;
++    }
++
++    fn deactivate(self: *Gic, cpu: u32, id: u32) void {
++        const irq = self.interrupt(cpu, id) orelse return;
++        if (!irq.active or irq.owner != cpu) return;
++        irq.active = false;
++        irq.owner = no_owner;
++        // A still asserted level becomes deliverable again. Edge sources
++        // need a new edge or software-pending write, including while active.
++    }
++
++    fn eoi(self: *Gic, cpu: u32, group: u1, id: u32) void {
++        const irq = self.interrupt(cpu, id) orelse return;
++        if (!irq.active or irq.owner != cpu or @intFromBool(irq.group1) != group) return;
++        const active = &self.cpu[cpu].apr[group];
++        if (active.* != 0) active.* &= active.* - 1; // drop highest active group priority
++        if (self.cpu[cpu].ctlr & 2 == 0) self.deactivate(cpu, id);
++    }
++
++    fn sendSgi(self: *Gic, sender: u32, value: u64, group: u1) void {
++        const id: u4 = @truncate(value >> 24);
++        const broadcast = value & (@as(u64, 1) << 40) != 0;
++        // Aff1..3 and range selector must match this two-PE topology.
++        const affinity = value & 0x00ff_f0ff_00ff_0000;
++        for (0..self.cpu_count) |cpu| {
++            const chosen = if (broadcast) cpu != sender else affinity == 0 and value & (@as(u64, 1) << @as(u6, @intCast(cpu))) != 0;
++            if (!chosen) continue;
++            const irq = &self.private[cpu][id];
++            // DS=1 removes Security-state restrictions. SGI1R can also
++            // generate Group 0 SGIs; SGI0R remains restricted to Group 0.
++            if (group == 1 or !irq.group1) irq.pending_latch = true;
++        }
++    }
++
++    pub fn readSysreg(self: *Gic, cpu: u32, encoding: u16) ?u64 {
++        if (cpu >= self.cpu_count) return null;
++        const interface = &self.cpu[cpu];
++        return switch (encoding) {
++            Register.pmr => interface.pmr,
++            Register.iar0 => self.acknowledge(cpu, 0),
++            Register.iar1 => self.acknowledge(cpu, 1),
++            Register.hppir0 => self.highestForGroup(cpu, 0),
++            Register.hppir1 => self.highestForGroup(cpu, 1),
++            Register.bpr0 => interface.bpr0,
++            Register.bpr1 => if (interface.ctlr & 1 != 0) @min(@as(u4, interface.bpr0) + 1, 7) else interface.bpr1,
++            Register.apr0 => interface.apr[0],
++            Register.apr1 => interface.apr[1],
++            Register.rpr => interface.runningPriority(),
++            Register.ctlr => (4 << 8) | @as(u64, interface.ctlr), // five priority bits, 16-bit CPU INTIDs
++            Register.sre => 7, // SRE/DIB/DFB RAO/WI: no legacy interface/bypass
++            Register.igrpen0 => @intFromBool(interface.group_enable[0]),
++            Register.igrpen1 => @intFromBool(interface.group_enable[1]),
++            else => null, // including write-only SGI/EOI/DIR registers
++        };
++    }
++
++    pub fn writeSysreg(self: *Gic, cpu: u32, encoding: u16, value: u64) bool {
++        if (cpu >= self.cpu_count) return false;
++        const interface = &self.cpu[cpu];
++        switch (encoding) {
++            Register.pmr => interface.pmr = @as(u8, @truncate(value)) & priority_mask,
++            Register.bpr0 => interface.bpr0 = @max(@as(u3, @truncate(value)), 2),
++            Register.bpr1 => if (interface.ctlr & 1 == 0) {
++                interface.bpr1 = @max(@as(u3, @truncate(value)), 3);
++            },
++            Register.apr0 => interface.apr[0] = @truncate(value),
++            Register.apr1 => interface.apr[1] = @truncate(value),
++            Register.ctlr => interface.ctlr = @truncate(value),
++            Register.sre => {}, // fixed system-register interface
++            Register.igrpen0 => interface.group_enable[0] = value & 1 != 0,
++            Register.igrpen1 => interface.group_enable[1] = value & 1 != 0,
++            Register.eoir0 => self.eoi(cpu, 0, @truncate(value & 0x00ff_ffff)),
++            Register.eoir1 => self.eoi(cpu, 1, @truncate(value & 0x00ff_ffff)),
++            Register.dir => if (interface.ctlr & 2 != 0) {
++                self.deactivate(cpu, @truncate(value & 0x00ff_ffff));
++            },
++            Register.sgi0r => self.sendSgi(cpu, value, 0),
++            Register.sgi1r => self.sendSgi(cpu, value, 1),
++            else => return false,
++        }
++        return true;
++    }
++
++    const Region = union(enum) {
++        distributor: u32,
++        redistributor: struct { cpu: u32, offset: u32 },
++    };
++
++    fn region(self: *const Gic, pa: u64, size: u8) ?Region {
++        if (size != 1 and size != 2 and size != 4 and size != 8) return null;
++        if (pa & (size - 1) != 0) return null;
++        if (pa >= distributor_base and pa - distributor_base <= 0x10000 - @as(u64, size))
++            return .{ .distributor = @intCast(pa - distributor_base) };
++        if (pa >= redistributor_base) {
++            const off = pa - redistributor_base;
++            if (off / redistributor_stride < self.cpu_count and off % redistributor_stride <= redistributor_stride - size)
++                return .{ .redistributor = .{ .cpu = @intCast(off / redistributor_stride), .offset = @intCast(off % redistributor_stride) } };
++        }
++        return null;
++    }
++
++    fn bankRegister(offset: u32, size: u8, redist: bool) bool {
++        if (offset >= 0x400 and offset + size <= (if (redist) @as(u32, 0x420) else 0x800)) return size <= 4;
++        if (size != 4) return false;
++        if (redist) return switch (offset) {
++            0x80, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380, 0xc00, 0xc04, 0xd00, 0xe00 => true,
++            else => false,
++        };
++        return (offset >= 0x80 and offset < 0x400) or (offset >= 0x800 and offset < 0xc00) or
++            (offset >= 0xc00 and offset < 0xd80) or (offset >= 0xe00 and offset < 0xf00);
++    }
++
++    pub fn probeMmio(self: *const Gic, requester: u32, pa: u64, size: u8, access: core.Access) bool {
++        if (requester >= self.cpu_count or access == .exec) return false;
++        const r = self.region(pa, size) orelse return false;
++        return switch (r) {
++            .distributor => |off| blk: {
++                if (off >= 0x6000 and off + size <= 0x8000) break :blk size == 4 or size == 8;
++                if (bankRegister(off, size, false)) break :blk true;
++                if (size != 4) break :blk false;
++                break :blk off == 0 or off == 4 or off == 8 or off == 0xc or off == 0x10 or (off >= 0xffd0 and off <= 0xfffc);
++            },
++            .redistributor => |rdr| blk: {
++                const off = rdr.offset;
++                if (off >= 0x10000) break :blk bankRegister(off - 0x10000, size, true);
++                if (off == 8 and size == 8) break :blk true;
++                if (size != 4) break :blk false;
++                break :blk off == 0 or off == 4 or off == 8 or off == 0xc or off == 0x10 or off == 0x14 or (off >= 0xffd0 and off <= 0xfffc);
++            },
++        };
++    }
++
++    fn idRegister(offset: u32) u32 {
++        return switch (offset) {
++            0xffe8 => 0x30, // GICv3 architecture, no borrowed vendor identity
++            0xfff0 => 0x0d,
++            0xfff4 => 0xf0,
++            0xfff8 => 0x05,
++            0xfffc => 0xb1,
++            else => 0,
++        };
++    }
++
++    fn bankIrq(self: *Gic, cpu: u32, id: u32, redist: bool) ?*Interrupt {
++        if (redist) return if (id < 32) &self.private[cpu][id] else null;
++        // ARE is fixed enabled: legacy banked SGI/PPI registers are RAZ/WI.
++        return if (id >= 32 and id < intid_count) &self.spi[id - 32] else null;
++    }
++
++    fn readBank(self: *Gic, cpu: u32, offset: u32, size: u8, redist: bool) u64 {
++        var value: u64 = 0;
++        if (offset >= 0x400 and offset < 0x800) {
++            for (0..size) |i| {
++                if (self.bankIrq(cpu, offset - 0x400 + @as(u32, @intCast(i)), redist)) |irq|
++                    value |= @as(u64, irq.priority) << @as(u6, @intCast(i * 8));
++            }
++            return value;
++        }
++        if (offset >= 0xc00 and offset < 0xd00) {
++            const first = (offset - 0xc00) * 4;
++            for (0..16) |i| {
++                if (self.bankIrq(cpu, first + @as(u32, @intCast(i)), redist)) |irq|
++                    if (irq.edge) {
++                        value |= @as(u64, 2) << @as(u6, @intCast(i * 2));
++                    };
++            }
++            return value;
++        }
++        if (offset >= 0x80 and offset < 0x400) {
++            const bank = offset & ~@as(u32, 0x7f);
++            const first = (offset & 0x7f) * 8;
++            for (0..32) |i| {
++                const irq = self.bankIrq(cpu, first + @as(u32, @intCast(i)), redist) orelse continue;
++                const bit = switch (bank) {
++                    0x80 => irq.group1,
++                    0x100, 0x180 => irq.enabled,
++                    0x200, 0x280 => irq.pending(),
++                    0x300, 0x380 => irq.active,
++                    else => false,
++                };
++                if (bit) value |= @as(u64, 1) << @as(u6, @intCast(i));
++            }
++        }
++        // ITARGETSR is unused with ARE=1. IGRPMODR/NSACR are RAZ/WI
++        // when there is a single Security state.
++        return value;
++    }
++
++    fn writeBank(self: *Gic, cpu: u32, offset: u32, size: u8, value: u64, redist: bool) void {
++        if (offset >= 0x400 and offset < 0x800) {
++            for (0..size) |i| {
++                if (self.bankIrq(cpu, offset - 0x400 + @as(u32, @intCast(i)), redist)) |irq|
++                    irq.priority = @as(u8, @truncate(value >> @as(u6, @intCast(i * 8)))) & priority_mask;
++            }
++            return;
++        }
++        if (offset >= 0xc00 and offset < 0xd00) {
++            const first = (offset - 0xc00) * 4;
++            for (0..16) |i| {
++                const id = first + @as(u32, @intCast(i));
++                const irq = self.bankIrq(cpu, id, redist) orelse continue;
++                if (id >= 16) irq.edge = value & (@as(u64, 2) << @as(u6, @intCast(i * 2))) != 0;
++            }
++            return;
++        }
++        if (offset >= 0x80 and offset < 0x400) {
++            const bank = offset & ~@as(u32, 0x7f);
++            const first = (offset & 0x7f) * 8;
++            for (0..32) |i| {
++                const irq = self.bankIrq(cpu, first + @as(u32, @intCast(i)), redist) orelse continue;
++                const bit = value & (@as(u64, 1) << @as(u6, @intCast(i))) != 0;
++                if (bank == 0x80) {
++                    irq.group1 = bit;
++                    continue;
++                }
++                if (!bit) continue;
++                switch (bank) {
++                    0x100 => irq.enabled = true,
++                    0x180 => irq.enabled = false,
++                    0x200 => irq.pending_latch = true,
++                    0x280 => irq.pending_latch = false,
++                    0x300 => {
++                        irq.active = true;
++                        irq.owner = @intCast(cpu);
++                    },
++                    0x380 => {
++                        irq.active = false;
++                        irq.owner = no_owner;
++                    },
++                    else => {},
++                }
++            }
++        }
++    }
++
++    pub fn readMmio(self: *Gic, requester: u32, pa: u64, size: u8) ?u64 {
++        if (!self.probeMmio(requester, pa, size, .read)) return null;
++        switch (self.region(pa, size).?) {
++            .distributor => |off| {
++                if (bankRegister(off, size, false)) return self.readBank(requester, off, size, false);
++                if (off >= 0x6000 and off < 0x8000) {
++                    const id = (off - 0x6000) / 8;
++                    if (id < 32 or id >= intid_count) return 0;
++                    const value = self.spi[id - 32].route;
++                    return if (size == 8) value else @as(u32, @truncate(value >> @as(u6, @intCast((off & 4) * 8))));
++                }
++                return switch (off) {
++                    0 => 0x50 | @as(u64, @intFromBool(self.group_enable[0])) | (@as(u64, @intFromBool(self.group_enable[1])) << 1),
++                    4 => 3 | (9 << 19) | (1 << 25), // 128 IDs, 10-bit ID range, no 1-of-N; no LPIs/ITS/MSI
++                    8 => 0x0100_0000,
++                    else => idRegister(off),
++                };
++            },
++            .redistributor => |rdr| {
++                const off = rdr.offset;
++                if (off >= 0x10000) return self.readBank(rdr.cpu, off - 0x10000, size, true);
++                const typer = (@as(u64, rdr.cpu) << 32) | (@as(u64, rdr.cpu) << 8) | (if (rdr.cpu + 1 == self.cpu_count) @as(u64, 1 << 4) else 0);
++                return switch (off) {
++                    4 => 0x0100_0000,
++                    8 => if (size == 8) typer else @as(u32, @truncate(typer)),
++                    0xc => typer >> 32,
++                    0x14 => if (self.cpu[rdr.cpu].sleeping) 6 else 0,
++                    else => idRegister(off),
++                };
++            },
++        }
++    }
++
++    pub fn writeMmio(self: *Gic, requester: u32, pa: u64, size: u8, value: u64) bool {
++        if (!self.probeMmio(requester, pa, size, .write)) return false;
++        switch (self.region(pa, size).?) {
++            .distributor => |off| {
++                if (bankRegister(off, size, false)) {
++                    self.writeBank(requester, off, size, value, false);
++                } else if (off >= 0x6000 and off < 0x8000) {
++                    const id = (off - 0x6000) / 8;
++                    if (id >= 32 and id < intid_count) {
++                        const route = &self.spi[id - 32].route;
++                        if (size == 8) {
++                            route.* = value;
++                        } else {
++                            const shift: u6 = @intCast((off & 4) * 8);
++                            route.* = (route.* & ~(@as(u64, 0xffff_ffff) << shift)) | (@as(u64, @as(u32, @truncate(value))) << shift);
++                        }
++                        route.* &= 0x0000_00ff_00ff_ffff; // IRM RAZ/WI, No1N=1
++                    }
++                } else if (off == 0) {
++                    self.group_enable = .{ value & 1 != 0, value & 2 != 0 };
++                }
++            },
++            .redistributor => |rdr| {
++                if (rdr.offset >= 0x10000) {
++                    self.writeBank(rdr.cpu, rdr.offset - 0x10000, size, value, true);
++                } else if (rdr.offset == 0x14) {
++                    // This synchronous model has no in-flight IRI bus work;
++                    // quiescence completes with the requested transition.
++                    self.cpu[rdr.cpu].sleeping = value & 2 != 0;
++                }
++            },
++        }
++        return true;
++    }
++};
++
++fn ready(g: *Gic, cpu: u32) !void {
++    try std.testing.expect(g.writeMmio(cpu, distributor_base, 4, 3));
++    try std.testing.expect(g.writeMmio(cpu, redistributor_base + @as(u64, cpu) * redistributor_stride + 0x14, 4, 0));
++    try std.testing.expect(g.writeMmio(cpu, redistributor_base + @as(u64, cpu) * redistributor_stride + 0x10080, 4, 0xffff_ffff));
++    try std.testing.expect(g.writeSysreg(cpu, Register.pmr, 0xff));
++    try std.testing.expect(g.writeSysreg(cpu, Register.igrpen1, 1));
++}
++
++fn privateEnable(g: *Gic, cpu: u32, id: u5, priority: u8) !void {
++    const base = redistributor_base + @as(u64, cpu) * redistributor_stride + 0x10000;
++    try std.testing.expect(g.writeMmio(cpu, base + 0x400 + id, 1, priority));
++    try std.testing.expect(g.writeMmio(cpu, base + 0x100, 4, @as(u32, 1) << id));
++}
++
++test "system GIC discovery reports actual topology and no LPI ITS MSI" {
++    var g = Gic.init(2);
++    const typer = g.readMmio(0, distributor_base + 4, 4).?;
++    try std.testing.expectEqual(@as(u64, 3), typer & 31);
++    try std.testing.expectEqual(@as(u64, 0), typer & ((1 << 10) | (1 << 16) | (1 << 17) | (1 << 18)));
++    try std.testing.expect(typer & (1 << 25) != 0);
++    try std.testing.expectEqual(@as(u64, 0x50), g.readMmio(0, distributor_base, 4).?);
++    try std.testing.expectEqual(@as(u64, 0x30), g.readMmio(0, distributor_base + 0xffe8, 4).?);
++    try std.testing.expectEqual(@as(u64, 0), g.readMmio(0, redistributor_base + 8, 8).?);
++    try std.testing.expectEqual((@as(u64, 1) << 32) | (1 << 8) | 16, g.readMmio(0, redistributor_base + redistributor_stride + 8, 8).?);
++    try std.testing.expectEqual(@as(u64, 7), g.readSysreg(0, Register.sre).?);
++    try std.testing.expectEqual(@as(u64, 4), (g.readSysreg(0, Register.ctlr).? >> 8) & 7);
++    try std.testing.expect(!g.probeMmio(0, distributor_base + 0x40, 4, .write)); // no message-based SETSPI
++    try std.testing.expect(!g.probeMmio(0, redistributor_base + 0x70, 8, .write)); // no LPI tables
++    try std.testing.expect(!g.probeMmio(0, distributor_base + 1, 4, .read));
++    try std.testing.expect(g.readSysreg(0, Register.eoir1) == null);
++    try std.testing.expect(!g.writeSysreg(0, Register.iar1, 0));
++}
++
++test "system GIC pending survives masks enables and redistributor sleep" {
++    var g = Gic.init(2);
++    g.setPpi(0, 30, true);
++    try std.testing.expect(!g.irqPending(0));
++    try ready(&g, 0);
++    try privateEnable(&g, 0, 30, 0x80);
++    try std.testing.expect(g.irqPending(0));
++    try std.testing.expect(!g.irqPending(1));
++    try std.testing.expect(g.writeSysreg(0, Register.pmr, 0x80));
++    try std.testing.expect(!g.irqPending(0)); // equal priority is masked
++    try std.testing.expectEqual(@as(u64, 30), g.readSysreg(0, Register.hppir1).?);
++    try std.testing.expectEqual(@as(u64, spurious), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.pmr, 0x88));
++    try std.testing.expect(g.irqPending(0));
++    try std.testing.expect(g.writeSysreg(0, Register.igrpen1, 0));
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expect(g.writeSysreg(0, Register.igrpen1, 1));
++    try std.testing.expect(g.writeMmio(0, redistributor_base + 0x14, 4, 2));
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 6), g.readMmio(0, redistributor_base + 0x14, 4).?);
++    try std.testing.expect(g.writeMmio(0, redistributor_base + 0x14, 4, 0));
++    try std.testing.expect(g.irqPending(0));
++    try std.testing.expect(g.writeMmio(0, distributor_base, 4, 0));
++    try std.testing.expect(!g.irqPending(0));
++}
++
++test "system GIC IAR acknowledges and level interrupt repends after EOI" {
++    var g = Gic.init(1);
++    try ready(&g, 0);
++    try privateEnable(&g, 0, 27, 0x80);
++    g.setPpi(0, 27, true);
++    try std.testing.expect(isSysreg(Register.iar1));
++    try std.testing.expect(g.irqPending(0)); // recognition has no effects
++    try std.testing.expectEqual(@as(u64, 27), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 0x80), g.readSysreg(0, Register.rpr).?);
++    try std.testing.expectEqual(@as(u64, 1) << 16, g.readSysreg(0, Register.apr1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.eoir1, 27));
++    try std.testing.expect(g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 27), g.readSysreg(0, Register.iar1).?);
++    g.setPpi(0, 27, false);
++    try std.testing.expect(g.writeSysreg(0, Register.eoir1, 27));
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 0xff), g.readSysreg(0, Register.rpr).?);
++    try std.testing.expectEqual(@as(u64, 0), g.readMmio(0, redistributor_base + 0x10300, 4).?);
++}
++
++test "system GIC split EOI drops priority before DIR deactivates" {
++    var g = Gic.init(1);
++    try ready(&g, 0);
++    try privateEnable(&g, 0, 30, 0x80);
++    try std.testing.expect(g.writeSysreg(0, Register.ctlr, 2));
++    g.setPpi(0, 30, true);
++    try std.testing.expectEqual(@as(u64, 30), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.eoir1, 30));
++    try std.testing.expectEqual(@as(u64, 0xff), g.readSysreg(0, Register.rpr).?);
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 1) << 30, g.readMmio(0, redistributor_base + 0x10300, 4).?);
++    try std.testing.expect(g.writeSysreg(0, Register.dir, 30));
++    try std.testing.expect(g.irqPending(0));
++}
++
++test "system GIC edge state clear and edges while active" {
++    var g = Gic.init(1);
++    try ready(&g, 0);
++    try privateEnable(&g, 0, 20, 0x40);
++    const config = redistributor_base + 0x10c04;
++    try std.testing.expect(g.writeMmio(0, config, 4, 2 << 8)); // PPI20 edge
++    g.setPpi(0, 20, true);
++    try std.testing.expect(g.irqPending(0));
++    try std.testing.expect(g.writeMmio(0, redistributor_base + 0x10280, 4, 1 << 20));
++    try std.testing.expect(!g.irqPending(0));
++    g.setPpi(0, 20, true); // unchanged high level is not another edge
++    try std.testing.expect(!g.irqPending(0));
++    g.setPpi(0, 20, false);
++    g.setPpi(0, 20, true);
++    try std.testing.expectEqual(@as(u64, 20), g.readSysreg(0, Register.iar1).?);
++    g.setPpi(0, 20, false);
++    g.setPpi(0, 20, true); // new edge while active is retained
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expect(g.writeSysreg(0, Register.eoir1, 20));
++    try std.testing.expect(g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 20), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.eoir1, 20));
++    try std.testing.expect(!g.irqPending(0));
++}
++
++test "system GIC priority nesting and binary point govern preemption" {
++    var g = Gic.init(1);
++    try ready(&g, 0);
++    try privateEnable(&g, 0, 1, 0x80);
++    try privateEnable(&g, 0, 2, 0x40);
++    try privateEnable(&g, 0, 3, 0x88);
++    try std.testing.expect(g.writeSysreg(0, Register.bpr1, 5)); // low five bits are subpriority
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (1 << 24) | 1));
++    try std.testing.expectEqual(@as(u64, 1), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (3 << 24) | 1));
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (2 << 24) | 1));
++    try std.testing.expect(g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 2), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expectEqual(@as(u64, 0x40), g.readSysreg(0, Register.rpr).?);
++    try std.testing.expect(g.writeSysreg(0, Register.eoir1, 2));
++    try std.testing.expectEqual(@as(u64, 0x80), g.readSysreg(0, Register.rpr).?);
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expect(g.writeSysreg(0, Register.eoir1, 1));
++    try std.testing.expectEqual(@as(u64, 3), g.readSysreg(0, Register.iar1).?);
++}
++
++test "system GIC SGI affinity targets and broadcast exclude sender" {
++    var g = Gic.init(2);
++    for (0..2) |cpu| {
++        try ready(&g, @intCast(cpu));
++        try privateEnable(&g, @intCast(cpu), 5, 0x80);
++    }
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (5 << 24) | (1 << 1)));
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expect(g.irqPending(1));
++    try std.testing.expectEqual(@as(u64, 5), g.readSysreg(1, Register.iar1).?);
++    try std.testing.expect(g.writeSysreg(1, Register.eoir1, 5));
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (5 << 24) | (1 << 16) | 3));
++    try std.testing.expect(!g.irqPending(0) and !g.irqPending(1));
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (@as(u64, 1) << 40) | (5 << 24)));
++    try std.testing.expect(!g.irqPending(0) and g.irqPending(1));
++    try std.testing.expectEqual(@as(u64, 0xaaaa_aaaa), g.readMmio(0, redistributor_base + 0x10c00, 4).?);
++}
++
++test "system GIC SPI affinity routes to one CPU and preserves active ownership" {
++    var g = Gic.init(2);
++    try ready(&g, 0);
++    try ready(&g, 1);
++    try std.testing.expect(g.writeMmio(0, distributor_base + 0x84, 4, 1 << 8)); // SPI40 Group1
++    try std.testing.expect(g.writeMmio(0, distributor_base + 0x104, 4, 1 << 8));
++    try std.testing.expect(g.writeMmio(0, distributor_base + 0x400 + 40, 1, 0x80));
++    try std.testing.expect(g.writeMmio(0, distributor_base + 0x6000 + 40 * 8, 8, 1));
++    try std.testing.expect(g.writeMmio(0, distributor_base + 0x6000 + 40 * 8, 8, (1 << 31) | 1));
++    try std.testing.expectEqual(@as(u64, 1), g.readMmio(0, distributor_base + 0x6000 + 40 * 8, 8).?);
++    g.setSpi(40, true);
++    try std.testing.expect(!g.irqPending(0) and g.irqPending(1));
++    try std.testing.expectEqual(@as(u64, 40), g.readSysreg(1, Register.iar1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.eoir1, 40)); // wrong CPU cannot deactivate
++    try std.testing.expect(!g.irqPending(1));
++    try std.testing.expect(g.writeSysreg(1, Register.eoir1, 40));
++    try std.testing.expect(g.irqPending(1));
++    try std.testing.expect(g.writeMmio(0, distributor_base + 0x184, 4, 1 << 8));
++    try std.testing.expect(!g.irqPending(1));
++}
++
++test "system GIC group0 uses FIQ and independent enable and acknowledge" {
++    var g = Gic.init(1);
++    try ready(&g, 0);
++    try privateEnable(&g, 0, 1, 0x40);
++    try std.testing.expect(g.writeMmio(0, redistributor_base + 0x10080, 4, 0));
++    try std.testing.expect(g.writeSysreg(0, Register.igrpen0, 1));
++    try std.testing.expect(g.writeSysreg(0, Register.sgi0r, (1 << 24) | 1));
++    try std.testing.expect(!g.irqPending(0) and g.fiqPending(0));
++    try std.testing.expectEqual(@as(u64, spurious), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expectEqual(@as(u64, 1), g.readSysreg(0, Register.iar0).?);
++    try std.testing.expect(g.writeSysreg(0, Register.eoir0, 1));
++    try std.testing.expect(!g.fiqPending(0));
++}
++
++test "system GIC groups arbitrate one highest pending interrupt before acknowledge" {
++    var g = Gic.init(1);
++    try ready(&g, 0);
++    try privateEnable(&g, 0, 1, 0x40);
++    try privateEnable(&g, 0, 2, 0x80);
++    try std.testing.expect(g.writeMmio(0, redistributor_base + 0x10080, 4, 1 << 2));
++    try std.testing.expect(g.writeSysreg(0, Register.igrpen0, 1));
++    // In the single Security state SGI1R may target either interrupt group.
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (1 << 24) | 1));
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (2 << 24) | 1));
++    try std.testing.expect(g.fiqPending(0) and !g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 1), g.readSysreg(0, Register.hppir0).?);
++    try std.testing.expectEqual(@as(u64, spurious), g.readSysreg(0, Register.hppir1).?);
++    try std.testing.expectEqual(@as(u64, spurious), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expectEqual(@as(u64, 1), g.readSysreg(0, Register.iar0).?);
++    // HPPIR observes a pending interrupt even while its priority cannot preempt.
++    try std.testing.expectEqual(@as(u64, 2), g.readSysreg(0, Register.hppir1).?);
++    try std.testing.expectEqual(@as(u64, spurious), g.readSysreg(0, Register.iar1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.eoir0, 1));
++    try std.testing.expect(!g.fiqPending(0) and g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, spurious), g.readSysreg(0, Register.iar0).?);
++    // Disabling a pending group lets the other enabled group arbitrate.
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (1 << 24) | 1));
++    try std.testing.expect(g.writeSysreg(0, Register.igrpen0, 0));
++    try std.testing.expect(g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 2), g.readSysreg(0, Register.iar1).?);
++}
++
++test "system GIC priority width APR context and reset state are coherent" {
++    var g = Gic.init(2);
++    try ready(&g, 0);
++    try privateEnable(&g, 0, 1, 0x87);
++    try std.testing.expectEqual(@as(u64, 0x80), g.readMmio(0, redistributor_base + 0x10401, 1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.bpr0, 0));
++    try std.testing.expect(g.writeSysreg(0, Register.bpr1, 0));
++    try std.testing.expectEqual(@as(u64, 2), g.readSysreg(0, Register.bpr0).?);
++    try std.testing.expectEqual(@as(u64, 3), g.readSysreg(0, Register.bpr1).?);
++    try std.testing.expect(g.writeSysreg(0, Register.apr1, 1 << 8));
++    try std.testing.expectEqual(@as(u64, 0x40), g.readSysreg(0, Register.rpr).?);
++    try std.testing.expect(g.writeSysreg(0, Register.sgi1r, (1 << 24) | 1));
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expect(g.writeSysreg(0, Register.apr1, 0));
++    try std.testing.expect(g.irqPending(0));
++    g.resetCpu(0);
++    try std.testing.expect(!g.irqPending(0));
++    try std.testing.expectEqual(@as(u64, 0), g.readSysreg(0, Register.pmr).?);
++    try std.testing.expectEqual(@as(u64, 6), g.readMmio(0, redistributor_base + 0x14, 4).?);
++    g.reset();
++    try std.testing.expectEqual(@as(u64, 0x50), g.readMmio(0, distributor_base, 4).?);
++}
+diff --git a/src/system/memory.zig b/src/system/memory.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..36124abfeb8dc5b51133869eac6ad3e389bf95bd
+--- /dev/null
++++ b/src/system/memory.zig
+@@ -0,0 +1,873 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel contributors
++//! AArch64 EL1 stage-1 translation and the checked system physical bus.
++//! Guest addresses are never pointers. RAM, ROM, table walks, atomics and
++//! DMA first resolve against host-supplied slices. The initial profile is
++//! little-endian, 4 KiB granules, 25..48 VA bits, and at most 48 PA bits.
++//! Hardware AF/dirty updates, stage 2, LPA2 and permission indirection are
++//! not advertised. There is deliberately no translation cache yet.
++
++const std = @import("std");
++const builtin = @import("builtin");
++const core = @import("../cpu/core.zig");
++
++pub const Access = core.Access;
++pub const Error = core.Error;
++pub const ram_gpa: u64 = 0x4000_0000;
++pub const control_limit: u64 = 64 << 20;
++pub const page_size: u64 = 4096;
++const page_mask: u64 = page_size - 1;
++const pa_mask: u64 = 0x0000_ffff_ffff_ffff;
++const descriptor_address: u64 = pa_mask & ~page_mask;
++
++pub const Fault = struct {
++    address: u64 = 0,
++    access: Access = .read,
++    status: u6 = 0,
++    level: u2 = 0,
++    external: bool = false,
++    s1ptw: bool = false,
++};
++
++pub const Context = struct {
++    sctlr: u64 = 0,
++    tcr: u64 = 0,
++    ttbr0: u64 = 0,
++    ttbr1: u64 = 0,
++    mair: u64 = 0,
++    el: u2 = 1,
++    pan: bool = false,
++
++    pub fn fromCpu(cpu: anytype) Context {
++        const unprivileged = cpu.unprivileged_access;
++        return .{
++            .sctlr = cpu.sys.sctlr_el1,
++            .tcr = cpu.sys.tcr_el1,
++            .ttbr0 = cpu.sys.ttbr0_el1,
++            .ttbr1 = cpu.sys.ttbr1_el1,
++            .mair = cpu.sys.mair_el1,
++            .el = if (unprivileged) 0 else cpu.currentEl(),
++            .pan = !unprivileged and cpu.pstate & (@as(u64, 1) << 22) != 0,
++        };
++    }
++};
++
++pub const Translation = struct {
++    pa: u64,
++    level: u2 = 0,
++    size: u64 = page_size,
++    attribute: u8 = 0,
++    shareability: u2 = 0,
++    asid: u16 = 0,
++    global: bool = true,
++
++    pub fn device(self: Translation) bool {
++        return self.attribute & 0xf0 == 0;
++    }
++};
++
++/// A successful probe promises the corresponding transaction is supported,
++/// without performing it. All addresses are guest physical addresses.
++/// Callbacks cannot be used for page-table walks, instruction fetch or DMA.
++pub const Mmio = struct {
++    context: *anyopaque,
++    probe: *const fn (*anyopaque, u64, u8, Access) bool,
++    read: *const fn (*anyopaque, u64, u8) ?u64,
++    write: *const fn (*anyopaque, u64, u8, u64) bool,
++};
++
++pub const BusError = error{ Unmapped, ReadOnly, Overflow };
++
++fn fail(fault: anytype, va: u64, access: Access, status: u6, level: u2, external: bool) Error {
++    fault.* = .{ .address = va, .access = access, .status = status, .level = level, .external = external, .s1ptw = false };
++    return error.PageFault;
++}
++
++fn lowMask(bits: u7) u64 {
++    return if (bits >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
++}
++
++/// Checked interval arithmetic, shared by CPU accesses, table walks and DMA.
++pub fn rangeOffset(base: u64, length: u64, address: u64, size: u64) ?u64 {
++    if (length > std.math.maxInt(u64) - base or address < base) return null;
++    const off = address - base;
++    if (off > length or size > length - off) return null;
++    return off;
++}
++
++pub const Memory = struct {
++    ram: []u8,
++    ram_base: u64 = ram_gpa,
++    rom: []const u8 = &.{},
++    rom_base: u64 = 0,
++    mmio: ?Mmio = null,
++
++    pub fn init(ram: []u8) Memory {
++        return .{ .ram = ram };
++    }
++
++    fn backingAllowed(bytes: []const u8) bool {
++        // A system wasm memory is partitioned into private runtime/control
++        // state and explicitly supplied guest backing, even on memory64.
++        return !builtin.cpu.arch.isWasm() or bytes.len == 0 or @intFromPtr(bytes.ptr) >= control_limit;
++    }
++
++    pub fn ramSlice(self: *const Memory, pa: u64, len: u64) ?[]u8 {
++        if (!backingAllowed(self.ram)) return null;
++        const off = rangeOffset(self.ram_base, self.ram.len, pa, len) orelse return null;
++        return self.ram[@intCast(off)..][0..@intCast(len)];
++    }
++
++    pub fn romSlice(self: *const Memory, pa: u64, len: u64) ?[]const u8 {
++        if (!backingAllowed(self.rom)) return null;
++        const off = rangeOffset(self.rom_base, self.rom.len, pa, len) orelse return null;
++        return self.rom[@intCast(off)..][0..@intCast(len)];
++    }
++
++    fn physicalBytes(self: *const Memory, pa: u64, len: u64) ?[]const u8 {
++        if (self.ramSlice(pa, len)) |bytes| return bytes;
++        return self.romSlice(pa, len);
++    }
++
++    /// Physical RAM/ROM access for table walks and device-independent tools.
++    /// Never calls MMIO, even when a hostile page table points at a device.
++    pub fn physicalRead(self: *const Memory, comptime T: type, pa: u64) BusError!T {
++        const bytes = self.physicalBytes(pa, @sizeOf(T)) orelse return error.Unmapped;
++        return std.mem.readInt(T, bytes[0..@sizeOf(T)], .little);
++    }
++
++    pub fn physicalWrite(self: *Memory, comptime T: type, pa: u64, value: T) BusError!void {
++        if (self.ramSlice(pa, @sizeOf(T))) |bytes| {
++            std.mem.writeInt(T, bytes[0..@sizeOf(T)], value, .little);
++            return;
++        }
++        if (self.romSlice(pa, @sizeOf(T)) != null) return error.ReadOnly;
++        return error.Unmapped;
++    }
++
++    /// DMA is confined to guest RAM, including its whole requested extent.
++    pub fn dmaRead(self: *const Memory, pa: u64, out: []u8) BusError!void {
++        const bytes = self.ramSlice(pa, out.len) orelse return error.Unmapped;
++        @memcpy(out, bytes);
++    }
++
++    pub fn dmaWrite(self: *Memory, pa: u64, bytes: []const u8) BusError!void {
++        const dst = self.ramSlice(pa, bytes.len) orelse return error.Unmapped;
++        @memcpy(dst, bytes);
++    }
++
++    /// Translate without accessing the resulting PA. Fault status is the
++    /// architectural FSC, including its level. ASIDs are preserved in the
++    /// result; without a TLB every access observes the current context.
++    pub fn translate(self: *const Memory, ctx: Context, va: u64, access: Access, fault: anytype) Error!Translation {
++        const upper = va & (@as(u64, 1) << 55) != 0;
++        const tbi_bit: u6 = if (upper) 38 else 37;
++        const tbi = ctx.tcr & (@as(u64, 1) << tbi_bit) != 0;
++        const stripped = if (tbi) va & 0x00ff_ffff_ffff_ffff else va;
++        if (ctx.sctlr & 1 == 0) {
++            // TBI applies even with stage 1 disabled. Physical width is
++            // the CPU's 48-bit PARange, not TCR.IPS when M == 0.
++            if (stripped > pa_mask) return fail(fault, va, access, 0, 0, false);
++            return .{ .pa = stripped, .attribute = if (access == .exec) 0x44 else 0, .shareability = 2 };
++        }
++
++        const tsz: u7 = @intCast(if (upper) (ctx.tcr >> 16) & 63 else ctx.tcr & 63);
++        const granule = if (upper) (ctx.tcr >> 30) & 3 else (ctx.tcr >> 14) & 3;
++        // The profile chooses the architecturally permitted level-0
++        // translation fault for an out-of-range TxSZ.
++        if (tsz < 16 or tsz > 39 or granule != (if (upper) @as(u64, 2) else 0))
++            return fail(fault, va, access, 4, 0, false);
++        const va_bits: u7 = 64 - tsz;
++        const top_bits: u7 = if (tbi) 56 else 64;
++        const top_mask = lowMask(top_bits) & ~lowMask(va_bits);
++        if (stripped & top_mask != (if (upper) top_mask else 0))
++            return fail(fault, va, access, 4, 0, false);
++        const epd_bit: u6 = if (upper) 23 else 7;
++        if (ctx.tcr & (@as(u64, 1) << epd_bit) != 0)
++            return fail(fault, va, access, 4, 0, false);
++        const ips: u3 = @truncate(ctx.tcr >> 32);
++        const pa_bits: u7 = switch (ips) {
++            0 => 32,
++            1 => 36,
++            2 => 40,
++            3 => 42,
++            4 => 44,
++            5 => 48,
++            // Unsupported PS encodings cannot widen the advertised CPU.
++            6, 7 => 48,
++        };
++        const output_mask = lowMask(pa_bits);
++        var level: u2 = @intCast(4 - ((va_bits - 4) / 9));
++        const first_shift: u6 = @intCast(12 + 9 * (@as(u7, 3) - level));
++        const first_bits: u7 = va_bits - first_shift;
++        const ttbr = if (upper) ctx.ttbr1 else ctx.ttbr0;
++        if ((ttbr & pa_mask) & ~output_mask != 0)
++            return fail(fault, va, access, 0, 0, false);
++        var table = (ttbr & pa_mask) & ~lowMask(first_bits + 3);
++        var index_mask = lowMask(first_bits);
++        var no_user = false;
++        var read_only = false;
++        var pxn = false;
++        var uxn = false;
++        while (true) {
++            const shift: u6 = @intCast(12 + 9 * (@as(u7, 3) - level));
++            const descriptor_pa = table + ((stripped >> shift) & index_mask) * 8;
++            const desc = self.physicalRead(u64, descriptor_pa) catch
++                return fail(fault, va, access, 0x14 | @as(u6, level), level, true);
++            const kind = desc & 3;
++            if (kind & 1 == 0 or (kind == 1 and (level == 0 or level == 3)))
++                return fail(fault, va, access, 4 | @as(u6, level), level, false);
++            const address = desc & descriptor_address;
++            if (address & ~output_mask != 0)
++                return fail(fault, va, access, @as(u6, level), level, false);
++            if (kind == 3 and level < 3) {
++                // Hierarchical restrictions can remove permissions only.
++                no_user = no_user or desc & (@as(u64, 1) << 61) != 0;
++                read_only = read_only or desc & (@as(u64, 1) << 62) != 0;
++                pxn = pxn or desc & (@as(u64, 1) << 59) != 0;
++                uxn = uxn or desc & (@as(u64, 1) << 60) != 0;
++                table = address;
++                index_mask = 511;
++                level += 1;
++                continue;
++            }
++            if (desc & (1 << 10) == 0)
++                return fail(fault, va, access, 8 | @as(u6, level), level, false);
++            const user = !no_user and desc & (1 << 6) != 0;
++            const writable = !read_only and desc & (1 << 7) == 0;
++            pxn = pxn or desc & (@as(u64, 1) << 53) != 0;
++            uxn = uxn or desc & (@as(u64, 1) << 54) != 0;
++            const el0 = ctx.el == 0;
++            const permitted = switch (access) {
++                .read => (!el0 or user) and !(ctx.pan and !el0 and user),
++                .write => writable and (!el0 or user) and !(ctx.pan and !el0 and user),
++                .exec => if (el0)
++                    user and !uxn and !(ctx.sctlr & (1 << 19) != 0 and writable)
++                else
++                    !pxn and !(user and writable) and !(ctx.sctlr & (1 << 19) != 0 and writable),
++            };
++            if (!permitted)
++                return fail(fault, va, access, 12 | @as(u6, level), level, false);
++            const leaf_mask = lowMask(shift);
++            const attribute_index: u6 = @intCast(((desc >> 2) & 7) * 8);
++            const asid_ttbr = if (ctx.tcr & (1 << 22) != 0) ctx.ttbr1 else ctx.ttbr0;
++            const asid_mask: u16 = if (ctx.tcr & (@as(u64, 1) << 36) != 0) 0xffff else 0xff;
++            return .{
++                .pa = (address & ~leaf_mask) | (stripped & leaf_mask),
++                .level = level,
++                .size = leaf_mask + 1,
++                .attribute = @truncate(ctx.mair >> attribute_index),
++                .shareability = @truncate(desc >> 8),
++                .asid = @as(u16, @truncate(asid_ttbr >> 48)) & asid_mask,
++                .global = desc & (1 << 11) == 0,
++            };
++        }
++    }
++
++    pub fn addressTranslate(self: *const Memory, cpu: anytype, va: u64, access: Access, el0: bool) Error!u64 {
++        var ctx = Context.fromCpu(cpu);
++        ctx.el = if (el0) 0 else 1;
++        ctx.pan = false;
++        return (try self.translate(ctx, va, access, &cpu.fault)).pa;
++    }
++
++    const Piece = struct { translation: Translation, va: u64, size: u8, device: bool };
++    const Plan = struct { pieces: [2]Piece = undefined, count: u2 = 0 };
++
++    fn checkedPiece(self: *const Memory, tr: Translation, va: u64, size: u8, access: Access, fault: anytype) Error!Piece {
++        if (self.ramSlice(tr.pa, size) != null)
++            return .{ .translation = tr, .va = va, .size = size, .device = false };
++        if (self.romSlice(tr.pa, size) != null) {
++            if (access == .write) return fail(fault, va, access, 0x10, tr.level, true);
++            return .{ .translation = tr, .va = va, .size = size, .device = false };
++        }
++        if (access != .exec) {
++            if (self.mmio) |mmio| {
++                if (mmio.probe(mmio.context, tr.pa, size, access))
++                    return .{ .translation = tr, .va = va, .size = size, .device = true };
++            }
++        }
++        return fail(fault, va, access, 0x10, tr.level, true);
++    }
++
++    fn plan(self: *const Memory, ctx: Context, va: u64, size: u8, access: Access, fault: anytype) Error!Plan {
++        std.debug.assert(size > 0 and size <= 16);
++        if (access != .exec and ctx.sctlr & 2 != 0 and va & (size - 1) != 0)
++            return fail(fault, va, access, 0x21, 0, false);
++        const tr = try self.translate(ctx, va, access, fault);
++        if (access != .exec and tr.device() and va & (size - 1) != 0)
++            return fail(fault, va, access, 0x21, tr.level, false);
++        const first: u8 = @intCast(@min(size, page_size - (va & page_mask)));
++        var result: Plan = .{};
++        result.pieces[0] = try self.checkedPiece(tr, va, first, access, fault);
++        result.count = 1;
++        if (first < size) {
++            if (va > std.math.maxInt(u64) - @as(u64, first))
++                return fail(fault, va, access, 4, 0, false);
++            const next_va = va + first;
++            const next = try self.translate(ctx, next_va, access, fault);
++            result.pieces[1] = try self.checkedPiece(next, next_va, size - first, access, fault);
++            result.count = 2;
++            // Device transactions are never split into byte accesses or
++            // performed before validating all participating normal pages.
++            if (tr.device() or next.device() or result.pieces[0].device or result.pieces[1].device)
++                return fail(fault, va, access, 0x21, tr.level, false);
++        }
++        return result;
++    }
++
++    pub fn loadValue(self: *const Memory, comptime T: type, ctx: Context, va: u64, access: Access, fault: anytype) Error!T {
++        const request = try self.plan(ctx, va, @sizeOf(T), access, fault);
++        if (request.pieces[0].device) {
++            const p = request.pieces[0];
++            const mmio = self.mmio.?;
++            const value = mmio.read(mmio.context, p.translation.pa, @sizeOf(T)) orelse
++                return fail(fault, va, access, 0x10, p.translation.level, true);
++            return @truncate(value);
++        }
++        var buf: [@sizeOf(T)]u8 = undefined;
++        var done: usize = 0;
++        for (request.pieces[0..request.count]) |piece| {
++            const bytes = self.physicalBytes(piece.translation.pa, piece.size).?;
++            @memcpy(buf[done..][0..piece.size], bytes);
++            done += piece.size;
++        }
++        return std.mem.readInt(T, &buf, .little);
++    }
++
++    pub fn storeValue(self: *Memory, comptime T: type, ctx: Context, va: u64, value: T, fault: anytype) Error!void {
++        const request = try self.plan(ctx, va, @sizeOf(T), .write, fault);
++        if (request.pieces[0].device) {
++            const p = request.pieces[0];
++            const mmio = self.mmio.?;
++            if (!mmio.write(mmio.context, p.translation.pa, @sizeOf(T), value))
++                return fail(fault, va, .write, 0x10, p.translation.level, true);
++            return;
++        }
++        var buf: [@sizeOf(T)]u8 = undefined;
++        std.mem.writeInt(T, &buf, value, .little);
++        var done: usize = 0;
++        for (request.pieces[0..request.count]) |piece| {
++            const bytes = self.ramSlice(piece.translation.pa, piece.size).?;
++            @memcpy(bytes, buf[done..][0..piece.size]);
++            done += piece.size;
++        }
++    }
++
++    pub fn load(self: *const Memory, cpu: anytype, comptime T: type, va: u64) Error!T {
++        return self.loadValue(T, Context.fromCpu(cpu), va, .read, &cpu.fault);
++    }
++
++    pub fn store(self: *Memory, cpu: anytype, comptime T: type, va: u64, value: T) Error!void {
++        return self.storeValue(T, Context.fromCpu(cpu), va, value, &cpu.fault);
++    }
++
++    pub fn fetch(self: *const Memory, cpu: anytype, va: u64) Error!u32 {
++        return self.loadValue(u32, Context.fromCpu(cpu), va, .exec, &cpu.fault);
++    }
++
++    pub fn probe(self: *const Memory, cpu: anytype, va: u64, access: Access) Error!void {
++        _ = try self.plan(Context.fromCpu(cpu), va, 1, access, &cpu.fault);
++    }
++
++    /// Preflight composite memory instructions without executing MMIO.
++    /// Device composite accesses require their own architectural transaction
++    /// implementation; they are not decomposed into guessed byte writes.
++    pub fn probeRange(self: *const Memory, cpu: anytype, va: u64, len: u64, access: Access) Error!void {
++        if (len == 0) return;
++        var done: u64 = 0;
++        while (done < len) {
++            if (va > std.math.maxInt(u64) - done)
++                return fail(&cpu.fault, va, access, 4, 0, false);
++            const at = va + done;
++            const tr = try self.translate(Context.fromCpu(cpu), at, access, &cpu.fault);
++            const bytes = @min(len - done, page_size - (at & page_mask));
++            const mapped = if (access == .write) self.ramSlice(tr.pa, bytes) != null else self.physicalBytes(tr.pa, bytes) != null;
++            if (!mapped) return fail(&cpu.fault, at, access, 0x10, tr.level, true);
++            done += bytes;
++        }
++    }
++
++    /// Validate every scalar access of a composite instruction, including
++    /// alignment after translation changes its memory type. Probing just
++    /// the containing pages misses a later Device alignment fault and can
++    /// allow an earlier store to commit. MMIO composites remain unsupported.
++    pub fn probeElements(self: *const Memory, cpu: anytype, va: u64, len: u64, element_size: u8, access: Access) Error!void {
++        std.debug.assert(element_size != 0 and element_size <= 16 and
++            std.math.isPowerOfTwo(element_size) and len % element_size == 0);
++        var done: u64 = 0;
++        while (done < len) : (done += element_size) {
++            if (va > std.math.maxInt(u64) - done)
++                return fail(&cpu.fault, va, access, 4, 0, false);
++            const at = va + done;
++            const request = try self.plan(Context.fromCpu(cpu), at, element_size, access, &cpu.fault);
++            for (request.pieces[0..request.count]) |piece| {
++                if (piece.device) return fail(&cpu.fault, at, access, 0x10, piece.translation.level, true);
++            }
++        }
++    }
++
++    fn atomicPtr(self: *Memory, cpu: anytype, comptime T: type, va: u64, access: Access) Error!*allowzero align(1) T {
++        const size = @sizeOf(T);
++        if (va & (size - 1) != 0)
++            return fail(&cpu.fault, va, access, 0x21, 0, false);
++        const tr = try self.translate(Context.fromCpu(cpu), va, access, &cpu.fault);
++        // Device exclusives and ROM cannot return writable host pointers.
++        // RAM mappings declared Device are rejected too.
++        if (tr.device()) return fail(&cpu.fault, va, access, 0x10, tr.level, true);
++        const bytes = self.ramSlice(tr.pa, size) orelse
++            return fail(&cpu.fault, va, access, 0x10, tr.level, true);
++        if (@intFromPtr(bytes.ptr) & (size - 1) != 0)
++            return fail(&cpu.fault, va, access, 0x21, tr.level, false);
++        return @ptrCast(bytes.ptr);
++    }
++
++    pub fn readPtr(self: *Memory, cpu: anytype, comptime T: type, va: u64) Error!*allowzero align(1) T {
++        return self.atomicPtr(cpu, T, va, .read);
++    }
++
++    pub fn rmwPtr(self: *Memory, cpu: anytype, comptime T: type, va: u64) Error!*allowzero align(1) T {
++        // LSE RMW faults report a read when the read part itself would
++        // fault. STLR/STXR use this pointer API too, but are plain writes.
++        if (cpu.atomic_rmw) _ = try self.atomicPtr(cpu, T, va, .read);
++        return self.atomicPtr(cpu, T, va, .write);
++    }
++};
++
++const TestMachine = struct {
++    bytes: []align(4096) u8,
++    memory: Memory,
++    ctx: Context,
++    fault: Fault = .{},
++
++    fn init() !TestMachine {
++        const bytes = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), 64 << 10);
++        @memset(bytes, 0);
++        return .{
++            .bytes = bytes,
++            .memory = Memory.init(bytes),
++            .ctx = .{
++                .sctlr = 1,
++                .tcr = 16 | (@as(u64, 16) << 16) | (@as(u64, 2) << 30) | (@as(u64, 5) << 32),
++                .ttbr0 = ram_gpa,
++                .ttbr1 = ram_gpa,
++                .mair = 0xff,
++            },
++        };
++    }
++
++    fn deinit(self: *TestMachine) void {
++        std.testing.allocator.free(self.bytes);
++    }
++
++    fn entry(level: u2, va: u64) u64 {
++        const shift: u6 = @intCast(12 + 9 * (@as(u7, 3) - level));
++        return ram_gpa + @as(u64, level) * page_size + ((va >> shift) & 511) * 8;
++    }
++
++    fn page(self: *TestMachine, va: u64, pa: u64, attrs: u64) !void {
++        for (0..3) |level| {
++            try self.memory.physicalWrite(u64, entry(@intCast(level), va), (ram_gpa + (level + 1) * page_size) | 3);
++        }
++        try self.memory.physicalWrite(u64, entry(3, va), pa | 3 | (1 << 10) | attrs);
++    }
++
++    fn check(self: *TestMachine, va: u64, access: Access) Error!Translation {
++        return self.memory.translate(self.ctx, va, access, &self.fault);
++    }
++
++    fn expectFault(self: *TestMachine, va: u64, access: Access, status: u6) !void {
++        try std.testing.expectError(error.PageFault, self.check(va, access));
++        try std.testing.expectEqual(status, self.fault.status);
++        try std.testing.expectEqual(va, self.fault.address);
++        try std.testing.expectEqual(access, self.fault.access);
++    }
++};
++
++test "system bus keeps guest PA separate from backing and protects ROM and DMA" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    const rom = [_]u8{ 0x11, 0x22, 0x33, 0x44 };
++    m.memory.rom = &rom;
++    try std.testing.expectEqual(@as(u32, 0x44332211), try m.memory.physicalRead(u32, 0));
++    try std.testing.expectError(error.ReadOnly, m.memory.physicalWrite(u32, 0, 0));
++    try std.testing.expectError(error.Unmapped, m.memory.physicalRead(u64, control_limit));
++    try std.testing.expectError(error.Unmapped, m.memory.physicalRead(u8, @intFromPtr(m.bytes.ptr)));
++    try m.memory.physicalWrite(u64, ram_gpa + 8, 0x1122334455667788);
++    try std.testing.expectEqual(@as(u64, 0x1122334455667788), try m.memory.physicalRead(u64, ram_gpa + 8));
++    var out = [_]u8{0xaa} ** 8;
++    try std.testing.expectError(error.Unmapped, m.memory.dmaRead(ram_gpa + m.bytes.len - 4, &out));
++    try std.testing.expectEqualSlices(u8, &([_]u8{0xaa} ** 8), &out);
++    try std.testing.expectError(error.Unmapped, m.memory.dmaWrite(0, &out));
++    try std.testing.expectError(error.Unmapped, m.memory.dmaWrite(std.math.maxInt(u64) - 3, &out));
++    try std.testing.expect(rangeOffset(std.math.maxInt(u64) - 3, 8, 0, 1) == null);
++    try std.testing.expect(rangeOffset(16, 8, 23, 2) == null);
++}
++
++test "system bus RAM offsets above 4 GiB do not alias low RAM" {
++    if (@bitSizeOf(usize) < 64 or builtin.os.tag != .linux) return error.SkipZigTest;
++    // Virtual allocation: touch only two pages, not four GiB of physical RAM.
++    const high: u64 = (@as(u64, 1) << 32) + 4096;
++    const bytes = try std.posix.mmap(null, high + 4096, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }, -1, 0);
++    defer std.posix.munmap(bytes);
++    var memory = Memory.init(bytes);
++    try memory.physicalWrite(u64, ram_gpa + 4096, 0x1122334455667788);
++    try memory.physicalWrite(u64, ram_gpa + high, 0xfedcba9876543210);
++    try std.testing.expectEqual(@as(u64, 0x1122334455667788), try memory.physicalRead(u64, ram_gpa + 4096));
++    try std.testing.expectEqual(@as(u64, 0xfedcba9876543210), try memory.physicalRead(u64, ram_gpa + high));
++    try std.testing.expectEqual(@intFromPtr(bytes.ptr) + high, @intFromPtr(memory.ramSlice(ram_gpa + high, 8).?.ptr));
++}
++
++test "system MMU disabled checks physical width, TBI, and device alignment" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    m.ctx.sctlr = 0;
++    try std.testing.expectEqual(ram_gpa, (try m.check(ram_gpa, .read)).pa);
++    try m.expectFault(@as(u64, 1) << 48, .read, 0);
++    m.ctx.tcr |= @as(u64, 1) << 37;
++    try std.testing.expectEqual(ram_gpa, (try m.check(0xab00_0000_4000_0000, .read)).pa);
++    try std.testing.expectError(error.PageFault, m.memory.loadValue(u32, m.ctx, ram_gpa + 1, .read, &m.fault));
++    try std.testing.expectEqual(@as(u6, 0x21), m.fault.status);
++}
++
++test "system MMU four-level page translation and little endian scalar accesses" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    const tr = try m.check(0x1234, .read);
++    try std.testing.expectEqual(ram_gpa + 0x8234, tr.pa);
++    try std.testing.expectEqual(@as(u2, 3), tr.level);
++    try std.testing.expectEqual(@as(u64, 4096), tr.size);
++    try m.memory.storeValue(u64, m.ctx, 0x1010, 0x1122334455667788, &m.fault);
++    try std.testing.expectEqual(@as(u8, 0x88), m.bytes[0x8010]);
++    try std.testing.expectEqual(@as(u64, 0x1122334455667788), try m.memory.loadValue(u64, m.ctx, 0x1010, .read, &m.fault));
++}
++
++test "system MMU reports translation, AF and permission faults at exact levels" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    for (0..4) |level| {
++        try m.page(0x1000, ram_gpa + 0x8000, 0);
++        try m.memory.physicalWrite(u64, TestMachine.entry(@intCast(level), 0x1000), 0);
++        try m.expectFault(0x1234, .read, @intCast(4 + level));
++        try std.testing.expectEqual(@as(u2, @intCast(level)), m.fault.level);
++    }
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    try m.memory.physicalWrite(u64, TestMachine.entry(3, 0x1000), ram_gpa + 0x8000 | 3);
++    try m.expectFault(0x1000, .read, 11);
++    try m.page(0x1000, ram_gpa + 0x8000, 1 << 7);
++    try m.expectFault(0x1000, .write, 15);
++}
++
++test "system MMU AP distinguishes EL0 and EL1 read write and execute" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    for (0..4) |ap| {
++        try m.page(0x1000, ram_gpa + 0x8000, @as(u64, ap) << 6);
++        const user = ap & 1 != 0;
++        const writable = ap & 2 == 0;
++        for (0..2) |el| {
++            m.ctx.el = @intCast(el);
++            if (el == 1 or user) _ = try m.check(0x1000, .read) else try m.expectFault(0x1000, .read, 15);
++            if (writable and (el == 1 or user)) _ = try m.check(0x1000, .write) else try m.expectFault(0x1000, .write, 15);
++            const executable = if (el == 0) user else !(user and writable);
++            if (executable) _ = try m.check(0x1000, .exec) else try m.expectFault(0x1000, .exec, 15);
++        }
++    }
++}
++
++test "system MMU PAN WXN PXN and UXN restrict the correct access" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    try m.page(0x1000, ram_gpa + 0x8000, 3 << 6);
++    m.ctx.pan = true;
++    try m.expectFault(0x1000, .read, 15);
++    _ = try m.check(0x1000, .exec); // PAN does not block instruction fetch.
++    m.ctx.pan = false;
++    try m.page(0x1000, ram_gpa + 0x8000, @as(u64, 1) << 53);
++    try m.expectFault(0x1000, .exec, 15);
++    try m.page(0x1000, ram_gpa + 0x8000, (3 << 6) | (@as(u64, 1) << 54));
++    _ = try m.check(0x1000, .exec);
++    m.ctx.el = 0;
++    try m.expectFault(0x1000, .exec, 15);
++    m.ctx.el = 1;
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    m.ctx.sctlr |= 1 << 19;
++    try m.expectFault(0x1000, .exec, 15);
++    _ = try m.check(0x1000, .write);
++}
++
++test "system MMU hierarchical APTable PXNTable and UXNTable cannot add permission" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    const table = ram_gpa + page_size | 3;
++    try m.page(0x1000, ram_gpa + 0x8000, 1 << 6);
++    try m.memory.physicalWrite(u64, TestMachine.entry(0, 0x1000), table | (@as(u64, 1) << 61));
++    m.ctx.el = 0;
++    try m.expectFault(0x1000, .read, 15);
++    m.ctx.el = 1;
++    _ = try m.check(0x1000, .read);
++    try m.memory.physicalWrite(u64, TestMachine.entry(0, 0x1000), table | (@as(u64, 1) << 62));
++    try m.expectFault(0x1000, .write, 15);
++    try m.page(0x1000, ram_gpa + 0x8000, 3 << 6);
++    try m.memory.physicalWrite(u64, TestMachine.entry(0, 0x1000), table | (@as(u64, 1) << 59));
++    try m.expectFault(0x1000, .exec, 15);
++    m.ctx.el = 0;
++    _ = try m.check(0x1000, .exec);
++    try m.memory.physicalWrite(u64, TestMachine.entry(0, 0x1000), table | (@as(u64, 1) << 60));
++    try m.expectFault(0x1000, .exec, 15);
++}
++
++test "system MMU TTBR1 canonical address TBI and ASID selection" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    const high: u64 = 0xffff_0000_0000_2000;
++    try m.page(high, ram_gpa + 0x9000, 0);
++    m.ctx.ttbr0 |= @as(u64, 0xabcd) << 48;
++    m.ctx.ttbr1 |= @as(u64, 0x1234) << 48;
++    var tr = try m.check(high + 7, .read);
++    try std.testing.expectEqual(ram_gpa + 0x9007, tr.pa);
++    try std.testing.expectEqual(@as(u16, 0xcd), tr.asid);
++    m.ctx.tcr |= (1 << 22) | (@as(u64, 1) << 36);
++    tr = try m.check(high, .read);
++    try std.testing.expectEqual(@as(u16, 0x1234), tr.asid);
++    try m.expectFault(0xff00_0000_0000_2000, .read, 4);
++    m.ctx.tcr |= @as(u64, 1) << 38;
++    try std.testing.expectEqual(ram_gpa + 0x9000, (try m.check(0x12ff_0000_0000_2000, .read)).pa);
++    try m.expectFault(0x0001_0000_0000_2000, .read, 4);
++}
++
++test "system MMU shortened tables honor first-table size and address fault levels" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    // 40 VA bits: two entries at level 0, with a 16-byte aligned root.
++    m.ctx.tcr = (m.ctx.tcr & ~@as(u64, 63)) | 24;
++    m.ctx.ttbr0 = ram_gpa + 0x100;
++    try m.memory.physicalWrite(u64, ram_gpa + 0x108, ram_gpa + 0x1000 | 3);
++    try m.memory.physicalWrite(u64, ram_gpa + 0x1000, ram_gpa + 0x2000 | 3);
++    try m.memory.physicalWrite(u64, ram_gpa + 0x2000, ram_gpa + 0x3000 | 3);
++    try m.memory.physicalWrite(u64, ram_gpa + 0x3000, ram_gpa + 0x8000 | 3 | (1 << 10));
++    try std.testing.expectEqual(ram_gpa + 0x8000, (try m.check(@as(u64, 1) << 39, .read)).pa);
++    try m.expectFault(@as(u64, 1) << 40, .read, 4);
++    m.ctx.tcr &= ~(@as(u64, 7) << 32); // 32 physical bits.
++    m.ctx.ttbr0 |= @as(u64, 1) << 32;
++    try m.expectFault(@as(u64, 1) << 39, .read, 0);
++    m.ctx.ttbr0 &= ~(@as(u64, 1) << 32);
++    try m.memory.physicalWrite(u64, ram_gpa + 0x1000, (@as(u64, 1) << 32) | 3);
++    try m.expectFault(@as(u64, 1) << 39, .read, 1);
++}
++
++test "system MMU level-1 and level-2 blocks and invalid level descriptor" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    try m.memory.physicalWrite(u64, TestMachine.entry(1, 0x1000), ram_gpa | 1 | (1 << 10));
++    var tr = try m.check(0x123456, .read);
++    try std.testing.expectEqual(ram_gpa + 0x123456, tr.pa);
++    try std.testing.expectEqual(@as(u64, 1) << 30, tr.size);
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    try m.memory.physicalWrite(u64, TestMachine.entry(2, 0x1000), ram_gpa | 1 | (1 << 10));
++    tr = try m.check(0x123456, .read);
++    try std.testing.expectEqual(ram_gpa + 0x123456, tr.pa);
++    try std.testing.expectEqual(@as(u64, 1) << 21, tr.size);
++    try m.memory.physicalWrite(u64, TestMachine.entry(2, 0x1000), ram_gpa | 1); // AF clear at block.
++    try m.expectFault(0x1000, .read, 10);
++    try m.memory.physicalWrite(u64, TestMachine.entry(0, 0x1000), ram_gpa | 1 | (1 << 10));
++    try m.expectFault(0x1000, .read, 4);
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    try m.memory.physicalWrite(u64, TestMachine.entry(3, 0x1000), ram_gpa | 1 | (1 << 10));
++    try m.expectFault(0x1000, .read, 7);
++}
++
++test "system MMU table walk cannot read control addresses or device callbacks" {
++    const Device = struct {
++        calls: u32 = 0,
++        fn probe(ptr: *anyopaque, _: u64, _: u8, _: Access) bool {
++            const self: *@This() = @ptrCast(@alignCast(ptr));
++            self.calls += 1;
++            return true;
++        }
++        fn read(ptr: *anyopaque, _: u64, _: u8) ?u64 {
++            const self: *@This() = @ptrCast(@alignCast(ptr));
++            self.calls += 1;
++            return 0;
++        }
++        fn write(_: *anyopaque, _: u64, _: u8, _: u64) bool {
++            return true;
++        }
++    };
++    var m = try TestMachine.init();
++    defer m.deinit();
++    var device: Device = .{};
++    m.memory.mmio = .{ .context = &device, .probe = Device.probe, .read = Device.read, .write = Device.write };
++    m.ctx.ttbr0 = control_limit;
++    try m.expectFault(0x1000, .read, 0x14);
++    try std.testing.expect(m.fault.external and !m.fault.s1ptw);
++    try std.testing.expectEqual(@as(u32, 0), device.calls);
++    m.ctx.ttbr0 = ram_gpa;
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    try m.memory.physicalWrite(u64, TestMachine.entry(1, 0x1000), 0x0900_0000 | 3);
++    try m.expectFault(0x1000, .read, 0x16);
++    try std.testing.expectEqual(@as(u32, 0), device.calls);
++}
++
++test "system MMU cross-page load and store validate both pages before effects" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    try m.page(0x2000, ram_gpa + 0xa000, 1 << 7);
++    @memset(m.bytes[0x8ff8..0x9000], 0xaa);
++    @memset(m.bytes[0xa000..0xa008], 0xbb);
++    try std.testing.expectEqual(@as(u64, 0xbbbbbbbb_aaaaaaaa), try m.memory.loadValue(u64, m.ctx, 0x1ffc, .read, &m.fault));
++    try std.testing.expectError(error.PageFault, m.memory.storeValue(u64, m.ctx, 0x1ffc, 0x1122334455667788, &m.fault));
++    try std.testing.expectEqual(@as(u6, 15), m.fault.status);
++    try std.testing.expectEqual(@as(u64, 0x2000), m.fault.address);
++    try std.testing.expectEqualSlices(u8, &([_]u8{0xaa} ** 8), m.bytes[0x8ff8..0x9000]);
++    try std.testing.expectEqualSlices(u8, &([_]u8{0xbb} ** 8), m.bytes[0xa000..0xa008]);
++    try m.page(0x2000, ram_gpa + 0xa000, 0);
++    try m.memory.storeValue(u64, m.ctx, 0x1ffc, 0x1122334455667788, &m.fault);
++    try std.testing.expectEqual(@as(u64, 0x1122334455667788), try m.memory.loadValue(u64, m.ctx, 0x1ffc, .read, &m.fault));
++}
++
++test "system MMU invalid configuration and disabled walks are explicit faults" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    const tcr = m.ctx.tcr;
++    for ([_]u7{ 0, 15, 40, 63 }) |tsz| {
++        m.ctx.tcr = (tcr & ~@as(u64, 63)) | tsz;
++        try m.expectFault(0x1000, .read, 4);
++    }
++    m.ctx.tcr = tcr | (1 << 7);
++    try m.expectFault(0x1000, .read, 4);
++    m.ctx.tcr = tcr | (1 << 14);
++    try m.expectFault(0x1000, .read, 4);
++    m.ctx.tcr = tcr;
++    _ = try m.check(0x1000, .read);
++    m.ctx.sctlr |= 2;
++    try std.testing.expectError(error.PageFault, m.memory.loadValue(u32, m.ctx, 0x1001, .read, &m.fault));
++    try std.testing.expectEqual(@as(u6, 0x21), m.fault.status);
++}
++
++const ProbeCpu = struct {
++    sys: @import("state.zig").SysRegs = .{},
++    pstate: u64 = 5,
++    unprivileged_access: bool = false,
++    atomic_rmw: bool = false,
++    fault: Fault = .{},
++    fn currentEl(self: *const ProbeCpu) u2 {
++        return @truncate(self.pstate >> 2);
++    }
++    fn init(ctx: Context) ProbeCpu {
++        var result: ProbeCpu = .{};
++        result.sys.sctlr_el1 = ctx.sctlr;
++        result.sys.tcr_el1 = ctx.tcr;
++        result.sys.ttbr0_el1 = ctx.ttbr0;
++        result.sys.ttbr1_el1 = ctx.ttbr1;
++        result.sys.mair_el1 = ctx.mair;
++        return result;
++    }
++};
++
++test "system MMU atomic pointers and AT never turn guest addresses into host pointers" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    try m.page(0x1000, ram_gpa + 0x8000, 0);
++    var cpu = ProbeCpu.init(m.ctx);
++    const ptr = try m.memory.rmwPtr(&cpu, u64, 0x1010);
++    try std.testing.expectEqual(@intFromPtr(m.bytes.ptr) + 0x8010, @intFromPtr(ptr));
++    try std.testing.expectError(error.PageFault, m.memory.rmwPtr(&cpu, u64, 0x1011));
++    try std.testing.expectEqual(@as(u6, 0x21), cpu.fault.status);
++    try m.page(0x1000, ram_gpa + 0x8000, 1 << 7);
++    _ = try m.memory.readPtr(&cpu, u64, 0x1000);
++    try std.testing.expectError(error.PageFault, m.memory.rmwPtr(&cpu, u64, 0x1000));
++    try std.testing.expectEqual(@as(u6, 15), cpu.fault.status);
++    try m.page(0x1000, control_limit, 0);
++    try std.testing.expectError(error.PageFault, m.memory.readPtr(&cpu, u64, 0x1000));
++    try std.testing.expectEqual(@as(u6, 0x10), cpu.fault.status);
++    // AT translates only; an otherwise valid descriptor may name an
++    // unpopulated PA. A subsequent real access still takes a bus fault.
++    try std.testing.expectEqual(control_limit, try m.memory.addressTranslate(&cpu, 0x1000, .read, false));
++    try std.testing.expectError(error.PageFault, m.memory.addressTranslate(&cpu, 0x1000, .read, true));
++    try std.testing.expectEqual(@as(u6, 15), cpu.fault.status);
++}
++
++test "system MMU atomic RMW reports read faults before write permissions" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    var cpu = ProbeCpu.init(m.ctx);
++    cpu.atomic_rmw = true;
++    try std.testing.expectError(error.PageFault, m.memory.rmwPtr(&cpu, u64, 0x1000));
++    try std.testing.expectEqual(Access.read, cpu.fault.access);
++    try m.page(0x1000, ram_gpa + 0x8000, 1 << 7); // readable but read-only
++    try std.testing.expectError(error.PageFault, m.memory.rmwPtr(&cpu, u64, 0x1000));
++    try std.testing.expectEqual(@as(u6, 15), cpu.fault.status);
++    try std.testing.expectEqual(Access.write, cpu.fault.access);
++    try std.testing.expectError(error.PageFault, m.memory.rmwPtr(&cpu, u64, 0x1001));
++    try std.testing.expectEqual(@as(u6, 0x21), cpu.fault.status);
++    try std.testing.expectEqual(Access.read, cpu.fault.access);
++    try m.page(0x1000, control_limit, 0); // target bus would also fault on read
++    try std.testing.expectError(error.PageFault, m.memory.rmwPtr(&cpu, u64, 0x1000));
++    try std.testing.expectEqual(@as(u6, 0x10), cpu.fault.status);
++    try std.testing.expectEqual(Access.read, cpu.fault.access);
++    cpu.atomic_rmw = false; // STLR/STXR remain store accesses
++    try std.testing.expectError(error.PageFault, m.memory.rmwPtr(&cpu, u64, 0x1000));
++    try std.testing.expectEqual(Access.write, cpu.fault.access);
++}
++
++test "system MMU MMIO is a checked single transaction with no speculative effects" {
++    const Device = struct {
++        reads: u32 = 0,
++        writes: u32 = 0,
++        value: u64 = 0,
++        fn probe(_: *anyopaque, pa: u64, size: u8, access: Access) bool {
++            return pa == 0x0900_0000 and size == 4 and access != .exec;
++        }
++        fn read(ptr: *anyopaque, _: u64, _: u8) ?u64 {
++            const self: *@This() = @ptrCast(@alignCast(ptr));
++            self.reads += 1;
++            return self.value;
++        }
++        fn write(ptr: *anyopaque, _: u64, _: u8, value: u64) bool {
++            const self: *@This() = @ptrCast(@alignCast(ptr));
++            self.writes += 1;
++            self.value = value;
++            return true;
++        }
++    };
++    var m = try TestMachine.init();
++    defer m.deinit();
++    var device: Device = .{};
++    m.memory.mmio = .{ .context = &device, .probe = Device.probe, .read = Device.read, .write = Device.write };
++    try m.page(0x1000, 0x0900_0000, 1 << 2); // MAIR[1] = Device nGnRnE.
++    try m.memory.storeValue(u32, m.ctx, 0x1000, 0x1234, &m.fault);
++    try std.testing.expectEqual(@as(u32, 0x1234), try m.memory.loadValue(u32, m.ctx, 0x1000, .read, &m.fault));
++    try std.testing.expectError(error.PageFault, m.memory.loadValue(u32, m.ctx, 0x1001, .read, &m.fault));
++    try std.testing.expectEqual(@as(u6, 0x21), m.fault.status);
++    try std.testing.expectError(error.PageFault, m.memory.loadValue(u32, m.ctx, 0x1000, .exec, &m.fault));
++    try std.testing.expectEqual(@as(u6, 0x10), m.fault.status);
++    var cpu = ProbeCpu.init(m.ctx);
++    try std.testing.expectError(error.PageFault, m.memory.probeRange(&cpu, 0x1000, 16, .write));
++    try std.testing.expectError(error.PageFault, m.memory.rmwPtr(&cpu, u32, 0x1000));
++    try std.testing.expectEqual(@as(u32, 1), device.reads);
++    try std.testing.expectEqual(@as(u32, 1), device.writes);
++}
++
++test "system MMU shortened VA regimes start at level 1 or level 2" {
++    var m = try TestMachine.init();
++    defer m.deinit();
++    for ([_]u7{ 25, 30, 34, 39 }) |tsz| {
++        @memset(m.bytes, 0);
++        m.ctx.tcr = (m.ctx.tcr & ~@as(u64, 63)) | tsz;
++        const start: u2 = @intCast(4 - ((64 - tsz - 4) / 9));
++        m.ctx.ttbr0 = ram_gpa + @as(u64, start) * page_size;
++        var level = start;
++        while (level < 3) : (level += 1) {
++            try m.memory.physicalWrite(u64, TestMachine.entry(level, 0x1000), ram_gpa + (@as(u64, level) + 1) * page_size | 3);
++        }
++        try m.memory.physicalWrite(u64, TestMachine.entry(3, 0x1000), ram_gpa + 0x8000 | 3 | (1 << 10));
++        try std.testing.expectEqual(ram_gpa + 0x8000, (try m.check(0x1000, .read)).pa);
++        try m.memory.physicalWrite(u64, m.ctx.ttbr0, 0);
++        try m.expectFault(0x1000, .read, 4 | @as(u6, start));
++    }
++}
+diff --git a/src/system/memory_instruction_tests.zig b/src/system/memory_instruction_tests.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..17c43d101b2d6bb76be7e59f5cd3bbe8b705c419
+--- /dev/null
++++ b/src/system/memory_instruction_tests.zig
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel contributors
++//! Composite-access regressions through the full A64 instruction decoder.
++
++const std = @import("std");
++const t = std.testing;
++const cpu_mod = @import("cpu.zig");
++const memory_mod = @import("memory.zig");
++const state = @import("state.zig");
++const base = memory_mod.ram_gpa;
++
++const Machine = struct {
++    cpu: *cpu_mod.Cpu,
++    memory: *memory_mod.Memory,
++    ram: []align(4096) u8,
++
++    fn init() !Machine {
++        const ram = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), 64 << 10);
++        errdefer t.allocator.free(ram);
++        @memset(ram, 0);
++        const memory = try t.allocator.create(memory_mod.Memory);
++        errdefer t.allocator.destroy(memory);
++        memory.* = memory_mod.Memory.init(ram);
++        const cpu = try t.allocator.create(cpu_mod.Cpu);
++        errdefer t.allocator.destroy(cpu);
++        cpu.init(memory, 0, base + 0xa000);
++        cpu.sys.cpacr_el1 = 3 << 20;
++        return .{ .cpu = cpu, .memory = memory, .ram = ram };
++    }
++
++    fn deinit(self: *Machine) void {
++        t.allocator.destroy(self.cpu);
++        t.allocator.destroy(self.memory);
++        t.allocator.free(self.ram);
++    }
++
++    fn mixedPages(self: *Machine) void {
++        // VA 0x1000 is Normal RAM, VA 0x2000 is Device RAM; code is Normal.
++        for (0..3) |level| std.mem.writeInt(u64, self.ram[level * 4096 ..][0..8], base + (level + 1) * 4096 | 3, .little);
++        std.mem.writeInt(u64, self.ram[0x3008..][0..8], base + 0x8000 | 3 | (1 << 10), .little);
++        std.mem.writeInt(u64, self.ram[0x3010..][0..8], base + 0x9000 | 3 | (1 << 10) | (1 << 2), .little);
++        std.mem.writeInt(u64, self.ram[0x3020..][0..8], base + 0xa000 | 3 | (1 << 10), .little);
++        self.cpu.sys.ttbr0_el1 = base;
++        self.cpu.sys.tcr_el1 = 16 | (16 << 16) | (1 << 23) | (@as(u64, 2) << 30) | (@as(u64, 5) << 32);
++        self.cpu.sys.mair_el1 = 0xff; // Attr0 Normal WB, Attr1 Device nGnRnE
++        self.cpu.sys.sctlr_el1 |= state.Sctlr.m;
++        self.cpu.regs.pc = 0x4000;
++        @memset(self.ram[0x8000..0xa000], 0xaa);
++    }
++
++    fn instruction(self: *Machine, word: u32) void {
++        std.mem.writeInt(u32, self.ram[0xa000..][0..4], word, .little);
++    }
++};
++
++test "system STP preflight prevents a late Device alignment fault from partially storing" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.mixedPages();
++    m.instruction(0xa900_0440); // STP X0, X1, [X2]
++    m.cpu.regs.x[0] = 0x1122_3344_5566_7788;
++    m.cpu.regs.x[1] = 0x99aa_bbcc_ddee_ff00;
++    m.cpu.regs.x[2] = 0x1ff4;
++    const result = m.cpu.step();
++    try t.expect(result.exception and !result.retired);
++    try t.expectEqual(@as(u64, 0x21), m.cpu.sys.esr_el1 & 63);
++    try t.expect(m.cpu.sys.esr_el1 & (1 << 6) != 0);
++    try t.expectEqual(@as(u64, 0x1ffc), m.cpu.sys.far_el1);
++    for (m.ram[0x8000..0xa000]) |byte| try t.expectEqual(@as(u8, 0xaa), byte);
++    // The identical unaligned STP succeeds when both pages are Normal.
++    std.mem.writeInt(u64, m.ram[0x3010..][0..8], base + 0x9000 | 3 | (1 << 10), .little);
++    m.cpu.regs.pc = 0x4000;
++    const retry = m.cpu.step();
++    try t.expect(retry.retired and !retry.exception);
++    try t.expectEqual(m.cpu.regs.x[0], std.mem.readInt(u64, m.ram[0x8ff4..][0..8], .little));
++    try t.expectEqual(m.cpu.regs.x[1], std.mem.readInt(u64, m.ram[0x8ffc..][0..8], .little));
++}
++
++test "system aligned pre-MMU STP retains Device-default RAM stores and writeback" {
++    var m = try Machine.init();
++    defer m.deinit();
++    m.instruction(0xa9bf_0440); // STP X0, X1, [X2, #-16]!
++    m.cpu.regs.x[0] = 0x0123_4567_89ab_cdef;
++    m.cpu.regs.x[1] = 0xfedc_ba98_7654_3210;
++    m.cpu.regs.x[2] = base + 0x8010;
++    const result = m.cpu.step();
++    try t.expect(result.retired and !result.exception);
++    try t.expectEqual(base + 0x8000, m.cpu.regs.x[2]);
++    try t.expectEqual(m.cpu.regs.x[0], std.mem.readInt(u64, m.ram[0x8000..][0..8], .little));
++    try t.expectEqual(m.cpu.regs.x[1], std.mem.readInt(u64, m.ram[0x8008..][0..8], .little));
++}
++
++test "system vector and structure store preflights preserve all bytes and writeback on fault" {
++    const cases = [_]struct { inst: u32, va: u64, rn: u5 }{
++        .{ .inst = 0x3d80_0040, .va = 0x1ff4, .rn = 2 }, // STR Q0, [X2]
++        .{ .inst = 0xad00_0440, .va = 0x1fe4, .rn = 2 }, // STP Q0, Q1, [X2]
++        .{ .inst = 0x4c82_0820, .va = 0x1fc2, .rn = 1 }, // ST4 {V0.4S-V3.4S}, [X1], X2
++        .{ .inst = 0x4d9f_a424, .va = 0x1fec, .rn = 1 }, // ST3 {V4.D-V6.D}[1], [X1], #24
++    };
++    var m = try Machine.init();
++    defer m.deinit();
++    for (cases) |case| {
++        m.mixedPages();
++        m.instruction(case.inst);
++        m.cpu.regs.x[2] = 64;
++        m.cpu.regs.x[case.rn] = case.va;
++        const result = m.cpu.step();
++        try t.expect(result.exception and !result.retired);
++        try t.expectEqual(@as(u64, 0x21), m.cpu.sys.esr_el1 & 63);
++        try t.expectEqual(case.va, m.cpu.regs.x[case.rn]);
++        for (m.ram[0x8000..0xa000]) |byte| try t.expectEqual(@as(u8, 0xaa), byte);
++    }
++}
+diff --git a/src/system/state.zig b/src/system/state.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..88068369bce38528d0fd4817aad5952417f54465
+--- /dev/null
++++ b/src/system/state.zig
+@@ -0,0 +1,149 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel contributors
++//! State added by the AArch64 EL0/EL1 machine profile. The existing A64
++//! register layout stays unchanged for the Linux kernel-host ABI.
++
++const core = @import("../cpu/core.zig");
++
++pub const Pstate = struct {
++    pub const sp: u64 = 1;
++    pub const el: u64 = 0xc;
++    pub const f: u64 = 1 << 6;
++    pub const i: u64 = 1 << 7;
++    pub const a: u64 = 1 << 8;
++    pub const d: u64 = 1 << 9;
++    pub const daif: u64 = d | a | i | f;
++    pub const il: u64 = 1 << 20;
++    pub const pan: u64 = 1 << 22;
++    pub const nzcv: u64 = 0xf000_0000;
++    pub const supported: u64 = nzcv | pan | il | daif | 0x1f;
++    pub const reset: u64 = daif | 5; // EL1h, all exception classes masked.
++};
++
++pub const Sctlr = struct {
++    pub const m: u64 = 1;
++    pub const a: u64 = 1 << 1;
++    pub const sa: u64 = 1 << 3;
++    pub const sa0: u64 = 1 << 4;
++    pub const uma: u64 = 1 << 9;
++    pub const dze: u64 = 1 << 14;
++    pub const uct: u64 = 1 << 15;
++    pub const ntwi: u64 = 1 << 16;
++    pub const ntwe: u64 = 1 << 18;
++    pub const wxn: u64 = 1 << 19;
++    pub const span: u64 = 1 << 23;
++    pub const uci: u64 = 1 << 26;
++    // ARMv8.0 RES1 bits; SPAN is writable because this profile has PAN.
++    pub const res1: u64 = 0x3050_0800;
++    pub const writable: u64 = m | a | (1 << 2) | sa | sa0 | uma |
++        (1 << 12) | dze | uct | ntwi | ntwe | wxn | span | uci;
++    pub const reset: u64 = res1 | span;
++};
++
++pub const Fault = struct {
++    address: u64 = 0,
++    access: core.Access = .read,
++    /// Full architectural FSC, including the walk level where applicable.
++    status: u6 = 0,
++    level: u2 = 0,
++    external: bool = false,
++    s1ptw: bool = false,
++};
++
++pub const SysRegs = struct {
++    sctlr_el1: u64 = Sctlr.reset,
++    actlr_el1: u64 = 0,
++    cpacr_el1: u64 = 0,
++    ttbr0_el1: u64 = 0,
++    ttbr1_el1: u64 = 0,
++    tcr_el1: u64 = 0,
++    mair_el1: u64 = 0,
++    amair_el1: u64 = 0,
++    par_el1: u64 = 0,
++    vbar_el1: u64 = 0,
++    esr_el1: u64 = 0,
++    far_el1: u64 = 0,
++    elr_el1: u64 = 0,
++    spsr_el1: u64 = 0,
++    sp_el0: u64 = 0,
++    sp_el1: u64 = 0,
++    tpidr_el1: u64 = 0,
++    tpidrro_el0: u64 = 0,
++    contextidr_el1: u64 = 0,
++    csselr_el1: u64 = 0,
++    cntkctl_el1: u64 = 0,
++    cntfrq_el0: u64 = 100_000_000,
++    cntp_cval_el0: u64 = 0,
++    cntv_cval_el0: u64 = 0,
++    cntp_ctl_el0: u32 = 0,
++    cntv_ctl_el0: u32 = 0,
++};
++
++pub const Exception = enum(u2) { synchronous = 0, irq = 1, fiq = 2, serror = 3 };
++
++pub fn syndrome(ec: u6, iss: u25) u64 {
++    return (@as(u64, ec) << 26) | (1 << 25) | iss;
++}
++
++/// Encoding used by MRS/MSR bits [20:5].
++pub fn sysreg(op0: u2, op1: u3, crn: u4, crm: u4, op2: u3) u16 {
++    return (@as(u16, op0) << 14) | (@as(u16, op1) << 11) |
++        (@as(u16, crn) << 7) | (@as(u16, crm) << 3) | op2;
++}
++
++pub const Register = struct {
++    pub const midr = sysreg(3, 0, 0, 0, 0);
++    pub const mpidr = sysreg(3, 0, 0, 0, 5);
++    pub const revidr = sysreg(3, 0, 0, 0, 6);
++    pub const id_aa64pfr0 = sysreg(3, 0, 0, 4, 0);
++    pub const id_aa64pfr1 = sysreg(3, 0, 0, 4, 1);
++    pub const id_aa64dfr0 = sysreg(3, 0, 0, 5, 0);
++    pub const id_aa64dfr1 = sysreg(3, 0, 0, 5, 1);
++    pub const id_aa64isar0 = sysreg(3, 0, 0, 6, 0);
++    pub const id_aa64isar1 = sysreg(3, 0, 0, 6, 1);
++    pub const id_aa64isar2 = sysreg(3, 0, 0, 6, 2);
++    pub const id_aa64mmfr0 = sysreg(3, 0, 0, 7, 0);
++    pub const id_aa64mmfr1 = sysreg(3, 0, 0, 7, 1);
++    pub const id_aa64mmfr2 = sysreg(3, 0, 0, 7, 2);
++    pub const sctlr = sysreg(3, 0, 1, 0, 0);
++    pub const actlr = sysreg(3, 0, 1, 0, 1);
++    pub const cpacr = sysreg(3, 0, 1, 0, 2);
++    pub const ttbr0 = sysreg(3, 0, 2, 0, 0);
++    pub const ttbr1 = sysreg(3, 0, 2, 0, 1);
++    pub const tcr = sysreg(3, 0, 2, 0, 2);
++    pub const spsr = sysreg(3, 0, 4, 0, 0);
++    pub const elr = sysreg(3, 0, 4, 0, 1);
++    pub const sp_el0 = sysreg(3, 0, 4, 1, 0);
++    pub const spsel = sysreg(3, 0, 4, 2, 0);
++    pub const currentel = sysreg(3, 0, 4, 2, 2);
++    pub const pan = sysreg(3, 0, 4, 2, 3);
++    pub const nzcv = sysreg(3, 3, 4, 2, 0);
++    pub const daif = sysreg(3, 3, 4, 2, 1);
++    pub const fpcr = sysreg(3, 3, 4, 4, 0);
++    pub const fpsr = sysreg(3, 3, 4, 4, 1);
++    pub const esr = sysreg(3, 0, 5, 2, 0);
++    pub const far = sysreg(3, 0, 6, 0, 0);
++    pub const par = sysreg(3, 0, 7, 4, 0);
++    pub const mair = sysreg(3, 0, 10, 2, 0);
++    pub const amair = sysreg(3, 0, 10, 3, 0);
++    pub const vbar = sysreg(3, 0, 12, 0, 0);
++    pub const contextidr = sysreg(3, 0, 13, 0, 1);
++    pub const tpidr_el1 = sysreg(3, 0, 13, 0, 4);
++    pub const tpidr_el0 = sysreg(3, 3, 13, 0, 2);
++    pub const tpidrro_el0 = sysreg(3, 3, 13, 0, 3);
++    pub const ctr = sysreg(3, 3, 0, 0, 1);
++    pub const dczid = sysreg(3, 3, 0, 0, 7);
++    pub const ccsidr = sysreg(3, 1, 0, 0, 0);
++    pub const clidr = sysreg(3, 1, 0, 0, 1);
++    pub const csselr = sysreg(3, 2, 0, 0, 0);
++    pub const cntfrq = sysreg(3, 3, 14, 0, 0);
++    pub const cntpct = sysreg(3, 3, 14, 0, 1);
++    pub const cntvct = sysreg(3, 3, 14, 0, 2);
++    pub const cntkctl = sysreg(3, 0, 14, 1, 0);
++    pub const cntp_tval = sysreg(3, 3, 14, 2, 0);
++    pub const cntp_ctl = sysreg(3, 3, 14, 2, 1);
++    pub const cntp_cval = sysreg(3, 3, 14, 2, 2);
++    pub const cntv_tval = sysreg(3, 3, 14, 3, 0);
++    pub const cntv_ctl = sysreg(3, 3, 14, 3, 1);
++    pub const cntv_cval = sysreg(3, 3, 14, 3, 2);
++};
+diff --git a/src/system/uart.zig b/src/system/uart.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..cedd98a7569ed8109f31108019b10b9807a8e122
+--- /dev/null
++++ b/src/system/uart.zig
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel-rs contributors
++//! PL011 transmit path for firmware and architectural test diagnostics.
++//! Receive/interrupt delivery are not advertised by the bring-up profile.
++const std = @import("std");
++const Access = @import("../cpu/core.zig").Access;
++pub const base: u64 = 0x0900_0000;
++pub const size: u64 = 0x1000;
++
++pub const Uart = struct {
++    control: u32 = 0x300,
++    integer_baud: u32 = 0,
++    fractional_baud: u32 = 0,
++    line_control: u32 = 0,
++    fifo_levels: u32 = 0x12,
++    dma_control: u32 = 0,
++    context: *anyopaque,
++    transmit: *const fn (*anyopaque, u8) void,
++
++    pub fn probe(_: *anyopaque, address: u64, bytes: u8, access: Access) bool {
++        if (access == .exec or bytes != 4 or address & 3 != 0) return false;
++        const offset = std.math.sub(u64, address, base) catch return false;
++        return switch (offset) {
++            0, 4, 0x18, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40, 0x44, 0x48, 0xfe0, 0xfe4, 0xfe8, 0xfec, 0xff0, 0xff4, 0xff8, 0xffc => true,
++            else => false,
++        };
++    }
++
++    pub fn read(context: *anyopaque, address: u64, bytes: u8) ?u64 {
++        if (!probe(context, address, bytes, .read)) return null;
++        const self: *Uart = @ptrCast(@alignCast(context));
++        return switch (address - base) {
++            0 => 0, // RX FIFO empty, as FR.RXFE reports.
++            4 => 0,
++            0x18 => 0x90, // RXFE | TXFE. Host transmit consumes a byte immediately.
++            0x20 => 0,
++            0x24 => self.integer_baud,
++            0x28 => self.fractional_baud,
++            0x2c => self.line_control,
++            0x30 => self.control,
++            0x34 => self.fifo_levels,
++            0x38, 0x3c, 0x40, 0x44 => 0,
++            0x48 => self.dma_control,
++            0xfe0 => 0x11,
++            0xfe4 => 0x10,
++            0xfe8 => 0x14,
++            0xfec => 0,
++            0xff0 => 0x0d,
++            0xff4 => 0xf0,
++            0xff8 => 0x05,
++            0xffc => 0xb1,
++            else => unreachable,
++        };
++    }
++
++    pub fn write(context: *anyopaque, address: u64, bytes: u8, value: u64) bool {
++        if (!probe(context, address, bytes, .write)) return false;
++        const self: *Uart = @ptrCast(@alignCast(context));
++        const v: u32 = @truncate(value);
++        switch (address - base) {
++            0 => if (self.control & 0x101 == 0x101) {
++                self.transmit(self.context, @truncate(v));
++            },
++            0x24 => self.integer_baud = v & 0xffff,
++            0x28 => self.fractional_baud = v & 0x3f,
++            0x2c => self.line_control = v & 0xff,
++            0x30 => self.control = v & 0xffff,
++            0x34 => self.fifo_levels = v & 0x3f,
++            // Interrupt and DMA operation require a subsequent device gate.
++            // Reject enabling them instead of reporting a false success.
++            0x38, 0x48 => if (v != 0) return false,
++            else => {}, // Read-only identification/status and W1C empty status.
++        }
++        return true;
++    }
++};
++
++test "system UART transmit requires enable and reports an empty FIFO" {
++    var output: u8 = 0;
++    var uart: Uart = .{ .context = &output, .transmit = struct {
++        fn send(context: *anyopaque, value: u8) void {
++            const byte: *u8 = @ptrCast(@alignCast(context));
++            byte.* = value;
++        }
++    }.send };
++    try std.testing.expect(Uart.write(&uart, base, 4, 'x'));
++    try std.testing.expectEqual(@as(u8, 0), output);
++    try std.testing.expect(Uart.write(&uart, base + 0x30, 4, 0x301));
++    try std.testing.expect(Uart.write(&uart, base, 4, 'x'));
++    try std.testing.expectEqual(@as(u8, 'x'), output);
++    try std.testing.expectEqual(@as(?u64, 0x90), Uart.read(&uart, base + 0x18, 4));
++    try std.testing.expect(!Uart.write(&uart, base + 0x38, 4, 1));
++    try std.testing.expect(!Uart.probe(&uart, base + 1, 4, .read));
++    try std.testing.expect(!Uart.probe(&uart, base, 4, .exec));
++}
+diff --git a/src/system_root.zig b/src/system_root.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..d33fe61d0d0ce782c778a1f742b91776116bb0b0
+--- /dev/null
++++ b/src/system_root.zig
+@@ -0,0 +1,325 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel-rs contributors
++//! Standalone system-machine ABI v1. The host supplies fixed memory64 backing.
++//! Runtime control state is outside every guest physical region.
++const std = @import("std");
++const cpu_mod = @import("system/cpu.zig");
++const memory_mod = @import("system/memory.zig");
++const uart_mod = @import("system/uart.zig");
++const gic_mod = @import("system/gic.zig");
++const Access = @import("cpu/core.zig").Access;
++const kwemu = @import("emu/kwemu.zig");
++
++const control_size: u64 = 64 << 20;
++const max_cpus = 2;
++var cpus: [max_cpus]cpu_mod.Cpu = undefined;
++var memory: memory_mod.Memory = undefined;
++var uart: uart_mod.Uart = undefined;
++var gic: gic_mod.Gic = undefined;
++var cpu_count: u32 = 0;
++var configured: bool = false;
++var system_off: bool = false;
++var reset_requested: bool = false;
++var last_cpu: ?u32 = null;
++var counter: u64 = 0;
++
++extern "machine" fn uart_tx(byte: u32) void;
++
++pub const panic = std.debug.FullPanic(struct {
++    fn fail(_: []const u8, _: ?usize) noreturn {
++        @trap();
++    }
++}.fail);
++
++comptime {
++    std.debug.assert(@sizeOf(@TypeOf(cpus)) + (4 << 20) < control_size);
++}
++
++export fn machine_abi_version() u32 {
++    return 1;
++}
++export fn machine_capabilities() u64 {
++    // memory64, EL1, stage1/4K, cooperative SMP, serial TX, PSCI.
++    // JIT and Windows boot are intentionally absent from this profile.
++    return 0x33f;
++}
++
++fn transmit(_: *anyopaque, byte: u8) void {
++    uart_tx(byte);
++}
++
++fn mmioProbe(_: *anyopaque, address: u64, bytes: u8, access: Access) bool {
++    return uart_mod.Uart.probe(&uart, address, bytes, access) or gic.probeMmio(last_cpu orelse 0, address, bytes, access);
++}
++
++fn mmioRead(_: *anyopaque, address: u64, bytes: u8) ?u64 {
++    if (uart_mod.Uart.probe(&uart, address, bytes, .read)) return uart_mod.Uart.read(&uart, address, bytes);
++    return gic.readMmio(last_cpu orelse 0, address, bytes);
++}
++
++fn mmioWrite(_: *anyopaque, address: u64, bytes: u8, value: u64) bool {
++    if (uart_mod.Uart.probe(&uart, address, bytes, .write)) return uart_mod.Uart.write(&uart, address, bytes, value);
++    return gic.writeMmio(last_cpu orelse 0, address, bytes, value);
++}
++
++fn spanFits(offset: u64, len: u64, total: u64) bool {
++    return offset <= total and len <= total - offset;
++}
++
++export fn machine_configure(ram_offset: u64, ram_size: u64, rom_offset: u64, rom_size: u64, count: u32) u32 {
++    if (configured) return 1;
++    const total = @as(u64, @wasmMemorySize(0)) * 65536;
++    if (count < 1 or count > max_cpus) return 2;
++    if (ram_offset != control_size or ram_size < 16 << 20 or ram_size > 8 * 1024 * 1024 * 1024 or ram_size & 65535 != 0) return 3;
++    if (!spanFits(ram_offset, ram_size, total)) return 4;
++    if (rom_offset < ram_offset + ram_size or rom_offset & 65535 != 0 or rom_size > 64 << 20 or !spanFits(rom_offset, rom_size, total)) return 5;
++    memory = memory_mod.Memory.init(@as([*]u8, @ptrFromInt(ram_offset))[0..@intCast(ram_size)]);
++    memory.rom = @as([*]const u8, @ptrFromInt(rom_offset))[0..@intCast(rom_size)];
++    uart = .{ .context = &counter, .transmit = transmit };
++    gic = gic_mod.Gic.init(count);
++    memory.mmio = .{ .context = &counter, .probe = mmioProbe, .read = mmioRead, .write = mmioWrite };
++    cpu_count = count;
++    for (cpus[0..count], 0..) |*cpu, id| {
++        cpu.init(&memory, @intCast(id), 0);
++        cpu.gic = &gic;
++        cpu.powered_on = id == 0;
++    }
++    configured = true;
++    return 0;
++}
++
++fn validEntry(entry: u64) bool {
++    if (entry & 3 != 0) return false;
++    _ = memory.physicalRead(u32, entry) catch return false;
++    return true;
++}
++
++export fn machine_reset(entry: u64) u32 {
++    if (!configured or !validEntry(entry)) return 1;
++    counter = 0;
++    last_cpu = null;
++    system_off = false;
++    reset_requested = false;
++    uart = .{ .context = &counter, .transmit = transmit };
++    gic.reset();
++    for (cpus[0..cpu_count], 0..) |*cpu, id| {
++        cpu.reset(entry);
++        cpu.powered_on = id == 0;
++    }
++    return 0;
++}
++
++fn psciSupported(function: u32) bool {
++    return switch (function) {
++        0x84000000, 0x84000001, 0xc4000001, 0x84000002, 0x84000003, 0xc4000003, 0x84000004, 0xc4000004, 0x84000008, 0x84000009, 0x8400000a => true,
++        else => false,
++    };
++}
++
++fn result(cpu: *cpu_mod.Cpu, value: i64) void {
++    cpu.regs.x[0] = @bitCast(value);
++}
++
++/// PSCI 1.0 via HVC #0. SMC and unsupported SMCCC functions return -1.
++fn service(cpu: *cpu_mod.Cpu, reason: cpu_mod.RunResult) ?u32 {
++    if (reason != .hvc or cpu.call_imm != 0 or cpu.regs.x[0] > std.math.maxInt(u32)) {
++        result(cpu, -1);
++        return null;
++    }
++    const function: u32 = @intCast(cpu.regs.x[0]);
++    const narrow = function & 0x40000000 == 0;
++    const arg1 = if (narrow) cpu.regs.x[1] & 0xffff_ffff else cpu.regs.x[1];
++    const arg2 = if (narrow) cpu.regs.x[2] & 0xffff_ffff else cpu.regs.x[2];
++    const arg3 = if (narrow) cpu.regs.x[3] & 0xffff_ffff else cpu.regs.x[3];
++    switch (function) {
++        0x84000000 => result(cpu, 0x10000),
++        0x8400000a => result(cpu, if (psciSupported(@truncate(arg1))) 0 else -1),
++        0x84000001, 0xc4000001 => {
++            // PSCI original power_state format: this board implements the
++            // level-0 standby state with StateID=0. CPU context is retained.
++            // Other state IDs and power-down states are invalid parameters.
++            if (@as(u32, @truncate(arg1)) != 0) {
++                result(cpu, -2);
++                return null;
++            }
++            result(cpu, 0);
++            if (cpu.pending_interrupts == 0) {
++                cpu.sleeping = .wfi;
++                return 1;
++            }
++        },
++        0x84000002 => {
++            cpu.powered_on = false;
++            kwemu.clearReservation(&cpu.core);
++            return 5;
++        },
++        0x84000003, 0xc4000003 => {
++            if (arg1 >= cpu_count) {
++                result(cpu, -2);
++                return null;
++            }
++            const target = &cpus[@intCast(arg1)];
++            if (target.powered_on) {
++                result(cpu, -4);
++                return null;
++            }
++            if (!validEntry(arg2)) {
++                result(cpu, -9);
++                return null;
++            }
++            // Power cycling a CPU resets architectural state, but diagnostic
++            // counters belong to the machine lifetime. Otherwise a run report
++            // loses the work this CPU performed before CPU_OFF.
++            const previous_steps = target.steps;
++            const previous_retired = target.core.icount;
++            target.reset(arg2);
++            target.steps = previous_steps;
++            target.core.icount = previous_retired;
++            gic.resetCpu(@intCast(arg1));
++            target.regs.x[0] = arg3;
++            target.setCounter(counter);
++            target.powered_on = true;
++            result(cpu, 0);
++        },
++        0x84000004, 0xc4000004 => {
++            if (arg1 >= cpu_count or arg2 != 0) {
++                result(cpu, -2);
++                return null;
++            }
++            result(cpu, if (cpus[@intCast(arg1)].powered_on) 0 else 1);
++        },
++        0x84000008 => {
++            system_off = true;
++            return 6;
++        },
++        0x84000009 => {
++            reset_requested = true;
++            return 7;
++        },
++        else => result(cpu, -1),
++    }
++    return null;
++}
++
++export fn machine_run(id: u32, budget: u64) u32 {
++    if (!configured or id >= cpu_count or budget == 0 or budget > 1_000_000) return 0xffff_ffff;
++    if (system_off) return 6;
++    if (reset_requested) return 7;
++    const cpu = &cpus[id];
++    if (!cpu.powered_on) return 5;
++    if (last_cpu != null and last_cpu.? != id) {
++        // Cooperative execution is single-threaded, but another CPU may have
++        // written an exclusive granule between slices. A context switch may
++        // conservatively clear all monitors (STXR can fail spuriously).
++        for (cpus[0..cpu_count]) |*other| kwemu.clearReservation(&other.core);
++    }
++    last_cpu = id;
++    var left = budget;
++    while (left != 0) {
++        cpu.setCounter(counter);
++        const before = cpu.steps;
++        const reason = cpu.run(left);
++        const elapsed = cpu.steps -% before;
++        if (elapsed > left) @trap();
++        left -= elapsed;
++        counter +%= elapsed;
++        if (cpu.send_event) {
++            cpu.send_event = false;
++            // SEV set the sender's latch at instruction execution. It may
++            // already have consumed that latch with WFE inside this slice.
++            for (cpus[0..cpu_count], 0..) |*other, other_id| {
++                if (other_id != id) other.wakeEvent();
++            }
++        }
++        switch (reason) {
++            .hvc, .smc => if (service(cpu, reason)) |exit| {
++                return exit;
++            },
++            else => return @intFromEnum(reason),
++        }
++    }
++    return 0;
++}
++
++export fn machine_runnable() u32 {
++    if (!configured or system_off or reset_requested) return 0;
++    refreshInterrupts();
++    var mask: u32 = 0;
++    for (cpus[0..cpu_count], 0..) |*cpu, id| {
++        if (!cpu.powered_on) continue;
++        if (cpu.sleeping == null or cpu.pending_interrupts != 0 or (cpu.sleeping == .wfe and cpu.event)) mask |= @as(u32, 1) << @intCast(id);
++    }
++    return mask;
++}
++
++fn refreshInterrupts() void {
++    for (cpus[0..cpu_count], 0..) |*cpu, id| {
++        if (!cpu.powered_on) continue;
++        cpu.setCounter(counter);
++        gic.setPpi(@intCast(id), 27, cpu.timerPending(true));
++        gic.setPpi(@intCast(id), 30, cpu.timerPending(false));
++        cpu.setIrq(gic.irqPending(@intCast(id)));
++        cpu.setFiq(gic.fiqPending(@intCast(id)));
++    }
++}
++
++/// Deterministic idle fast-forward. Only architected timer events advance the
++/// virtual clock; external device events will require their own event source.
++export fn machine_idle() u32 {
++    const ready = machine_runnable();
++    if (ready != 0) return ready;
++    // At most two timers per CPU can be newly crossed. An earlier timer
++    // masked at the GIC must not hide a later event that can wake a CPU.
++    for (0..max_cpus * 3) |_| {
++        var delay: ?u64 = null;
++        for (cpus[0..cpu_count]) |*cpu| {
++            if (!cpu.powered_on) continue;
++            inline for (.{ false, true }) |virtual| {
++                const ctl = if (virtual) cpu.sys.cntv_ctl_el0 else cpu.sys.cntp_ctl_el0;
++                const cval = if (virtual) cpu.sys.cntv_cval_el0 else cpu.sys.cntp_cval_el0;
++                if (ctl & 3 == 1 and cval > counter) {
++                    const ticks = cval - counter;
++                    if (delay == null or ticks < delay.?) delay = ticks;
++                }
++            }
++            if (cpu.sleeping == .wfe) {
++                if (cpu.eventDelay()) |ticks| {
++                    if (delay == null or ticks < delay.?) delay = ticks;
++                }
++            }
++        }
++        counter +%= delay orelse return 0;
++        const pending = machine_runnable();
++        if (pending != 0) return pending;
++    }
++    return 0;
++}
++
++export fn machine_retired(id: u32) u64 {
++    return if (configured and id < cpu_count) cpus[id].core.icount else 0;
++}
++export fn machine_steps(id: u32) u64 {
++    return if (configured and id < cpu_count) cpus[id].steps else 0;
++}
++
++export fn machine_register(id: u32, reg: u32) u64 {
++    if (!configured or id >= cpu_count) return 0;
++    const cpu = &cpus[id];
++    if (reg < 31) return cpu.regs.x[reg];
++    return switch (reg) {
++        31 => cpu.regs.sp,
++        32 => cpu.regs.pc,
++        33 => cpu.getPstate(),
++        34 => cpu.sys.esr_el1,
++        35 => cpu.sys.far_el1,
++        36 => cpu.sys.elr_el1,
++        37 => cpu.sys.vbar_el1,
++        38 => cpu.sys.sctlr_el1,
++        39 => cpu.sys.ttbr0_el1,
++        40 => cpu.sys.ttbr1_el1,
++        41 => cpu.sys.tcr_el1,
++        42 => cpu.sys.mair_el1,
++        43 => cpu.sys.spsr_el1,
++        else => 0,
++    };
++}
+diff --git a/src/test_system_gic.zig b/src/test_system_gic.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..4068fa6fe3137593dc79317cccac81348306f30e
+--- /dev/null
++++ b/src/test_system_gic.zig
+@@ -0,0 +1,5 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel contributors
++test {
++    _ = @import("system/gic.zig");
++}
+diff --git a/src/test_system_memory.zig b/src/test_system_memory.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a4a3c23c83ce327139bc27e82ad21353b680f20
+--- /dev/null
++++ b/src/test_system_memory.zig
+@@ -0,0 +1,5 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel contributors
++test {
++    _ = @import("system/memory.zig");
++}
+diff --git a/src/tests_system.zig b/src/tests_system.zig
+new file mode 100644
+index 0000000000000000000000000000000000000000..359a7f7723d3e27c014e4335f8d6bcd571e9790d
+--- /dev/null
++++ b/src/tests_system.zig
+@@ -0,0 +1,10 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (C) 2026 unkernel-rs contributors
++test {
++    _ = @import("system/state.zig");
++    _ = @import("system/cpu.zig");
++    _ = @import("system/memory.zig");
++    _ = @import("system/uart.zig");
++    _ = @import("system/gic.zig");
++    _ = @import("system/memory_instruction_tests.zig");
++}

@@ -2,6 +2,11 @@
 
 Status: implementation proposal, researched 2026-12-08. Windows execution is not implemented by this document.
 
+Implementation is underway in the standalone ARM64 bring-up runtime. See the
+[implementation status](windows-implementation-status.md) for completed code,
+validation, and remaining gates, and [build instructions](../system/README.md)
+to run it. The Windows boot acceptance gates are still open.
+
 ## Decision and scope
 
 Add an independent AArch64 **full-system execution mode** to kwemu and host it in Wasmtime from `unkernel-rs`. Reuse ARM64 decoding, interpretation, Wasm emission, and the host compilation/cache machinery where their contracts permit it. Boot Microsoft's existing ARM64 firmware-facing boot chain and Windows kernel binaries. Windows itself supplies NT system calls, process management, filesystems, and security behavior.

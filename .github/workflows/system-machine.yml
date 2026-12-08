@@ -1,0 +1,68 @@
+name: ARM64 system machine
+
+on:
+  pull_request:
+    paths:
+      - 'system/**'
+      - 'src/machine/**'
+      - 'src/main.rs'
+      - 'src/lib.rs'
+      - 'tests/system_machine.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/system-machine.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: system-machine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  system:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: '1.95.0'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install pinned Zig
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl --fail --location --retry 3 \
+            https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz \
+            --output "$archive"
+          printf '%s  %s\n' 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 "$archive" | sha256sum --check
+          tar -xf "$archive" -C "$RUNNER_TEMP"
+          printf '%s\n' "$RUNNER_TEMP/zig-x86_64-linux-0.16.0" >> "$GITHUB_PATH"
+      - name: Build runtime and execute native architecture tests
+        run: bash system/build.sh --test
+      - name: Execute ARM64 payloads through Wasmtime
+        env:
+          UNKERNEL_SYSTEM_RUNTIME: ${{ github.workspace }}/target/system/unkernel-machine.wasm
+        run: cargo test --release --locked -j2 --test system_machine -- --ignored --test-threads=1
+      - name: Verify host tests and lint
+        run: |
+          cargo test --release --locked -j2 --lib
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -j2 -- -D warnings
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experimental-arm64-system-machine
+          path: |
+            target/system/unkernel-machine.wasm
+            target/system/artifact.json
+            system/source-lock.json
+            system/board.json
+            system/patches/0001-system-machine.patch
+            system/COPYING
+          if-no-files-found: error

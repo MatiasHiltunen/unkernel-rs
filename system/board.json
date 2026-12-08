@@ -1,0 +1,79 @@
+{
+  "id": "unkernel-arm64-bringup-v1",
+  "abi": 1,
+  "windows_boot_validated": false,
+  "execution": {
+    "levels": [
+      "EL0",
+      "EL1"
+    ],
+    "endianness": "little",
+    "cpus": {
+      "minimum": 1,
+      "maximum": 2,
+      "scheduling": "cooperative"
+    },
+    "jit": false,
+    "stage1_granule": 4096,
+    "physical_address_bits": 48,
+    "asid_bits": 8,
+    "hardware_debug": false
+  },
+  "memory": {
+    "control_backing_bytes": 67108864,
+    "ram_gpa": 1073741824,
+    "ram_mib_min": 16,
+    "ram_mib_max": 8192,
+    "rom_gpa": 0,
+    "rom_max_bytes": 67108864
+  },
+  "uart": {
+    "model": "PL011 transmit subset",
+    "gpa": 150994944,
+    "bytes": 4096,
+    "access_bytes": 4,
+    "receive": false,
+    "dma": false,
+    "interrupts": false
+  },
+  "interrupts": {
+    "model": "GICv3 wired",
+    "distributor_gpa": 134217728,
+    "redistributor_gpa": 134873088,
+    "redistributor_stride": 131072,
+    "interrupt_ids": 128,
+    "priority_bits": 5,
+    "its": false,
+    "lpi": false
+  },
+  "timers": {
+    "counter_hz": 100000000,
+    "ticks_per_execution_step": 1,
+    "physical_ppi": 30,
+    "virtual_ppi": 27,
+    "idle": "advance to the next timer or WFE event-stream edge"
+  },
+  "psci": {
+    "version": "1.0",
+    "conduit": "hvc",
+    "immediate": 0,
+    "standby_power_state": 0,
+    "powerdown_suspend": false,
+    "affinity_info_max_level": 0
+  },
+  "pending": [
+    "firmware/ACPI",
+    "Windows build and media",
+    "hardware debug",
+    "PCI and signed ARM64 storage driver",
+    "Secure Boot",
+    "TPM2",
+    "display/input",
+    "networking",
+    "guest agent",
+    "persistent disk",
+    "snapshots",
+    "system JIT",
+    "UI integration"
+  ]
+}
