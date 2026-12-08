@@ -3,13 +3,14 @@
 //!
 //! Serves Linux's stock `drivers/gpu/drm/virtio` driver (`/dev/dri/card0`) over `kwvirtio`:
 //! - `GET_DISPLAY_INFO`, `GET_EDID` (CVT-RB EDID 1.4 with dynamic resize hotplug)
-//! - `RESOURCE_CREATE_2D`, `RESOURCE_UNREF`, `RESOURCE_ATTACH_BACKING`, `RESOURCE_DETACH_BACKING`
-//! - `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`
-//! - Cursor queue draining (`UPDATE_CURSOR` / `MOVE_CURSOR`)
+//! - `RESOURCE_CREATE_2D`, `RESOURCE_CREATE_BLOB`, `RESOURCE_UNREF`, `RESOURCE_ATTACH_BACKING`, `RESOURCE_DETACH_BACKING`
+//! - `SET_SCANOUT`, `SET_SCANOUT_BLOB`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`
+//! - Hardware cursor plane (`UPDATE_CURSOR` / `MOVE_CURSOR` on `cursorq`)
 //! - Forwarding of 3D / capset / blob commands to an optional [`Gpu3dBackend`].
 
 use crate::display::{
-    DisplayHost, DisplayMode, DisplaySize, DisplaySourceKind, ExternalScanout, FOURCC_XRGB8888,
+    CursorImage, DisplayHost, DisplayMode, DisplaySize, DisplaySourceKind, ExternalScanout,
+    FOURCC_XRGB8888,
 };
 use crate::host::shared_mem_read;
 use crate::virtio::{VirtioDeviceModel, VirtqBuffer, Virtqueue};
@@ -41,6 +42,10 @@ const CMD_GET_EDID: u32 = 0x010a;
 const CMD_RESOURCE_CREATE_BLOB: u32 = 0x010c;
 const CMD_SET_SCANOUT_BLOB: u32 = 0x010d;
 
+// Cursor commands (`cursorq`, virtqueue 1)
+const CMD_UPDATE_CURSOR: u32 = 0x0300;
+const CMD_MOVE_CURSOR: u32 = 0x0301;
+
 const BLOB_MEM_GUEST: u32 = 1;
 
 // Responses
@@ -60,7 +65,10 @@ const HDR_LEN: usize = 24;
 const MAX_SCANOUTS: usize = 16;
 const MAX_RESOURCES: usize = 512;
 const MAX_DIM: u32 = 4096;
+const MAX_CURSOR_DIM: u32 = 256;
 const MAX_BACKING_ENTRIES: usize = 65536;
+/// Cumulative cap on host-side 2D/cursor shadow buffers across all active resources.
+const MAX_TOTAL_HOST_BYTES: usize = 256 << 20;
 
 /// Pluggable 3D/Venus backend hook for `VirtioGpu` (e.g. VirGL or Virtio-GPU Venus).
 pub trait Gpu3dBackend: Send + Sync {
@@ -103,6 +111,7 @@ struct Resource2d {
     stride: u32,
     is_blob: bool,
     blob_offset: usize,
+    backing_total: usize,
     backing: Vec<VirtqBuffer>,
     starts: Vec<usize>,
     host: Option<Arc<Mutex<Vec<u8>>>>,
@@ -111,6 +120,16 @@ struct Resource2d {
 struct ActiveScanout {
     resource_id: u32,
     rect: Rect,
+}
+
+struct ActiveCursor {
+    resource_id: u32,
+    x: i32,
+    y: i32,
+    hot_x: u32,
+    hot_y: u32,
+    visible: bool,
+    image: Arc<CursorImage>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,7 +142,9 @@ enum Connector {
 
 struct GpuInner {
     resources: HashMap<u32, Resource2d>,
+    total_host_bytes: usize,
     scanout: Option<ActiveScanout>,
+    cursor: Option<ActiveCursor>,
     events_read: u32,
     told_size: Option<DisplaySize>,
     connector: Connector,
@@ -131,6 +152,7 @@ struct GpuInner {
     stats: VirtioGpuStats,
     /// Scratch buffers reused across `notify()` calls.
     req_buf: Vec<u8>,
+    cursor_req_buf: Vec<u8>,
     row_tmp: Vec<u8>,
 }
 
@@ -168,13 +190,16 @@ impl VirtioGpu {
             config_notify: Mutex::new(None),
             inner: Mutex::new(GpuInner {
                 resources: HashMap::new(),
+                total_host_bytes: 0,
                 scanout: None,
+                cursor: None,
                 events_read: 0,
                 told_size: None,
                 connector: Connector::Connected,
                 replug_id: 0,
                 stats: VirtioGpuStats::default(),
                 req_buf: Vec::with_capacity(4096),
+                cursor_req_buf: Vec::with_capacity(64),
                 row_tmp: Vec::new(),
             }),
         })
@@ -327,6 +352,7 @@ impl VirtioGpu {
                         stride: width * 4,
                         is_blob: false,
                         blob_offset: 0,
+                        backing_total: 0,
                         backing: Vec::new(),
                         starts: Vec::new(),
                         host: None,
@@ -392,6 +418,7 @@ impl VirtioGpu {
                         stride: 0,
                         is_blob: true,
                         blob_offset: 0,
+                        backing_total: total,
                         backing,
                         starts,
                         host: None,
@@ -432,31 +459,34 @@ impl VirtioGpu {
                     return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
                 }
                 let stride = stride0.max(width * 4);
-                let Some(res) = inner.resources.get_mut(&res_id) else {
+                if !inner.resources.contains_key(&res_id) {
                     return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_RESOURCE_ID);
-                };
-                let size_changed = res.width != width || res.height != height || res.host.is_none();
-                res.format = format;
-                res.width = width;
-                res.height = height;
-                res.stride = stride;
-                res.blob_offset = offset0;
-                if size_changed {
-                    res.host = Some(Arc::new(Mutex::new(vec![
-                        0u8;
-                        (width as usize)
-                            * (height as usize)
-                            * 4
-                    ])));
                 }
-                let host_buf = res.host.as_ref().unwrap().clone();
-                let full = Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
+                let (size_changed, host_buf, copied) = {
+                    let total_host_bytes = &mut inner.total_host_bytes;
+                    let row_tmp = &mut inner.row_tmp;
+                    let res = inner.resources.get_mut(&res_id).unwrap();
+                    let size_changed =
+                        res.width != width || res.height != height || res.host.is_none();
+                    res.format = format;
+                    res.width = width;
+                    res.height = height;
+                    res.stride = stride;
+                    res.blob_offset = offset0;
+                    if !ensure_host_buffer(res, total_host_bytes) {
+                        inner.stats.errors += 1;
+                        return make_resp(RESP_ERR_OUT_OF_MEMORY, HDR_LEN);
+                    }
+                    let host_buf = res.host.as_ref().unwrap().clone();
+                    let full = Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    };
+                    let copied = transfer_2d(res, full, offset0, memory, row_tmp);
+                    (size_changed, host_buf, copied)
                 };
-                let copied = transfer_2d(res, full, offset0, memory, &mut inner.row_tmp);
                 inner.stats.transfer_bytes += copied as u64;
 
                 let same = inner
@@ -495,8 +525,12 @@ impl VirtioGpu {
                 if inner.scanout.as_ref().is_some_and(|s| s.resource_id == id) {
                     inner.release_scanout(&self.display);
                 }
-                if inner.resources.remove(&id).is_none() {
+                let Some(removed) = inner.resources.remove(&id) else {
                     return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_RESOURCE_ID);
+                };
+                if let Some(buf) = removed.host {
+                    let len = buf.lock().unwrap().len();
+                    inner.total_host_bytes = inner.total_host_bytes.saturating_sub(len);
                 }
                 make_resp(RESP_OK_NODATA, HDR_LEN)
             }
@@ -537,6 +571,7 @@ impl VirtioGpu {
                     total = total.saturating_add(len);
                 }
                 if let Some(res) = inner.resources.get_mut(&id) {
+                    res.backing_total = total;
                     res.backing = backing;
                     res.starts = starts;
                 }
@@ -551,6 +586,7 @@ impl VirtioGpu {
                 let Some(res) = inner.resources.get_mut(&id) else {
                     return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_RESOURCE_ID);
                 };
+                res.backing_total = 0;
                 res.backing.clear();
                 res.starts.clear();
                 make_resp(RESP_OK_NODATA, HDR_LEN)
@@ -598,6 +634,8 @@ impl VirtioGpu {
                     return make_resp(RESP_ERR_INVALID_RESOURCE_ID, HDR_LEN);
                 }
                 let (res_w, res_h, host_buf) = {
+                    let total_host_bytes = &mut inner.total_host_bytes;
+                    let row_tmp = &mut inner.row_tmp;
                     let res = inner.resources.get_mut(&res_id).unwrap();
                     if r.x.saturating_add(r.width) > res.width
                         || r.y.saturating_add(r.height) > res.height
@@ -606,17 +644,11 @@ impl VirtioGpu {
                         return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
                     }
                     let need_init = res.host.is_none();
-                    let buf = res
-                        .host
-                        .get_or_insert_with(|| {
-                            Arc::new(Mutex::new(vec![
-                                0u8;
-                                (res.width as usize)
-                                    * (res.height as usize)
-                                    * 4
-                            ]))
-                        })
-                        .clone();
+                    if !ensure_host_buffer(res, total_host_bytes) {
+                        inner.stats.errors += 1;
+                        return make_resp(RESP_ERR_OUT_OF_MEMORY, HDR_LEN);
+                    }
+                    let buf = res.host.as_ref().unwrap().clone();
                     if need_init {
                         let full = Rect {
                             x: 0,
@@ -624,7 +656,7 @@ impl VirtioGpu {
                             width: res.width,
                             height: res.height,
                         };
-                        let copied = transfer_2d(res, full, 0, memory, &mut inner.row_tmp);
+                        let copied = transfer_2d(res, full, 0, memory, row_tmp);
                         inner.stats.transfer_bytes += copied as u64;
                     }
                     (res.width, res.height, buf)
@@ -663,18 +695,40 @@ impl VirtioGpu {
                 let r = read_rect(req, HDR_LEN);
                 let offset = read_u64(req, HDR_LEN + 16) as usize;
                 let res_id = read_u32(req, HDR_LEN + 24);
-                let Some(res) = inner.resources.get(&res_id) else {
+                if !inner.resources.contains_key(&res_id) {
                     return self.forward_backend(inner, req, memory, RESP_ERR_INVALID_RESOURCE_ID);
-                };
-                if r.x.saturating_add(r.width) > res.width
-                    || r.y.saturating_add(r.height) > res.height
-                {
-                    inner.stats.errors += 1;
-                    return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
                 }
-                let copied = transfer_2d(res, r, offset, memory, &mut inner.row_tmp);
+                let copied = {
+                    let total_host_bytes = &mut inner.total_host_bytes;
+                    let row_tmp = &mut inner.row_tmp;
+                    let res = inner.resources.get_mut(&res_id).unwrap();
+                    if r.x.saturating_add(r.width) > res.width
+                        || r.y.saturating_add(r.height) > res.height
+                    {
+                        inner.stats.errors += 1;
+                        return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
+                    }
+                    if !ensure_host_buffer(res, total_host_bytes) {
+                        inner.stats.errors += 1;
+                        return make_resp(RESP_ERR_OUT_OF_MEMORY, HDR_LEN);
+                    }
+                    transfer_2d(res, r, offset, memory, row_tmp)
+                };
                 inner.stats.transfers += 1;
                 inner.stats.transfer_bytes += copied as u64;
+                // If this resource is currently bound as the visible hardware cursor, refresh its snapshot.
+                if inner
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|c| c.visible && c.resource_id == res_id)
+                    && let Some(res) = inner.resources.get(&res_id)
+                    && let Some(img) = cursor_image_from_host(res)
+                {
+                    let cur = inner.cursor.as_mut().unwrap();
+                    cur.image = img.clone();
+                    self.display
+                        .set_cursor(Some((cur.x, cur.y, cur.hot_x, cur.hot_y, img)));
+                }
                 make_resp(RESP_OK_NODATA, HDR_LEN)
             }
             CMD_RESOURCE_FLUSH => {
@@ -735,7 +789,126 @@ impl VirtioGpu {
                 }
                 make_resp(RESP_OK_NODATA, HDR_LEN)
             }
+            CMD_UPDATE_CURSOR | CMD_MOVE_CURSOR => self.handle_cursor_command(inner, req, memory),
             _ => self.forward_backend(inner, req, memory, RESP_ERR_UNSPEC),
+        }
+    }
+
+    fn handle_cursor_command(
+        &self,
+        inner: &mut GpuInner,
+        req: &[u8],
+        memory: &SharedMemory,
+    ) -> Vec<u8> {
+        if req.len() < HDR_LEN + 32 {
+            inner.stats.errors += 1;
+            return make_resp(RESP_ERR_INVALID_PARAMETER, HDR_LEN);
+        }
+        let cmd_type = read_u32(req, 0);
+        let scanout_id = read_u32(req, HDR_LEN);
+        let x = read_u32(req, HDR_LEN + 4) as i32;
+        let y = read_u32(req, HDR_LEN + 8) as i32;
+        let res_id = read_u32(req, HDR_LEN + 16);
+        let hot_x = read_u32(req, HDR_LEN + 20);
+        let hot_y = read_u32(req, HDR_LEN + 24);
+        if scanout_id != 0 {
+            inner.stats.errors += 1;
+            return make_resp(RESP_ERR_INVALID_SCANOUT_ID, HDR_LEN);
+        }
+        match cmd_type {
+            CMD_UPDATE_CURSOR => {
+                if res_id == 0 {
+                    inner.cursor = None;
+                    self.display.set_cursor(None);
+                    return make_resp(RESP_OK_NODATA, HDR_LEN);
+                }
+                let Some((img, copied)) = snapshot_cursor_resource(inner, res_id, memory) else {
+                    inner.stats.errors += 1;
+                    return make_resp(RESP_ERR_INVALID_RESOURCE_ID, HDR_LEN);
+                };
+                inner.stats.transfer_bytes += copied as u64;
+                inner.cursor = Some(ActiveCursor {
+                    resource_id: res_id,
+                    x,
+                    y,
+                    hot_x,
+                    hot_y,
+                    visible: true,
+                    image: img.clone(),
+                });
+                self.display.set_cursor(Some((x, y, hot_x, hot_y, img)));
+                make_resp(RESP_OK_NODATA, HDR_LEN)
+            }
+            CMD_MOVE_CURSOR => {
+                if res_id == 0 {
+                    if let Some(cur) = inner.cursor.as_mut() {
+                        cur.visible = false;
+                    }
+                    self.display.set_cursor(None);
+                    return make_resp(RESP_OK_NODATA, HDR_LEN);
+                }
+                let matches_cached = inner
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|c| c.resource_id == res_id);
+                if matches_cached {
+                    let cur = inner.cursor.as_mut().unwrap();
+                    cur.x = x;
+                    cur.y = y;
+                    if cur.visible {
+                        self.display.move_cursor(x, y);
+                    } else {
+                        cur.visible = true;
+                        self.display.set_cursor(Some((
+                            x,
+                            y,
+                            cur.hot_x,
+                            cur.hot_y,
+                            cur.image.clone(),
+                        )));
+                    }
+                    return make_resp(RESP_OK_NODATA, HDR_LEN);
+                }
+                if let Some((img, copied)) = snapshot_cursor_resource(inner, res_id, memory) {
+                    inner.stats.transfer_bytes += copied as u64;
+                    let (hx, hy) = inner.cursor.as_ref().map_or((0, 0), |c| (c.hot_x, c.hot_y));
+                    inner.cursor = Some(ActiveCursor {
+                        resource_id: res_id,
+                        x,
+                        y,
+                        hot_x: hx,
+                        hot_y: hy,
+                        visible: true,
+                        image: img.clone(),
+                    });
+                    self.display.set_cursor(Some((x, y, hx, hy, img)));
+                    return make_resp(RESP_OK_NODATA, HDR_LEN);
+                }
+                // Allow MOVE_CURSOR after the guest unreffed the cursor resource (matches QEMU).
+                if let Some(cur) = inner.cursor.as_mut() {
+                    cur.x = x;
+                    cur.y = y;
+                    if cur.visible {
+                        self.display.move_cursor(x, y);
+                    } else {
+                        cur.visible = true;
+                        self.display.set_cursor(Some((
+                            x,
+                            y,
+                            cur.hot_x,
+                            cur.hot_y,
+                            cur.image.clone(),
+                        )));
+                    }
+                    return make_resp(RESP_OK_NODATA, HDR_LEN);
+                }
+                inner.stats.errors += 1;
+                make_resp(RESP_ERR_INVALID_RESOURCE_ID, HDR_LEN)
+            }
+            _ => {
+                inner.stats.errors += 1;
+                make_resp(RESP_ERR_UNSPEC, HDR_LEN)
+            }
         }
     }
 
@@ -831,12 +1004,15 @@ impl VirtioDeviceModel for VirtioGpu {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.resources.clear();
+            inner.total_host_bytes = 0;
             inner.scanout = None;
+            inner.cursor = None;
             inner.events_read = 0;
             inner.connector = Connector::Connected;
             inner.told_size = None;
         }
         self.display.set_virtio_scanout(None);
+        self.display.set_cursor(None);
         if let Some(backend) = &self.backend {
             backend.reset();
         }
@@ -844,10 +1020,24 @@ impl VirtioDeviceModel for VirtioGpu {
 
     fn notify(&self, q: &Arc<Virtqueue>) -> Result<(), String> {
         if q.index == 1 {
-            // Cursor queue: acknowledge immediately.
+            // Cursor queue (`UPDATE_CURSOR` / `MOVE_CURSOR`).
             while let Some(chain) = q.pop()? {
-                self.inner.lock().unwrap().stats.cursor_cmds += 1;
-                q.push(&chain, 0);
+                let resp = {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.stats.cursor_cmds += 1;
+                    let mut req = std::mem::take(&mut inner.cursor_req_buf);
+                    q.read_into(&chain, &mut req);
+                    let mut out = self.handle_cursor_command(&mut inner, &req, q.memory());
+                    mirror_fence_header(&req, &mut out);
+                    inner.cursor_req_buf = req;
+                    out
+                };
+                let written = if chain.writable_len > 0 {
+                    q.write(&chain, &resp)
+                } else {
+                    0
+                };
+                q.push(&chain, written);
             }
             return Ok(());
         }
@@ -860,18 +1050,7 @@ impl VirtioDeviceModel for VirtioGpu {
                 q.read_into(&chain, &mut req);
                 let waiting = matches!(inner.connector, Connector::WaitingForRelease(_));
                 let mut out = self.handle_command(&mut inner, &req, q.memory());
-                // Mirror fence fields from request header to response header per Virtio-GPU spec.
-                if out.len() >= HDR_LEN && req.len() >= HDR_LEN {
-                    let flags = read_u32(&req, 4);
-                    if (flags & FLAG_FENCE) != 0 {
-                        let out_flags =
-                            read_u32(&out, 4) | (flags & (FLAG_FENCE | FLAG_INFO_RING_IDX));
-                        write_u32(&mut out, 4, out_flags);
-                        out[8..16].copy_from_slice(&req[8..16]); // fence_id
-                        out[16..20].copy_from_slice(&req[16..20]); // ctx_id
-                        out[20] = req[20]; // ring_idx
-                    }
-                }
+                mirror_fence_header(&req, &mut out);
                 inner.req_buf = req;
                 let reconnect = waiting && inner.connector == Connector::Connected;
                 (out, reconnect)
@@ -887,13 +1066,122 @@ impl VirtioDeviceModel for VirtioGpu {
     }
 }
 
-/// Byte offsets `(B, G, R)` inside a 4-byte pixel for each supported `virtio_gpu_formats` value.
-fn format_channel_order(format: u32) -> Option<[usize; 3]> {
+fn mirror_fence_header(req: &[u8], out: &mut [u8]) {
+    if out.len() >= HDR_LEN && req.len() >= HDR_LEN {
+        let flags = read_u32(req, 4);
+        if (flags & FLAG_FENCE) != 0 {
+            let out_flags = read_u32(out, 4) | (flags & (FLAG_FENCE | FLAG_INFO_RING_IDX));
+            write_u32(out, 4, out_flags);
+            out[8..16].copy_from_slice(&req[8..16]); // fence_id
+            out[16..20].copy_from_slice(&req[16..20]); // ctx_id
+            out[20] = req[20]; // ring_idx
+        }
+    }
+}
+
+fn ensure_host_buffer(res: &mut Resource2d, total_host_bytes: &mut usize) -> bool {
+    let Some(needed) = (res.width as usize)
+        .checked_mul(res.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return false;
+    };
+    if needed == 0 {
+        return false;
+    }
+    let old_len = res.host.as_ref().map_or(0, |h| h.lock().unwrap().len());
+    if old_len == needed {
+        return true;
+    }
+    let Some(next_total) = total_host_bytes.saturating_sub(old_len).checked_add(needed) else {
+        return false;
+    };
+    if next_total > MAX_TOTAL_HOST_BYTES {
+        return false;
+    }
+    *total_host_bytes = next_total;
+    res.host = Some(Arc::new(Mutex::new(vec![0u8; needed])));
+    true
+}
+
+fn cursor_image_from_host(res: &Resource2d) -> Option<Arc<CursorImage>> {
+    if res.width == 0
+        || res.height == 0
+        || res.width > MAX_CURSOR_DIM
+        || res.height > MAX_CURSOR_DIM
+    {
+        return None;
+    }
+    let expected = (res.width as usize)
+        .checked_mul(res.height as usize)?
+        .checked_mul(4)?;
+    let host_arc = res.host.as_ref()?;
+    let mut pixels = host_arc.lock().unwrap().clone();
+    if pixels.len() < expected {
+        return None;
+    }
+    pixels.truncate(expected);
+    let has_alpha = format_channel_order(res.format).is_some_and(|(_, a)| a.is_some());
+    if !has_alpha {
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px[3] = 0xff;
+        }
+    }
+    Some(Arc::new(CursorImage {
+        width: res.width,
+        height: res.height,
+        pixels,
+    }))
+}
+
+fn snapshot_cursor_resource(
+    inner: &mut GpuInner,
+    res_id: u32,
+    memory: &SharedMemory,
+) -> Option<(Arc<CursorImage>, usize)> {
+    let total_host_bytes = &mut inner.total_host_bytes;
+    let row_tmp = &mut inner.row_tmp;
+    let res = inner.resources.get_mut(&res_id)?;
+    if res.is_blob && (res.width == 0 || res.height == 0) && res.backing_total >= 64 * 64 * 4 {
+        res.width = 64;
+        res.height = 64;
+        res.stride = 64 * 4;
+    }
+    if res.width == 0
+        || res.height == 0
+        || res.width > MAX_CURSOR_DIM
+        || res.height > MAX_CURSOR_DIM
+    {
+        return None;
+    }
+    let mut copied = 0usize;
+    if res.host.is_none() || res.is_blob {
+        if !ensure_host_buffer(res, total_host_bytes) {
+            return None;
+        }
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: res.width,
+            height: res.height,
+        };
+        copied = transfer_2d(res, full, res.blob_offset, memory, row_tmp);
+    }
+    let img = cursor_image_from_host(res)?;
+    Some((img, copied))
+}
+
+/// Byte offsets `((B, G, R), optional A)` inside a 4-byte pixel for supported `virtio_gpu_formats`.
+fn format_channel_order(format: u32) -> Option<([usize; 3], Option<usize>)> {
     match format {
-        1 | 2 => Some([0, 1, 2]), // B8G8R8A8 / B8G8R8X8 (already XRGB8888 little-endian)
-        3 | 4 => Some([3, 2, 1]), // A8R8G8B8 / X8R8G8B8
-        67 | 134 => Some([2, 1, 0]), // R8G8B8A8 / R8G8B8X8
-        68 | 121 => Some([1, 2, 3]), // X8B8G8R8 / A8B8G8R8
+        1 => Some(([0, 1, 2], Some(3))),   // B8G8R8A8_UNORM (DRM ARGB8888)
+        2 => Some(([0, 1, 2], None)),      // B8G8R8X8_UNORM (DRM XRGB8888)
+        3 => Some(([3, 2, 1], Some(0))),   // A8R8G8B8_UNORM
+        4 => Some(([3, 2, 1], None)),      // X8R8G8B8_UNORM
+        67 => Some(([2, 1, 0], Some(3))),  // R8G8B8A8_UNORM (DRM ABGR8888)
+        134 => Some(([2, 1, 0], None)),    // R8G8B8X8_UNORM
+        68 => Some(([1, 2, 3], None)),     // X8B8G8R8_UNORM
+        121 => Some(([1, 2, 3], Some(0))), // A8B8G8R8_UNORM
         _ => None,
     }
 }
@@ -911,7 +1199,7 @@ fn transfer_2d(
     if res.backing.is_empty() {
         return 0;
     }
-    let Some(order) = format_channel_order(res.format) else {
+    let Some((order, alpha)) = format_channel_order(res.format) else {
         return 0;
     };
     let dst_stride = (res.width as usize) * 4;
@@ -940,7 +1228,7 @@ fn transfer_2d(
                 dst_px[0] = src_px[order[0]];
                 dst_px[1] = src_px[order[1]];
                 dst_px[2] = src_px[order[2]];
-                dst_px[3] = 0xff;
+                dst_px[3] = alpha.map_or(0xff, |a| src_px[a]);
             }
         }
     }
@@ -1211,5 +1499,155 @@ mod tests {
         let w = (edid[56] as u32) | (((edid[58] >> 4) as u32) << 8);
         let h = (edid[59] as u32) | (((edid[61] >> 4) as u32) << 8);
         assert_eq!((w, h), (1280, 720));
+    }
+
+    #[test]
+    fn hardware_cursor_update_move_hide_and_alpha_transfer_work() {
+        let mut cfg = Config::new();
+        cfg.wasm_threads(true).shared_memory(true);
+        let memory =
+            SharedMemory::new(&Engine::new(&cfg).unwrap(), MemoryType::shared(1, 1)).unwrap();
+
+        let display = DisplayHost::new(true, DisplaySize::default());
+        let gpu = VirtioGpu::new(display.clone(), None);
+
+        let send_ctrl = |opcode: u32, body: &[u32]| {
+            let mut req = make_resp(opcode, HDR_LEN);
+            for word in body {
+                req.extend_from_slice(&word.to_le_bytes());
+            }
+            gpu.handle_command(&mut gpu.inner.lock().unwrap(), &req, &memory)
+        };
+        let send_cursor =
+            |opcode: u32, scanout: u32, x: i32, y: i32, res_id: u32, hx: u32, hy: u32| {
+                let mut req = make_resp(opcode, HDR_LEN);
+                for word in [scanout, x as u32, y as u32, 0, res_id, hx, hy, 0] {
+                    req.extend_from_slice(&word.to_le_bytes());
+                }
+                gpu.handle_cursor_command(&mut gpu.inner.lock().unwrap(), &req, &memory)
+            };
+
+        // Write a 2x2 B8G8R8A8_UNORM (format=1) cursor at guest address 4096 with real alpha.
+        let cursor_bgra: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x00, // transparent
+            0x10, 0x20, 0x30, 0x80, // semi-transparent
+            0x40, 0x50, 0x60, 0xff, // opaque
+            0xff, 0xff, 0xff, 0xff, // opaque white
+        ];
+        crate::host::shared_mem_write(memory.data(), 4096, &cursor_bgra);
+
+        // Create resource 7, attach backing, and transfer WITHOUT ever calling SET_SCANOUT.
+        assert_eq!(
+            read_u32(&send_ctrl(CMD_RESOURCE_CREATE_2D, &[7, 1, 2, 2]), 0),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            read_u32(
+                &send_ctrl(CMD_RESOURCE_ATTACH_BACKING, &[7, 1, 4096, 0, 16, 0]),
+                0
+            ),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            read_u32(
+                &send_ctrl(CMD_TRANSFER_TO_HOST_2D, &[0, 0, 2, 2, 0, 0, 7, 0]),
+                0
+            ),
+            RESP_OK_NODATA
+        );
+
+        // UPDATE_CURSOR at signed negative X (-4, 12) with hotspot (4, 2).
+        assert_eq!(
+            read_u32(&send_cursor(CMD_UPDATE_CURSOR, 0, -4, 12, 7, 4, 2), 0),
+            RESP_OK_NODATA
+        );
+        let cur = display.cursor().expect("cursor should be visible");
+        assert_eq!((cur.x, cur.y, cur.hot_x, cur.hot_y), (-4, 12, 4, 2));
+        assert_eq!((cur.image.width, cur.image.height), (2, 2));
+        assert_eq!(cur.image.pixels, cursor_bgra);
+        let img_gen_1 = cur.image_generation;
+        let pos_gen_1 = cur.position_generation;
+
+        // MOVE_CURSOR updates position without re-snapshotting image (image_generation unchanged).
+        assert_eq!(
+            read_u32(&send_cursor(CMD_MOVE_CURSOR, 0, 100, 200, 7, 0, 0), 0),
+            RESP_OK_NODATA
+        );
+        let cur2 = display.cursor().expect("cursor still visible");
+        assert_eq!((cur2.x, cur2.y), (100, 200));
+        assert_eq!(cur2.image_generation, img_gen_1);
+        assert!(cur2.position_generation > pos_gen_1);
+
+        // Updating the active cursor resource in-place refreshes its snapshot automatically.
+        let updated_px = [0xaa, 0xbb, 0xcc, 0xdd];
+        crate::host::shared_mem_write(memory.data(), 4096, &updated_px);
+        assert_eq!(
+            read_u32(
+                &send_ctrl(CMD_TRANSFER_TO_HOST_2D, &[0, 0, 1, 1, 0, 0, 7, 0]),
+                0
+            ),
+            RESP_OK_NODATA
+        );
+        let cur3 = display.cursor().unwrap();
+        assert_eq!(&cur3.image.pixels[0..4], &updated_px);
+        assert!(cur3.image_generation > img_gen_1);
+
+        // R8G8B8A8_UNORM (format=67) cursor must swizzle RGB->BGR while preserving real alpha.
+        let rgba_cursor: [u8; 4] = [0xee, 0x22, 0x11, 0x77];
+        crate::host::shared_mem_write(memory.data(), 8192, &rgba_cursor);
+        assert_eq!(
+            read_u32(&send_ctrl(CMD_RESOURCE_CREATE_2D, &[8, 67, 1, 1]), 0),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            read_u32(
+                &send_ctrl(CMD_RESOURCE_ATTACH_BACKING, &[8, 1, 8192, 0, 4, 0]),
+                0
+            ),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            read_u32(
+                &send_ctrl(CMD_TRANSFER_TO_HOST_2D, &[0, 0, 1, 1, 0, 0, 8, 0]),
+                0
+            ),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            read_u32(&send_cursor(CMD_UPDATE_CURSOR, 0, 5, 6, 8, 0, 0), 0),
+            RESP_OK_NODATA
+        );
+        let cur_rgba = display.cursor().unwrap();
+        assert_eq!(cur_rgba.image.pixels, vec![0x11, 0x22, 0xee, 0x77]);
+
+        // Unreffing the cursor resource keeps cached cursor movable (matches QEMU), and res_id=0 hides it.
+        assert_eq!(
+            read_u32(&send_ctrl(CMD_RESOURCE_UNREF, &[8, 0]), 0),
+            RESP_OK_NODATA
+        );
+        assert_eq!(
+            read_u32(&send_cursor(CMD_MOVE_CURSOR, 0, 15, 25, 8, 0, 0), 0),
+            RESP_OK_NODATA
+        );
+        assert_eq!(display.cursor().map(|c| (c.x, c.y)), Some((15, 25)));
+        assert_eq!(
+            read_u32(&send_cursor(CMD_MOVE_CURSOR, 0, 15, 25, 0, 0, 0), 0),
+            RESP_OK_NODATA
+        );
+        assert!(display.cursor().is_none());
+        assert_eq!(
+            read_u32(&send_cursor(CMD_MOVE_CURSOR, 0, 30, 40, 8, 0, 0), 0),
+            RESP_OK_NODATA
+        );
+        assert_eq!(display.cursor().map(|c| (c.x, c.y)), Some((30, 40)));
+
+        // UPDATE_CURSOR with res_id=0 and reset() both clear active cursor and host memory tracking.
+        assert_eq!(
+            read_u32(&send_cursor(CMD_UPDATE_CURSOR, 0, 0, 0, 0, 0, 0), 0),
+            RESP_OK_NODATA
+        );
+        assert!(display.cursor().is_none());
+        gpu.reset();
+        assert_eq!(gpu.inner.lock().unwrap().total_host_bytes, 0);
     }
 }

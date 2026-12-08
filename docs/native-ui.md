@@ -63,7 +63,7 @@ sudo -n udevadm trigger --action=add --subsystem-match=drm
 sudo -n udevadm trigger --action=add --subsystem-match=input
 sudo -n udevadm settle
 export LIBSEAT_BACKEND=seatd WLR_BACKENDS=drm,libinput WLR_RENDERER=pixman
-export WLR_DRM_NO_MODIFIERS=1 WLR_NO_HARDWARE_CURSORS=1
+export WLR_DRM_NO_MODIFIERS=1
 exec dbus-run-session -- sway --config /etc/sway/unkernel.conf
 EOF
 chmod +x /usr/local/bin/start-unkernel-wayland

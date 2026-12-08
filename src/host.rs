@@ -4206,6 +4206,17 @@ impl Vm {
         self.state.display.read_frame_into(&self.state.memory, dst)
     }
 
+    /// Copy the active guest frame into `dst` only when its source/generation/size changed.
+    pub fn read_frame_if_changed_into(
+        &self,
+        dst: &mut Vec<u8>,
+        last: Option<(crate::display::DisplaySourceKind, u64, u32, u32)>,
+    ) -> Option<(FrameMeta, bool)> {
+        self.state
+            .display
+            .read_frame_if_changed_into(&self.state.memory, dst, last)
+    }
+
     /// Update the desired display geometry and emit a `virtio-gpu` EDID hotplug event when enabled.
     pub fn resize_display(&self, size: DisplaySize) {
         self.state.display.set_wanted_size(size);

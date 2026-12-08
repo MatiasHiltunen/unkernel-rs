@@ -12,7 +12,7 @@
 
 #![cfg(feature = "ui")]
 
-use crate::display::{DisplaySize, DisplaySourceKind, FOURCC_ABGR8888, FrameMeta};
+use crate::display::{CursorState, DisplaySize, DisplaySourceKind, FOURCC_ABGR8888, FrameMeta};
 use crate::host::{RamSnapshot, Vm};
 use crate::input::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use crate::kwtty::ExecOptions;
@@ -52,18 +52,24 @@ impl Default for UiConfig {
 }
 
 /// GPU shader that unpacks little-endian `XRGB8888` (`[B, G, R, X]`) or `ABGR8888` (`[R, G, B, A]`)
-/// uploaded as raw `Rgba8Unorm` into opaque `RGBA` with zero CPU pixel swizzle.
+/// uploaded as raw `Rgba8Unorm` into opaque `RGBA` and composites the optional `virtio-gpu`
+/// hardware cursor plane (`BGRA8888`, premultiplied alpha) with zero CPU swizzle or blending.
 const DISPLAY_BLIT_WGSL: &str = r#"
 struct Params {
     is_rgba: u32,
+    cursor_visible: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+    cursor_w: u32,
+    cursor_h: u32,
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_smp: sampler;
 @group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var cursor_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -83,11 +89,18 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let raw = textureSample(src_tex, src_smp, in.uv);
-    if (params.is_rgba != 0u) {
-        return vec4<f32>(raw.r, raw.g, raw.b, 1.0);
-    }
     // Raw XRGB8888 memory bytes [B, G, R, X] sampled via Rgba8Unorm -> (r=B, g=G, b=R).
-    return vec4<f32>(raw.b, raw.g, raw.r, 1.0);
+    var bg = select(vec3<f32>(raw.b, raw.g, raw.r), raw.rgb, params.is_rgba != 0u);
+    if (params.cursor_visible != 0u) {
+        let rel = vec2<i32>(in.pos.xy) - vec2<i32>(params.cursor_x, params.cursor_y);
+        if (rel.x >= 0 && rel.y >= 0 && rel.x < i32(params.cursor_w) && rel.y < i32(params.cursor_h)) {
+            let c_raw = textureLoad(cursor_tex, rel, 0);
+            // Cursor texture holds premultiplied BGRA8888 bytes [B, G, R, A] in Rgba8Unorm.
+            let c_rgb = vec3<f32>(c_raw.b, c_raw.g, c_raw.r);
+            bg = clamp(c_rgb + bg * (1.0 - c_raw.a), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+    return vec4<f32>(bg, 1.0);
 }
 "#;
 
@@ -109,15 +122,21 @@ struct GuestTexturePipeline {
     sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     src_tex: Option<wgpu::Texture>,
+    src_view: Option<wgpu::TextureView>,
     dst_tex: Option<wgpu::Texture>,
     dst_view: Option<wgpu::TextureView>,
+    cursor_tex: wgpu::Texture,
+    cursor_view: wgpu::TextureView,
+    cursor_tex_w: u32,
+    cursor_tex_h: u32,
     bind_group: Option<wgpu::BindGroup>,
     egui_tex_id: Option<egui::TextureId>,
     tex_width: u32,
     tex_height: u32,
-    last_is_rgba: Option<bool>,
+    last_params: Option<[u32; 8]>,
     last_gen: u64,
     last_source: Option<DisplaySourceKind>,
+    last_cursor_img_gen: u64,
 }
 
 impl GuestTexturePipeline {
@@ -152,6 +171,16 @@ impl GuestTexturePipeline {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
                     count: None,
                 },
@@ -195,28 +224,69 @@ impl GuestTexturePipeline {
         });
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("unkernel-display-params"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let cursor_tex = Self::create_cursor_texture(device, 1, 1);
+        let cursor_view = cursor_tex.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
             pipeline,
             bgl,
             sampler,
             uniform_buf,
             src_tex: None,
+            src_view: None,
             dst_tex: None,
             dst_view: None,
+            cursor_tex,
+            cursor_view,
+            cursor_tex_w: 1,
+            cursor_tex_h: 1,
             bind_group: None,
             egui_tex_id: None,
             tex_width: 0,
             tex_height: 0,
-            last_is_rgba: None,
+            last_params: None,
             last_gen: u64::MAX,
             last_source: None,
+            last_cursor_img_gen: u64::MAX,
         }
     }
 
+    fn create_cursor_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unkernel-guest-cursor"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        })
+    }
+
+    fn invalidate(&mut self) {
+        self.last_gen = u64::MAX;
+        self.last_source = None;
+        self.last_params = None;
+        self.last_cursor_img_gen = u64::MAX;
+    }
+
+    fn cached_frame_key(&self) -> Option<(DisplaySourceKind, u64, u32, u32)> {
+        let src = self.last_source?;
+        if self.src_tex.is_none() || self.tex_width == 0 || self.tex_height == 0 {
+            return None;
+        }
+        Some((src, self.last_gen, self.tex_width, self.tex_height))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn upload_and_blit(
         &mut self,
         device: &wgpu::Device,
@@ -224,14 +294,18 @@ impl GuestTexturePipeline {
         encoder: &mut wgpu::CommandEncoder,
         egui_renderer: &mut egui_wgpu::Renderer,
         meta: FrameMeta,
-        pixels: &[u8],
+        pixels: Option<&[u8]>,
+        cursor: Option<&CursorState>,
     ) -> Option<(egui::TextureId, [u32; 2])> {
         let w = meta.width;
         let h = meta.height;
         if w == 0 || h == 0 {
             return None;
         }
+        let active_cursor = cursor.filter(|_| meta.source == DisplaySourceKind::VirtioGpu);
+
         let need_recreate = self.tex_width != w || self.tex_height != h || self.src_tex.is_none();
+        let mut need_bg_rebuild = need_recreate || self.bind_group.is_none();
         if need_recreate {
             let size = wgpu::Extent3d {
                 width: w,
@@ -261,24 +335,6 @@ impl GuestTexturePipeline {
             });
             let src_view = src.create_view(&wgpu::TextureViewDescriptor::default());
             let dst_view = dst.create_view(&wgpu::TextureViewDescriptor::default());
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("unkernel-display-bg"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: self.uniform_buf.as_entire_binding(),
-                    },
-                ],
-            });
             if let Some(id) = self.egui_tex_id {
                 egui_renderer.update_egui_texture_from_wgpu_texture(
                     device,
@@ -294,75 +350,159 @@ impl GuestTexturePipeline {
                 ));
             }
             self.src_tex = Some(src);
+            self.src_view = Some(src_view);
             self.dst_tex = Some(dst);
             self.dst_view = Some(dst_view);
-            self.bind_group = Some(bg);
             self.tex_width = w;
             self.tex_height = h;
             self.last_gen = u64::MAX;
+            self.last_params = None;
+        }
+
+        if let Some(cur) = active_cursor
+            && (cur.image.width != self.cursor_tex_w || cur.image.height != self.cursor_tex_h)
+        {
+            self.cursor_tex =
+                Self::create_cursor_texture(device, cur.image.width, cur.image.height);
+            self.cursor_view = self
+                .cursor_tex
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.cursor_tex_w = cur.image.width.max(1);
+            self.cursor_tex_h = cur.image.height.max(1);
+            self.last_cursor_img_gen = u64::MAX;
+            need_bg_rebuild = true;
+        }
+
+        if need_bg_rebuild && let Some(src_view) = &self.src_view {
+            self.bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("unkernel-display-bg"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&self.cursor_view),
+                    },
+                ],
+            }));
         }
 
         // Skip redundant GPU upload for explicit-flush sources (`VirtioGpu`, `VulkanPresent`)
         // when generation has not advanced; `kwfb` writes in-place so always refresh while open.
-        let skip_upload = !need_recreate
-            && meta.source != DisplaySourceKind::Framebuffer
-            && self.last_source == Some(meta.source)
-            && self.last_gen == meta.generation;
+        let need_src_upload = need_recreate
+            || meta.source == DisplaySourceKind::Framebuffer
+            || self.last_source != Some(meta.source)
+            || self.last_gen != meta.generation;
 
-        if !skip_upload {
-            let is_rgba = meta.format == FOURCC_ABGR8888;
-            if self.last_is_rgba != Some(is_rgba) {
-                let mut udata = [0u8; 16];
-                udata[0..4].copy_from_slice(&(u32::from(is_rgba)).to_le_bytes());
-                queue.write_buffer(&self.uniform_buf, 0, &udata);
-                self.last_is_rgba = Some(is_rgba);
-            }
-            if let Some(src) = &self.src_tex {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: src,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    pixels,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(w * 4),
-                        rows_per_image: Some(h),
-                    },
-                    wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            if let (Some(dst_view), Some(bg)) = (&self.dst_view, &self.bind_group) {
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("unkernel-display-blit-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: dst_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::DontCare(unsafe {
-                                wgpu::LoadOpDontCare::enabled()
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                rpass.set_pipeline(&self.pipeline);
-                rpass.set_bind_group(0, bg, &[]);
-                rpass.draw(0..3, 0..1);
-            }
+        let mut src_uploaded = false;
+        if need_src_upload
+            && let (Some(src), Some(px)) = (&self.src_tex, pixels)
+            && px.len() >= (w as usize) * (h as usize) * 4
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: src,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                px,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
             self.last_gen = meta.generation;
             self.last_source = Some(meta.source);
+            src_uploaded = true;
+        }
+
+        let mut cursor_uploaded = false;
+        if let Some(cur) = active_cursor
+            && self.last_cursor_img_gen != cur.image_generation
+            && cur.image.width > 0
+            && cur.image.height > 0
+            && cur.image.pixels.len()
+                >= (cur.image.width as usize) * (cur.image.height as usize) * 4
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.cursor_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur.image.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(cur.image.width * 4),
+                    rows_per_image: Some(cur.image.height),
+                },
+                wgpu::Extent3d {
+                    width: cur.image.width,
+                    height: cur.image.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.last_cursor_img_gen = cur.image_generation;
+            cursor_uploaded = true;
+        }
+
+        let is_rgba = meta.format == FOURCC_ABGR8888;
+        let (cv, cx, cy, cw, ch) = match active_cursor {
+            Some(c) => (1u32, c.x as u32, c.y as u32, c.image.width, c.image.height),
+            None => (0u32, 0u32, 0u32, 0u32, 0u32),
+        };
+        let params_words = [u32::from(is_rgba), cv, cx, cy, cw, ch, 0, 0];
+        let params_changed = self.last_params != Some(params_words);
+        if params_changed {
+            let mut udata = [0u8; 32];
+            for (i, word) in params_words.iter().enumerate() {
+                udata[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            queue.write_buffer(&self.uniform_buf, 0, &udata);
+            self.last_params = Some(params_words);
+        }
+
+        if (src_uploaded || cursor_uploaded || params_changed)
+            && let (Some(dst_view), Some(bg)) = (&self.dst_view, &self.bind_group)
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("unkernel-display-blit-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rpass.set_pipeline(&self.pipeline);
+            rpass.set_bind_group(0, bg, &[]);
+            rpass.draw(0..3, 0..1);
         }
 
         self.egui_tex_id.map(|id| (id, [w, h]))
@@ -707,6 +847,9 @@ exec 3>&-
             {
                 self.vk_demo = None;
             }
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.guest_blit.invalidate();
+            }
             let old_vm = std::mem::replace(&mut self.vm, new_vm);
             std::thread::spawn(move || old_vm.terminate());
             self.last_poll = Instant::now() - Duration::from_secs(1);
@@ -779,21 +922,28 @@ exec 3>&-
                 label: Some("unkernel-ui-encoder"),
             });
 
-        // 1. Pull guest framebuffer / virtio-gpu / Vulkan frame & blit on GPU (zero CPU swizzle).
-        let guest_meta = self.vm.read_frame_into(&mut self.staging);
+        // 1. Pull guest framebuffer / virtio-gpu / Vulkan frame & blit + cursor composite on GPU.
+        let hw_cursor = self.vm.display().cursor();
+        let cached_key = gpu.guest_blit.cached_frame_key();
+        let frame_read = self
+            .vm
+            .read_frame_if_changed_into(&mut self.staging, cached_key);
+        let guest_meta = frame_read.map(|(m, _)| m);
         self.last_meta = guest_meta;
-        let guest_tex = if let Some(meta) = guest_meta {
+        let guest_tex = if let Some((meta, changed)) = frame_read {
             gpu.guest_blit.upload_and_blit(
                 &gpu.device,
                 &gpu.queue,
                 &mut encoder,
                 &mut gpu.egui_renderer,
                 meta,
-                &self.staging,
+                changed.then_some(self.staging.as_slice()),
+                hw_cursor.as_ref(),
             )
         } else {
             None
         };
+        let last_cursor_pos = self.last_cursor;
 
         // 2. Build egui HUD & Inspector UI.
         let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
@@ -972,9 +1122,16 @@ exec 3>&-
 
                                     if let Some(gpu_dev) = vm.virtio_gpu() {
                                         let gs = gpu_dev.stats();
+                                        let cur_str = match &hw_cursor {
+                                            Some(c) => format!(
+                                                "cur={}x{}@({},{})",
+                                                c.image.width, c.image.height, c.x, c.y
+                                            ),
+                                            None => format!("cur=off ({})", gs.cursor_cmds),
+                                        };
                                         ui.label("virtio-gpu");
                                         ui.label(format!(
-                                            "cmds={} xfers={} ({:.1} MiB)",
+                                            "cmds={} xfers={} ({:.1} MiB) · {cur_str}",
                                             gs.commands,
                                             gs.transfers,
                                             gs.transfer_bytes as f64 / (1024.0 * 1024.0)
@@ -1107,6 +1264,14 @@ exec 3>&-
                 if let Some((tex_id, [w, h])) = guest_tex {
                     let canvas = GuestCanvas::fit(ui, w, h);
                     egui::Image::new((tex_id, canvas.rect.size())).paint_at(ui, canvas.rect);
+                    let hide_host_cursor = guest_meta
+                        .is_some_and(|m| m.source == DisplaySourceKind::VirtioGpu)
+                        && hw_cursor.is_some()
+                        && last_cursor_pos
+                            .is_some_and(|pt| canvas.pointer_at(ui.ctx(), pt).is_some());
+                    if hide_host_cursor {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                    }
                     new_canvas = Some(canvas);
                 } else {
                     ui.vertical(|ui| {
@@ -1942,5 +2107,92 @@ mod tests {
             job.sections[1].format.color,
             egui::Color32::from_rgb(188, 140, 255)
         );
+    }
+
+    #[test]
+    fn display_blit_pipeline_with_hardware_cursor_compiles_and_blits() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+        let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("unkernel-ui-test-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+
+        let mut egui_renderer = egui_wgpu::Renderer::new(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            egui_wgpu::RendererOptions::default(),
+        );
+        let mut blit = GuestTexturePipeline::new(&device);
+        let meta = FrameMeta {
+            width: 32,
+            height: 32,
+            stride: 32 * 4,
+            format: crate::display::FOURCC_XRGB8888,
+            source: DisplaySourceKind::VirtioGpu,
+            generation: 1,
+        };
+        let pixels = vec![0x40u8; 32 * 32 * 4];
+        let cursor = CursorState {
+            x: 8,
+            y: 8,
+            hot_x: 0,
+            hot_y: 0,
+            image_generation: 1,
+            position_generation: 1,
+            image: Arc::new(crate::display::CursorImage {
+                width: 16,
+                height: 16,
+                pixels: vec![0xffu8; 16 * 16 * 4],
+            }),
+        };
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let res = blit.upload_and_blit(
+            &device,
+            &queue,
+            &mut enc,
+            &mut egui_renderer,
+            meta,
+            Some(&pixels),
+            Some(&cursor),
+        );
+        assert!(res.is_some());
+        assert_eq!(blit.cursor_tex_w, 16);
+        assert_eq!(blit.cursor_tex_h, 16);
+        assert_eq!(blit.last_cursor_img_gen, 1);
+
+        // Moving cursor only (pixels=None) must keep cursor_tex intact and re-blit via uniform update.
+        let mut moved = cursor.clone();
+        moved.x = -2;
+        moved.y = 4;
+        moved.position_generation = 2;
+        let res2 = blit.upload_and_blit(
+            &device,
+            &queue,
+            &mut enc,
+            &mut egui_renderer,
+            meta,
+            None,
+            Some(&moved),
+        );
+        assert!(res2.is_some());
+        queue.submit(std::iter::once(enc.finish()));
     }
 }

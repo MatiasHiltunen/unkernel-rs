@@ -170,6 +170,99 @@ impl DisplayFrame {
         }
         out
     }
+
+    /// Alpha-composite a hardware [`CursorState`] (premultiplied BGRA8888) onto this frame in place.
+    ///
+    /// Handles negative `cursor.x` / `cursor.y` (cursors partially off the top/left scanout edge)
+    /// and clips cleanly to the frame dimensions.
+    pub fn composite_cursor(&mut self, cursor: &CursorState) {
+        let fw = self.meta.width as i64;
+        let fh = self.meta.height as i64;
+        let cw = cursor.image.width as i64;
+        let ch = cursor.image.height as i64;
+        if fw <= 0 || fh <= 0 || cw <= 0 || ch <= 0 {
+            return;
+        }
+        let expected_cursor = (cw as usize).saturating_mul(ch as usize).saturating_mul(4);
+        if cursor.image.pixels.len() < expected_cursor {
+            return;
+        }
+        let is_abgr = self.meta.format == FOURCC_ABGR8888;
+        let x0 = (cursor.x as i64).max(0);
+        let y0 = (cursor.y as i64).max(0);
+        let x1 = (cursor.x as i64 + cw).min(fw);
+        let y1 = (cursor.y as i64 + ch).min(fh);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let fw_usize = self.meta.width as usize;
+        let cw_usize = cursor.image.width as usize;
+        for fy in y0..y1 {
+            let cy = (fy - cursor.y as i64) as usize;
+            let dst_row = (fy as usize) * fw_usize * 4;
+            let src_row = cy * cw_usize * 4;
+            for fx in x0..x1 {
+                let cx = (fx - cursor.x as i64) as usize;
+                let s = src_row + cx * 4;
+                let cb = cursor.image.pixels[s] as u32;
+                let cg = cursor.image.pixels[s + 1] as u32;
+                let cr = cursor.image.pixels[s + 2] as u32;
+                let ca = cursor.image.pixels[s + 3] as u32;
+                if ca == 0 {
+                    continue;
+                }
+                let d = dst_row + (fx as usize) * 4;
+                if d + 4 > self.pixels.len() {
+                    continue;
+                }
+                let inv_a = 255 - ca;
+                if is_abgr {
+                    let dr = self.pixels[d] as u32;
+                    let dg = self.pixels[d + 1] as u32;
+                    let db = self.pixels[d + 2] as u32;
+                    self.pixels[d] = (cr + (dr * inv_a + 127) / 255).min(255) as u8;
+                    self.pixels[d + 1] = (cg + (dg * inv_a + 127) / 255).min(255) as u8;
+                    self.pixels[d + 2] = (cb + (db * inv_a + 127) / 255).min(255) as u8;
+                    self.pixels[d + 3] = 0xff;
+                } else {
+                    let db = self.pixels[d] as u32;
+                    let dg = self.pixels[d + 1] as u32;
+                    let dr = self.pixels[d + 2] as u32;
+                    self.pixels[d] = (cb + (db * inv_a + 127) / 255).min(255) as u8;
+                    self.pixels[d + 1] = (cg + (dg * inv_a + 127) / 255).min(255) as u8;
+                    self.pixels[d + 2] = (cr + (dr * inv_a + 127) / 255).min(255) as u8;
+                    self.pixels[d + 3] = 0xff;
+                }
+            }
+        }
+    }
+}
+
+/// Hardware cursor pixel bitmap uploaded by `virtio-gpu` (`VIRTIO_GPU_CMD_UPDATE_CURSOR`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorImage {
+    pub width: u32,
+    pub height: u32,
+    /// Tightly packed 32-bpp BGRA8888 (`[B, G, R, A]`, premultiplied alpha per DRM/Wayland).
+    pub pixels: Vec<u8>,
+}
+
+/// Active hardware cursor plane state on scanout 0.
+#[derive(Debug, Clone)]
+pub struct CursorState {
+    /// Signed top-left X coordinate on scanout 0 (matches DRM `crtc_x` / Virtio-GPU `pos.x`).
+    pub x: i32,
+    /// Signed top-left Y coordinate on scanout 0 (matches DRM `crtc_y` / Virtio-GPU `pos.y`).
+    pub y: i32,
+    /// Hotspot X offset within `image`.
+    pub hot_x: u32,
+    /// Hotspot Y offset within `image`.
+    pub hot_y: u32,
+    /// Monotonic counter incremented only when `image` changes (lets the GPU skip re-uploads on move).
+    pub image_generation: u64,
+    /// Monotonic counter incremented on every cursor shape, visibility, or position update.
+    pub position_generation: u64,
+    pub image: Arc<CursorImage>,
 }
 
 /// Runtime display counters for diagnostics and HUD telemetry.
@@ -199,6 +292,9 @@ struct DisplayInner {
     framebuffer: Option<FramebufferAttachment>,
     scanout: Option<ExternalScanout>,
     vulkan_frame: Option<ExternalScanout>,
+    cursor: Option<CursorState>,
+    cursor_image_gen: u64,
+    cursor_pos_gen: u64,
     stats: DisplayStats,
 }
 
@@ -219,6 +315,9 @@ impl DisplayHost {
                 framebuffer: None,
                 scanout: None,
                 vulkan_frame: None,
+                cursor: None,
+                cursor_image_gen: 0,
+                cursor_pos_gen: 0,
                 stats: DisplayStats::default(),
             }),
             generation: AtomicU64::new(0),
@@ -412,31 +511,109 @@ impl DisplayHost {
         }
     }
 
+    /// Snapshot the active `virtio-gpu` hardware cursor plane state (cheap `Arc` clone).
+    pub fn cursor(&self) -> Option<CursorState> {
+        self.inner.lock().unwrap().cursor.clone()
+    }
+
+    /// Set, update, or hide (`None`) the active `virtio-gpu` hardware cursor on scanout 0.
+    pub(crate) fn set_cursor(&self, next: Option<(i32, i32, u32, u32, Arc<CursorImage>)>) {
+        let mut inner = self.inner.lock().unwrap();
+        match next {
+            None => {
+                if inner.cursor.take().is_some() {
+                    inner.cursor_pos_gen = inner.cursor_pos_gen.wrapping_add(1);
+                }
+            }
+            Some((x, y, hot_x, hot_y, image)) => {
+                let same_image = inner
+                    .cursor
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(&c.image, &image));
+                if !same_image {
+                    inner.cursor_image_gen = inner.cursor_image_gen.wrapping_add(1);
+                }
+                inner.cursor_pos_gen = inner.cursor_pos_gen.wrapping_add(1);
+                let image_generation = inner.cursor_image_gen;
+                let position_generation = inner.cursor_pos_gen;
+                inner.cursor = Some(CursorState {
+                    x,
+                    y,
+                    hot_x,
+                    hot_y,
+                    image_generation,
+                    position_generation,
+                    image,
+                });
+            }
+        }
+    }
+
+    /// Update only the screen position of the currently visible hardware cursor (zero pixel copy).
+    pub(crate) fn move_cursor(&self, x: i32, y: i32) {
+        let mut inner = self.inner.lock().unwrap();
+        let next_pos_gen = inner.cursor_pos_gen.wrapping_add(1);
+        if let Some(cur) = inner.cursor.as_mut()
+            && (cur.x != x || cur.y != y)
+        {
+            cur.x = x;
+            cur.y = y;
+            cur.position_generation = next_pos_gen;
+            inner.cursor_pos_gen = next_pos_gen;
+        }
+    }
+
     /// Copy the currently active frame into `dst` (tightly packed `width * height * 4` bytes)
     /// reusing `dst`'s allocation across frames.
     ///
     /// Returns `None` when no framebuffer, scanout, or Vulkan present is currently active.
     pub fn read_frame_into(&self, memory: &SharedMemory, dst: &mut Vec<u8>) -> Option<FrameMeta> {
+        self.read_frame_if_changed_into(memory, dst, None)
+            .map(|(meta, _)| meta)
+    }
+
+    /// Like [`DisplayHost::read_frame_into`], but skips the CPU pixel copy when an explicit-flush
+    /// source (`VirtioGpu` or `VulkanPresent`) still matches `last = Some((source, gen, w, h))`.
+    ///
+    /// Returns `(meta, changed)` where `changed == false` means `dst` was untouched.
+    pub fn read_frame_if_changed_into(
+        &self,
+        memory: &SharedMemory,
+        dst: &mut Vec<u8>,
+        last: Option<(DisplaySourceKind, u64, u32, u32)>,
+    ) -> Option<(FrameMeta, bool)> {
         enum Source {
             External(ExternalScanout),
             Fb(FramebufferAttachment),
         }
 
-        let src = {
+        let (src, generation) = {
             let inner = self.inner.lock().unwrap();
-            if let Some(vk) = &inner.vulkan_frame {
+            let generation = self.generation();
+            let src = if let Some(vk) = &inner.vulkan_frame {
                 Source::External(vk.clone())
             } else if let Some(sc) = &inner.scanout {
                 Source::External(sc.clone())
             } else {
                 Source::Fb(inner.framebuffer?)
-            }
+            };
+            (src, generation)
         };
 
-        let generation = self.generation();
         match src {
             Source::External(ext) => {
                 let row_bytes = (ext.mode.width as usize).checked_mul(4)?;
+                let meta = FrameMeta {
+                    width: ext.mode.width,
+                    height: ext.mode.height,
+                    stride: row_bytes as u32,
+                    format: ext.mode.format,
+                    source: ext.kind,
+                    generation,
+                };
+                if last == Some((ext.kind, generation, ext.mode.width, ext.mode.height)) {
+                    return Some((meta, false));
+                }
                 let out_len = row_bytes.checked_mul(ext.mode.height as usize)?;
                 let stride = ext.mode.stride as usize;
                 let guard = ext.pixels.lock().unwrap();
@@ -458,14 +635,7 @@ impl DisplayHost {
                         dst[d0..d0 + row_bytes].copy_from_slice(&guard[s0..s0 + row_bytes]);
                     }
                 }
-                Some(FrameMeta {
-                    width: ext.mode.width,
-                    height: ext.mode.height,
-                    stride: row_bytes as u32,
-                    format: ext.mode.format,
-                    source: ext.kind,
-                    generation,
-                })
+                Some((meta, true))
             }
             Source::Fb(FramebufferAttachment { addr, mode }) => {
                 let row_bytes = (mode.width as usize).checked_mul(4)?;
@@ -486,14 +656,17 @@ impl DisplayHost {
                         shared_mem_read(data, s0, &mut dst[d0..d0 + row_bytes]);
                     }
                 }
-                Some(FrameMeta {
-                    width: mode.width,
-                    height: mode.height,
-                    stride: row_bytes as u32,
-                    format: mode.format,
-                    source: DisplaySourceKind::Framebuffer,
-                    generation,
-                })
+                Some((
+                    FrameMeta {
+                        width: mode.width,
+                        height: mode.height,
+                        stride: row_bytes as u32,
+                        format: mode.format,
+                        source: DisplaySourceKind::Framebuffer,
+                        generation,
+                    },
+                    true,
+                ))
             }
         }
     }
@@ -580,5 +753,94 @@ mod tests {
         let ppm = frame.to_ppm();
         assert!(ppm.starts_with(b"P6\n2 1\n255\n"));
         assert_eq!(&ppm[ppm.len() - 6..], &[0x30, 0x20, 0x10, 0x80, 0x00, 0xff]);
+    }
+
+    #[test]
+    fn cursor_state_generations_and_premultiplied_compositing_work() {
+        let host = DisplayHost::new(true, DisplaySize::default());
+        assert!(host.cursor().is_none());
+
+        // 2x2 premultiplied BGRA8888 cursor:
+        // (0,0) transparent; (1,0) opaque red [B=0, G=0, R=255, A=255]
+        // (0,1) 50% green [B=0, G=128, R=0, A=128]; (1,1) opaque white [255,255,255,255]
+        let img = Arc::new(CursorImage {
+            width: 2,
+            height: 2,
+            pixels: vec![
+                0, 0, 0, 0, 0, 0, 255, 255, //
+                0, 128, 0, 128, 255, 255, 255, 255,
+            ],
+        });
+        host.set_cursor(Some((10, 20, 1, 1, img.clone())));
+        let c1 = host.cursor().expect("cursor active");
+        assert_eq!((c1.x, c1.y, c1.hot_x, c1.hot_y), (10, 20, 1, 1));
+        assert_eq!(c1.image_generation, 1);
+        assert_eq!(c1.position_generation, 1);
+
+        // Moving the cursor must keep image_generation unchanged and only bump position_generation.
+        host.move_cursor(10, 20);
+        let c_same = host.cursor().unwrap();
+        assert_eq!(c_same.position_generation, 1);
+        host.move_cursor(-1, 0);
+        let c2 = host.cursor().unwrap();
+        assert_eq!((c2.x, c2.y), (-1, 0));
+        assert_eq!(c2.image_generation, 1);
+        assert_eq!(c2.position_generation, 2);
+
+        // Composite at (-1, 0) onto a 2x2 opaque blue XRGB8888 frame [B=200, G=0, R=0, X=0].
+        // Only cursor column x=1 lands on frame column x=0:
+        // (0,0) gets opaque red; (0,1) gets opaque white; column x=1 stays blue.
+        let mut frame = DisplayFrame {
+            meta: FrameMeta {
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: FOURCC_XRGB8888,
+                source: DisplaySourceKind::VirtioGpu,
+                generation: 1,
+            },
+            pixels: vec![
+                200, 0, 0, 0, 200, 0, 0, 0, //
+                200, 0, 0, 0, 200, 0, 0, 0,
+            ],
+        };
+        frame.composite_cursor(&c2);
+        assert_eq!(
+            frame.to_rgba(),
+            vec![
+                255, 0, 0, 255, 0, 0, 200, 255, //
+                255, 255, 255, 255, 0, 0, 200, 255,
+            ]
+        );
+
+        // Composite semi-transparent green (0,1) onto blue at (0,0) -> (0, 128, ~100, 255).
+        host.move_cursor(0, 0);
+        let c3 = host.cursor().unwrap();
+        let mut frame2 = DisplayFrame {
+            meta: FrameMeta {
+                width: 2,
+                height: 2,
+                stride: 8,
+                format: FOURCC_ABGR8888,
+                source: DisplaySourceKind::VirtioGpu,
+                generation: 1,
+            },
+            pixels: vec![
+                0, 0, 200, 255, 0, 0, 200, 255, //
+                0, 0, 200, 255, 0, 0, 200, 255,
+            ],
+        };
+        frame2.composite_cursor(&c3);
+        // Pixel (0,0) transparent cursor -> unchanged blue
+        assert_eq!(&frame2.pixels[0..4], &[0, 0, 200, 255]);
+        // Pixel (1,0) opaque red
+        assert_eq!(&frame2.pixels[4..8], &[255, 0, 0, 255]);
+        // Pixel (0,1) 50% premultiplied green over blue (200 * 127 / 255 ~= 100)
+        assert_eq!(&frame2.pixels[8..12], &[0, 128, 100, 255]);
+        // Pixel (1,1) opaque white
+        assert_eq!(&frame2.pixels[12..16], &[255, 255, 255, 255]);
+
+        host.set_cursor(None);
+        assert!(host.cursor().is_none());
     }
 }

@@ -37,8 +37,8 @@ pub use cache::{
 };
 pub use disk::DiskSnapshot;
 pub use display::{
-    DisplayFrame, DisplayHost, DisplayMode, DisplaySize, DisplaySourceKind, DisplayStats,
-    FOURCC_ABGR8888, FOURCC_XRGB8888, FrameMeta,
+    CursorImage, CursorState, DisplayFrame, DisplayHost, DisplayMode, DisplaySize,
+    DisplaySourceKind, DisplayStats, FOURCC_ABGR8888, FOURCC_XRGB8888, FrameMeta,
 };
 pub use fs9p::{WorkspaceDiff, WorkspaceSnapshot};
 pub use host::{BootTimings, MountSpec, RamSnapshot, Vm, VmConfig, VmPool, VmSnapshot};
