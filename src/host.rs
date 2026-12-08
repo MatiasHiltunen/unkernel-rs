@@ -23,6 +23,7 @@ use crate::sandbox::{
 };
 use crate::shm::{ShmHost, ShmSnapshot};
 use crate::snapshot::{MAX_ARCHIVE_BYTES, MAX_QUOTED_BYTES, SnapshotArchive};
+use crate::sound::{NATIVE_AUDIO_RATE, SoundHost, SoundSink, SoundSnapshot, SoundSource};
 use crate::switch::SwitchAttachment;
 use crate::tls_inspect::{MitmCa, VmiTlsContext};
 use crate::virtio::VirtioHost;
@@ -222,6 +223,16 @@ pub struct VmConfig {
     pub vulkan: bool,
     /// Enable the `kwshm` zero-copy shared-memory driver (`/dev/kwshm` + host `/dev/shm` pinning).
     pub shm: bool,
+    /// Enable the `kwsnd` ALSA sound card (`/dev/snd/pcmC0D0p`).
+    pub sound: bool,
+    /// Enable ALSA capture substream (`/dev/snd/pcmC0D0c`; implies `sound`).
+    pub sound_capture: bool,
+    /// Preferred host playback sample rate reported to `kwsnd` at boot (default `48000` Hz).
+    pub sound_rate: u32,
+    /// Optional playback consumer receiving PCM chunks from `kwsnd` (e.g. [`NativeAudioSink`]).
+    pub sound_sink: Option<Arc<dyn SoundSink>>,
+    /// Optional capture producer supplying mono `f32` samples to `kwsnd`.
+    pub sound_source: Option<Arc<dyn SoundSource>>,
 }
 
 impl VmConfig {
@@ -265,6 +276,11 @@ impl Default for VmConfig {
             virtio_gpu: false,
             vulkan: false,
             shm: false,
+            sound: false,
+            sound_capture: false,
+            sound_rate: NATIVE_AUDIO_RATE,
+            sound_sink: None,
+            sound_source: None,
         }
     }
 }
@@ -658,6 +674,8 @@ const MAX_RAM_HEADER_BYTES: usize = 8 << 20;
 struct RamDevices {
     framebuffer: Option<FramebufferSnapshot>,
     shm: Option<ShmSnapshot>,
+    #[serde(default)]
+    sound: Option<SoundSnapshot>,
 }
 
 impl RamDevices {
@@ -667,6 +685,9 @@ impl RamDevices {
         }
         if let Some(shm) = &self.shm {
             shm.validate(memory_bytes)?;
+        }
+        if let Some(sound) = &self.sound {
+            sound.validate()?;
         }
         Ok(())
     }
@@ -1294,6 +1315,7 @@ struct VmState {
     virtio: Mutex<Option<Arc<VirtioHost>>>,
     virtio_gpu: Mutex<Option<(Arc<VirtioGpu>, usize)>>,
     shm: Mutex<Option<Arc<ShmHost>>>,
+    sound: Arc<SoundHost>,
     #[cfg(feature = "vulkan")]
     vulkan: Mutex<Option<Arc<crate::vulkan::VulkanHost>>>,
     console_log: Option<Mutex<VecDeque<u8>>>,
@@ -1650,6 +1672,7 @@ impl VmState {
             if let Some(shm) = self.shm.lock().unwrap().as_ref() {
                 shm.shutdown();
             }
+            self.sound.close_streams();
             #[cfg(feature = "vulkan")]
             if let Some(vk) = self.vulkan.lock().unwrap().as_ref() {
                 vk.shutdown();
@@ -1964,6 +1987,7 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
                 devices: RamDevices {
                     framebuffer: vm.display.framebuffer_snapshot(),
                     shm,
+                    sound: vm.sound.snapshot(),
                 },
                 pages: vm.capture_ram_pages(free_map, free_bits),
             });
@@ -2545,28 +2569,48 @@ fn build_linker(vm: &Arc<VmState>, store: &Store<TaskStore>) -> Result<Linker<Ta
         },
     )?;
 
-    linker.func_wrap("unkernel", "wasm_driver_sound_init", || -> i64 {
-        -ENODEV as i64
-    })?;
+    linker.func_wrap(
+        "unkernel",
+        "wasm_driver_sound_init",
+        |caller: Caller<'_, TaskStore>| -> i64 { caller.data().vm.sound.driver_init() },
+    )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_sound_event",
-        |_: i32, _: i32, _: i32, _: i32| {},
+        |caller: Caller<'_, TaskStore>, event: i32, rate: i32, channels: i32, format: i32| {
+            caller
+                .data()
+                .vm
+                .sound
+                .driver_event(event, rate, channels, format);
+        },
     )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_sound_write",
-        |_: i64, _: i64| -> i64 { 0 },
+        |caller: Caller<'_, TaskStore>, buf: i64, bytes: i64| -> i64 {
+            let vm = &caller.data().vm;
+            vm.sound.driver_write(&vm.memory, buf as u64, bytes)
+        },
     )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_sound_capture_event",
-        |_: i32, _: i32, _: i32, _: i32| {},
+        |caller: Caller<'_, TaskStore>, event: i32, rate: i32, channels: i32, format: i32| {
+            caller
+                .data()
+                .vm
+                .sound
+                .driver_capture_event(event, rate, channels, format);
+        },
     )?;
     linker.func_wrap(
         "unkernel",
         "wasm_driver_sound_read",
-        |_: i64, _: i64| -> i64 { 0 },
+        |caller: Caller<'_, TaskStore>, buf: i64, bytes: i64| -> i64 {
+            let vm = &caller.data().vm;
+            vm.sound.driver_read(&vm.memory, buf as u64, bytes)
+        },
     )?;
 
     // Optional peripheral drivers added in unkernel v0.3.0 (WebSerial, WebUSB,
@@ -3608,6 +3652,16 @@ impl Vm {
         if let Some(fb) = ram_restore.and_then(|snap| snap.devices.framebuffer) {
             display.restore_framebuffer(fb);
         }
+        let sound = SoundHost::new(
+            cfg.sound,
+            cfg.sound_capture,
+            cfg.sound_rate,
+            cfg.sound_sink,
+            cfg.sound_source,
+        );
+        if let Some(snd) = ram_restore.and_then(|snap| snap.devices.sound) {
+            sound.restore(snd);
+        }
         let state = Arc::new(VmState {
             engine: engine.clone(),
             module: artifacts.module,
@@ -3649,6 +3703,7 @@ impl Vm {
             virtio: Mutex::new(None),
             virtio_gpu: Mutex::new(None),
             shm: Mutex::new(None),
+            sound,
             #[cfg(feature = "vulkan")]
             vulkan: Mutex::new(None),
             console_log: display_enabled.then(|| Mutex::new(VecDeque::with_capacity(8192))),
@@ -4178,6 +4233,11 @@ impl Vm {
             .as_ref()
             .expect("shm host initialized")
             .clone()
+    }
+
+    /// Access the `kwsnd` ALSA playback & capture host (`/dev/snd/pcmC0D0p`).
+    pub fn sound(&self) -> Arc<SoundHost> {
+        self.state.sound.clone()
     }
 
     /// Access the `virtio-gpu` (`/dev/dri/card0`) device if enabled in [`VmConfig`].

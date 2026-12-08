@@ -513,6 +513,10 @@ enum Commands {
         #[arg(long)]
         no_virtio_gpu: bool,
 
+        /// Disable kwsnd ALSA host audio playback (/dev/snd/pcmC0D0p)
+        #[arg(long)]
+        no_audio: bool,
+
         /// Disable Tier-3 native ash Vulkan host (auto-enabled when built with `--features vulkan`)
         #[arg(long)]
         no_vulkan: bool,
@@ -658,6 +662,7 @@ fn run() -> Result<i32> {
             height,
             fps,
             no_virtio_gpu,
+            no_audio,
             no_vulkan,
             vulkan,
             no_inspector,
@@ -668,6 +673,7 @@ fn run() -> Result<i32> {
             height,
             fps,
             no_virtio_gpu,
+            no_audio,
             no_vulkan,
             vulkan,
             no_inspector,
@@ -683,6 +689,7 @@ fn cmd_ui(
     height: u32,
     fps: u32,
     no_virtio_gpu: bool,
+    no_audio: bool,
     no_vulkan: bool,
     vulkan: bool,
     no_inspector: bool,
@@ -696,6 +703,7 @@ fn cmd_ui(
             height,
             fps,
             no_virtio_gpu,
+            no_audio,
             no_vulkan,
             vulkan,
             no_inspector,
@@ -718,6 +726,10 @@ fn cmd_ui(
         });
         cfg.input = true;
         cfg.virtio_gpu = !no_virtio_gpu;
+        if !no_audio {
+            cfg.sound = true;
+            cfg.sound_sink = Some(unkernel_rs::NativeAudioSink::new());
+        }
         #[cfg(feature = "vulkan")]
         {
             cfg.vulkan = !no_vulkan;

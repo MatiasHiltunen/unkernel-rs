@@ -2864,3 +2864,74 @@ fn native_vulkan_kwvk_over_guest_vsock_roundtrips_hello() {
     assert!(vk_stats.connections >= 1);
     assert!(vk_stats.messages >= 1);
 }
+
+#[test]
+fn kwsnd_alsa_sound_card_probes_playback_and_capture_end_to_end() {
+    use unkernel_rs::{RecordingSoundSink, SoundSource};
+
+    #[derive(Debug)]
+    struct TestToneSource;
+    impl SoundSource for TestToneSource {
+        fn read_mono_f32(&self, out: &mut [f32], _rate: u32) -> usize {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = if (i & 1) == 0 { 0.5 } else { -0.5 };
+            }
+            out.len()
+        }
+    }
+
+    let sink = RecordingSoundSink::new();
+    let mut cfg = test_vm_config();
+    cfg.sound = true;
+    cfg.sound_capture = true;
+    cfg.sound_rate = 48_000;
+    cfg.sound_sink = Some(sink.clone());
+    cfg.sound_source = Some(Arc::new(TestToneSource));
+
+    let vm = Vm::boot(cfg).expect("boot VM with kwsnd playback + capture");
+    assert!(vm.sound().is_enabled());
+    assert!(vm.sound().capture_enabled());
+    assert!(vm.sound().stats().probed, "kwsnd should be probed at boot");
+
+    let mut probe = ExecOptions::shell(
+        r#"
+        set -e
+        dmesg | grep -iE 'kwsnd|ALSA'
+        test -d /sys/class/sound/card0
+        cat /sys/class/sound/card0/id
+        test -c /dev/snd/pcmC0D0p
+        test -c /dev/snd/pcmC0D0c
+        if [ -c /dev/dsp ]; then
+            echo HAS_OSS_DSP
+            dd if=/dev/zero bs=256 count=2 of=/dev/dsp 2>/dev/null || true
+        fi
+        "#,
+    );
+    probe.user = Some("root".to_string());
+    let res = vm.exec(&probe).expect("probe guest ALSA sound devices");
+    let stdout = res.stdout_lossy();
+    let stderr = res.stderr_lossy();
+    assert_eq!(
+        res.exit_code,
+        Some(0),
+        "ALSA probe failed: stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("48000") || stdout.to_ascii_lowercase().contains("kwsnd"),
+        "expected kwsnd card 0 in dmesg/sysfs, got: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("No soundcards found"),
+        "ALSA should list kwsnd card 0, got: {stdout:?}"
+    );
+
+    if stdout.contains("HAS_OSS_DSP") {
+        let (_, _, events) = sink.snapshot();
+        assert!(
+            vm.sound().stats().opens >= 1 && !events.is_empty(),
+            "writing /dev/dsp should deliver kwsnd lifecycle events to host sink"
+        );
+    }
+
+    vm.terminate();
+}

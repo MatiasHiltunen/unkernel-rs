@@ -19,6 +19,7 @@ use crate::kwtty::ExecOptions;
 use crate::sandbox::peak_rss_mib;
 use crate::vmi::ProcInfo;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wasmtime::{Result, format_err};
@@ -649,6 +650,247 @@ impl GuestCanvas {
     }
 }
 
+/// Maximum UTF-8 clipboard payload synced between host and guest (1 MiB DoS guard).
+const MAX_CLIPBOARD_BYTES: usize = 1 << 20;
+
+const GUEST_CLIPBOARD_PUSH_SH: &str = r#"
+for sock in /run/user/*/wayland-[0-9]*; do
+    [ -S "$sock" ] || continue
+    case "$sock" in *.lock) continue ;; esac
+    export XDG_RUNTIME_DIR="${sock%/*}"
+    export WAYLAND_DISPLAY="${sock##*/}"
+    break
+done
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
+    wl-copy >/dev/null 2>&1
+    exit $?
+fi
+if [ -S /tmp/.X11-unix/X0 ] && command -v xclip >/dev/null 2>&1; then
+    DISPLAY=:0 xclip -selection clipboard -i >/dev/null 2>&1
+    exit $?
+fi
+exit 127
+"#;
+
+const GUEST_CLIPBOARD_PULL_SH: &str = r#"
+for sock in /run/user/*/wayland-[0-9]*; do
+    [ -S "$sock" ] || continue
+    case "$sock" in *.lock) continue ;; esac
+    export XDG_RUNTIME_DIR="${sock%/*}"
+    export WAYLAND_DISPLAY="${sock##*/}"
+    break
+done
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-paste >/dev/null 2>&1; then
+    wl-paste --no-newline --type text/plain 2>/dev/null || wl-paste --no-newline 2>/dev/null
+    exit $?
+fi
+if [ -S /tmp/.X11-unix/X0 ] && command -v xclip >/dev/null 2>&1; then
+    DISPLAY=:0 xclip -selection clipboard -o 2>/dev/null
+    exit $?
+fi
+exit 127
+"#;
+
+struct ClipboardBridge {
+    auto_sync: bool,
+    in_flight: Arc<AtomicBool>,
+    last_synced: Arc<Mutex<Option<String>>>,
+    status: Arc<Mutex<String>>,
+}
+
+impl ClipboardBridge {
+    fn new() -> Self {
+        Self {
+            auto_sync: true,
+            in_flight: Arc::new(AtomicBool::new(false)),
+            last_synced: Arc::new(Mutex::new(None)),
+            status: Arc::new(Mutex::new("Idle (auto-sync on focus)".to_string())),
+        }
+    }
+
+    fn status(&self) -> String {
+        self.status.lock().unwrap().clone()
+    }
+
+    /// Push host OS clipboard text into the guest Wayland/X11 clipboard (or `hvc0` console when
+    /// `console_fallback == true` and no graphical desktop clipboard helper is present).
+    fn sync_host_to_guest(
+        &self,
+        vm: &Arc<Vm>,
+        banner: &Arc<Mutex<String>>,
+        manual: bool,
+        console_fallback: bool,
+    ) {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let vm = vm.clone();
+        let in_flight = self.in_flight.clone();
+        let last_synced = self.last_synced.clone();
+        let status = self.status.clone();
+        let banner = banner.clone();
+        let spawn = std::thread::Builder::new()
+            .name("unkernel-clip-push".into())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetFlag(in_flight);
+
+                let text = match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                    Ok(t) if !t.is_empty() && t.len() <= MAX_CLIPBOARD_BYTES => t,
+                    Ok(t) if t.len() > MAX_CLIPBOARD_BYTES => {
+                        if manual {
+                            *status.lock().unwrap() = "Host clipboard exceeds 1 MiB limit".into();
+                        }
+                        return;
+                    }
+                    Ok(_) => {
+                        if manual {
+                            *status.lock().unwrap() = "Host clipboard is empty".into();
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        if manual {
+                            *status.lock().unwrap() = format!("Host clipboard unavailable: {e}");
+                        }
+                        return;
+                    }
+                };
+
+                if !manual && last_synced.lock().unwrap().as_deref() == Some(text.as_str()) {
+                    return;
+                }
+
+                let mut opts = ExecOptions::shell(GUEST_CLIPBOARD_PUSH_SH);
+                opts.stdin = Some(text.as_bytes().to_vec());
+                opts.timeout_ms = Some(2_000);
+                match vm.exec(&opts) {
+                    Ok(res) if res.exit_code == Some(0) => {
+                        let n = text.len();
+                        *last_synced.lock().unwrap() = Some(text);
+                        *status.lock().unwrap() = format!("Synced {n} B → guest");
+                        if manual {
+                            *banner.lock().unwrap() = format!("Clipboard: pushed {n} B to guest");
+                        }
+                    }
+                    Ok(res) if res.exit_code == Some(127) => {
+                        if manual && console_fallback {
+                            let n = text.len();
+                            vm.push_console_input(text.as_bytes());
+                            *last_synced.lock().unwrap() = Some(text);
+                            *status.lock().unwrap() = format!("Pasted {n} B into console");
+                            *banner.lock().unwrap() = format!("Clipboard: pasted {n} B to console");
+                        } else if manual {
+                            *status.lock().unwrap() =
+                                "Install wl-clipboard (wl-copy) in guest".into();
+                            *banner.lock().unwrap() =
+                                "Clipboard: install wl-clipboard in guest".into();
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        if manual {
+                            *status.lock().unwrap() = "Guest clipboard push failed".into();
+                        }
+                    }
+                }
+            });
+        if spawn.is_err() {
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    /// Pull guest Wayland/X11 clipboard text into the host OS clipboard.
+    fn sync_guest_to_host(&self, vm: &Arc<Vm>, banner: &Arc<Mutex<String>>, manual: bool) {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let vm = vm.clone();
+        let in_flight = self.in_flight.clone();
+        let last_synced = self.last_synced.clone();
+        let status = self.status.clone();
+        let banner = banner.clone();
+        let spawn = std::thread::Builder::new()
+            .name("unkernel-clip-pull".into())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetFlag(in_flight);
+
+                let mut opts = ExecOptions::shell(GUEST_CLIPBOARD_PULL_SH);
+                opts.timeout_ms = Some(2_000);
+                let Ok(res) = vm.exec(&opts) else {
+                    if manual {
+                        *status.lock().unwrap() = "Guest clipboard read failed".into();
+                    }
+                    return;
+                };
+                if res.exit_code == Some(127) {
+                    if manual {
+                        *status.lock().unwrap() = "Install wl-clipboard (wl-paste) in guest".into();
+                        *banner.lock().unwrap() = "Clipboard: install wl-clipboard in guest".into();
+                    }
+                    return;
+                }
+                if res.exit_code != Some(0) || res.stdout.is_empty() {
+                    if manual {
+                        *status.lock().unwrap() = "Guest clipboard is empty".into();
+                    }
+                    return;
+                }
+                if res.stdout.len() > MAX_CLIPBOARD_BYTES {
+                    if manual {
+                        *status.lock().unwrap() = "Guest clipboard exceeds 1 MiB limit".into();
+                    }
+                    return;
+                }
+                let Ok(text) = String::from_utf8(res.stdout) else {
+                    if manual {
+                        *status.lock().unwrap() = "Guest clipboard is non-UTF-8".into();
+                    }
+                    return;
+                };
+                if !manual && last_synced.lock().unwrap().as_deref() == Some(text.as_str()) {
+                    return;
+                }
+                match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.clone())) {
+                    Ok(()) => {
+                        let n = text.len();
+                        *last_synced.lock().unwrap() = Some(text);
+                        *status.lock().unwrap() = format!("Synced {n} B ← guest");
+                        if manual {
+                            *banner.lock().unwrap() = format!("Clipboard: copied {n} B from guest");
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            *status.lock().unwrap() = format!("Host clipboard write failed: {e}");
+                        }
+                    }
+                }
+            });
+        if spawn.is_err() {
+            self.in_flight.store(false, Ordering::Release);
+        }
+    }
+}
+
 struct UiApp {
     vm: Arc<Vm>,
     config: UiConfig,
@@ -673,6 +915,7 @@ struct UiApp {
     status_banner: Arc<Mutex<String>>,
     ram_snapshots: Arc<Mutex<Vec<(String, usize, RamSnapshot)>>>,
     restored_vm: Arc<Mutex<Option<RestoredVm>>>,
+    clipboard: ClipboardBridge,
     #[cfg(feature = "vulkan")]
     vk_demo: Option<(crate::vulkan::VulkanPlasmaDemo, Instant)>,
 }
@@ -697,13 +940,15 @@ impl UiApp {
             last_poll: Instant::now() - Duration::from_secs(1),
             console_cache: String::new(),
             console_job: egui::text::LayoutJob::default(),
-            cmd_input: "ls -la /dev/fb0 /dev/dri /dev/input /dev/kwshm; uname -a".to_string(),
+            cmd_input: "ls -la /dev/fb0 /dev/dri /dev/input /dev/kwshm /dev/snd; uname -a"
+                .to_string(),
             console_input: String::new(),
             cmd_output: Arc::new(Mutex::new(String::new())),
             cmd_running: Arc::new(Mutex::new(false)),
             status_banner: Arc::new(Mutex::new(String::new())),
             ram_snapshots: Arc::new(Mutex::new(Vec::new())),
             restored_vm: Arc::new(Mutex::new(None)),
+            clipboard: ClipboardBridge::new(),
             #[cfg(feature = "vulkan")]
             vk_demo: None,
         }
@@ -976,6 +1221,10 @@ exec 3>&-
         let mut action_snapshot = false;
         let mut action_restore_snap: Option<usize> = None;
         let mut action_resize: Option<(u32, u32)> = None;
+        let mut action_clip_push = false;
+        let mut action_clip_pull = false;
+        let clip_status = self.clipboard.status();
+        let clip_auto_sync = &mut self.clipboard.auto_sync;
         // A window drag can generate dozens of sizes. Negotiate the settled drawable area once.
         let fit_window = self
             .window_resize_at
@@ -1023,6 +1272,15 @@ exec 3>&-
                         };
                         if ui.selectable_label(vk_demo_active, label).clicked() {
                             action_toggle_vk_demo = true;
+                        }
+                    }
+
+                    let snd = vm.sound();
+                    if snd.is_enabled() {
+                        let muted = snd.is_muted();
+                        let label = if muted { "Audio: Muted" } else { "Audio: ON" };
+                        if ui.selectable_label(!muted, label).clicked() {
+                            snd.set_muted(!muted);
                         }
                     }
 
@@ -1159,7 +1417,71 @@ exec 3>&-
                                         shm_stats.bytes_written / 1024
                                     ));
                                     ui.end_row();
+
+                                    let snd = vm.sound();
+                                    if snd.is_enabled() {
+                                        let st = snd.state();
+                                        let ss = snd.stats();
+                                        let mode_str = match (st.playing, st.open, st.format) {
+                                            (true, _, Some(f)) => format!(
+                                                "PLAYING {}Hz {}ch {}",
+                                                f.rate,
+                                                f.channels,
+                                                f.format_label()
+                                            ),
+                                            (false, true, Some(f)) => format!(
+                                                "OPEN {}Hz {}ch {}",
+                                                f.rate,
+                                                f.channels,
+                                                f.format_label()
+                                            ),
+                                            (false, true, None) => "OPEN".to_string(),
+                                            _ if ss.probed => {
+                                                format!("IDLE (frames={})", ss.frames)
+                                            }
+                                            _ => "pending".to_string(),
+                                        };
+                                        ui.label("Audio (kwsnd)");
+                                        ui.label(mode_str);
+                                        ui.end_row();
+                                    }
                                 });
+
+                            let snd = vm.sound();
+                            if snd.is_enabled() {
+                                ui.horizontal(|ui| {
+                                    let mut muted = snd.is_muted();
+                                    if ui.checkbox(&mut muted, "Mute").changed() {
+                                        snd.set_muted(muted);
+                                    }
+                                    let mut vol_pct = (snd.volume() * 100.0).round() as u32;
+                                    if ui
+                                        .add(egui::Slider::new(&mut vol_pct, 0..=100).suffix("%"))
+                                        .changed()
+                                    {
+                                        snd.set_volume(vol_pct as f32 / 100.0);
+                                    }
+                                });
+                                let peak = snd.peak_level();
+                                ui.add(
+                                    egui::ProgressBar::new(peak)
+                                        .desired_height(6.0)
+                                        .animate(false),
+                                );
+                            }
+
+                            ui.separator();
+                            ui.heading("Clipboard (Host ↔ Guest)");
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Paste → Guest").clicked() {
+                                    action_clip_push = true;
+                                }
+                                if ui.button("Copy ← Guest").clicked() {
+                                    action_clip_pull = true;
+                                }
+                                ui.checkbox(clip_auto_sync, "Auto-sync");
+                            });
+                            ui.weak(&clip_status);
 
                             #[cfg(feature = "vulkan")]
                             if let Some(vk) = vm.vulkan() {
@@ -1432,6 +1754,18 @@ exec 3>&-
         if let Some(idx) = action_restore_snap {
             self.spawn_restore_snapshot(idx);
         }
+        if action_clip_push {
+            self.clipboard.sync_host_to_guest(
+                &self.vm,
+                &self.status_banner,
+                true,
+                self.last_meta.is_none(),
+            );
+        }
+        if action_clip_pull {
+            self.clipboard
+                .sync_guest_to_host(&self.vm, &self.status_banner, true);
+        }
         if fit_window || action_resize.is_some() {
             self.window_resize_at = None;
         }
@@ -1498,9 +1832,19 @@ impl ApplicationHandler for UiApp {
                 self.vm.input().release_all();
                 event_loop.exit();
             }
+            WindowEvent::Focused(true) => {
+                if self.clipboard.auto_sync && self.last_meta.is_some() {
+                    self.clipboard
+                        .sync_host_to_guest(&self.vm, &self.status_banner, false, false);
+                }
+            }
             WindowEvent::Focused(false) => {
                 self.vm.input().release_all();
                 self.last_cursor = None;
+                if self.clipboard.auto_sync && self.last_meta.is_some() {
+                    self.clipboard
+                        .sync_guest_to_host(&self.vm, &self.status_banner, false);
+                }
             }
             WindowEvent::CursorLeft { .. } => self.last_cursor = None,
             WindowEvent::Resized(new_size) => {

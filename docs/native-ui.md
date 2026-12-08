@@ -18,7 +18,9 @@ Click **FB0 Test Pattern** to display a color gradient for eight seconds. This w
 | `--width`, `--height`, `--fps` | Set the initial guest resolution and target refresh rate. The defaults are 1024 × 768 and 60 FPS. |
 | Window border or resolution menu | Drag the host window to request a guest mode matching the display area once the drag settles, or choose a preset from the toolbar. |
 | Keyboard, pointer and wheel | Send input to guest applications. Click a folder to select it and double-click to open it in Thunar. |
-| **F12** | Toggle the inspector to see display and input activity, list guest processes or run a guest command. Use `--no-inspector` to start with it closed. |
+| **F12** | Toggle the inspector to see display, audio, clipboard and input activity, list guest processes or run a guest command. Use `--no-inspector` to start with it closed. |
+| **Audio: ON / Muted** and Inspector volume | Control live `kwsnd` ALSA playback (`/dev/snd/pcmC0D0p`) routed to host speakers. Pass `--no-audio` to disable sound. |
+| **Clipboard (Host ↔ Guest)** | Syncs UTF-8 text automatically on window focus/unfocus (or via the Inspector buttons) when `wl-clipboard` (`wl-copy`/`wl-paste`) is installed in the guest. |
 | **Pause** and **RAM Snapshot** | Pause or resume the VM, or capture a checkpoint and restore it from the inspector. |
 
 Use `--no-virtio-gpu` to test framebuffer-only applications. Leave virtio-gpu enabled for Sway. Building with `--features full-gpu` also supports guest Vulkan presentation and adds the **Vulkan SPIR-V Demo** shown in the screenshots. The Debian walkthrough works with `ui` alone. Run `unkernel-rs ui --help` for the other VM options.
@@ -35,7 +37,7 @@ Run these commands **inside the Debian shell**. The Sway configuration opens Thu
 
 ```sh
 apt-get update
-apt-get install -y --no-install-recommends sway swaybg foot thunar seatd udev dbus-daemon fonts-dejavu-core adwaita-icon-theme
+apt-get install -y --no-install-recommends sway swaybg foot thunar wl-clipboard seatd udev dbus-daemon fonts-dejavu-core adwaita-icon-theme
 
 cat > /etc/sway/unkernel.conf <<'EOF'
 include /etc/sway/config
