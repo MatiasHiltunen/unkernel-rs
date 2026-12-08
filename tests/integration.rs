@@ -2821,6 +2821,8 @@ fn display_fb0_virtio_gpu_and_input_work_end_to_end() {
 #[cfg(feature = "vulkan")]
 #[test]
 fn native_vulkan_kwvk_over_guest_vsock_roundtrips_hello() {
+    use unkernel_rs::vulkan::{read_kwvk_frame, write_kwvk_frame};
+
     if unkernel_rs::VulkanDevice::new().is_err() {
         return;
     }
@@ -2835,34 +2837,132 @@ fn native_vulkan_kwvk_over_guest_vsock_roundtrips_hello() {
     let vm = Vm::boot(cfg).expect("boot VM with native ash Vulkan kwvk host");
     assert!(vm.vulkan().is_some());
 
-    // Build a valid kwvk hello frame: total=28, jsonLen=26, 2 zero pad bytes.
-    let hello_json = r#"{"op":"hello","r":1,"version":1}"#;
-    let json_len = hello_json.len() as u32;
-    let padded = (json_len + 3) & !3;
-    let mut frame = Vec::with_capacity(8 + padded as usize);
-    frame.extend_from_slice(&padded.to_le_bytes());
-    frame.extend_from_slice(&json_len.to_le_bytes());
-    frame.extend_from_slice(hello_json.as_bytes());
-    frame.resize(8 + padded as usize, 0);
-
-    // Send the kwvk frame FROM INSIDE GUEST LINUX over AF_VSOCK port 1018 and read back the reply!
-    let mut cmd = ExecOptions::shell(
-        "timeout 3 kwbox vsock connect 1018 | head -c 4096 | tr -cd '\\11\\12\\15\\40-\\176'",
+    // 1. Verify upstream guest kwvk ICD files are pre-installed in the rootfs.
+    let icd_check = vm
+        .exec(&ExecOptions::shell(
+            "test -x /usr/lib/kw/libvulkan_kw.so && grep -q libvulkan_kw.so /usr/share/vulkan/icd.d/kw_icd.json",
+        ))
+        .expect("check guest kwvk ICD");
+    assert_eq!(
+        icd_check.exit_code,
+        Some(0),
+        "guest kwvk ICD missing: stderr={}",
+        icd_check.stderr_lossy()
     );
-    cmd.stdin = Some(frame);
-    cmd.timeout_ms = Some(10_000);
-    let res = vm.exec(&cmd).expect("guest kwvk vsock hello");
-    let out = res.stdout_lossy();
+
+    // 2. Build a full kwvk session stream: hello -> image -> view -> renderPass(PRESENT_SRC_KHR)
+    //    -> framebuffer -> queueSubmit(union clear) -> present(readback=1) -> destroy.
+    let mut wire = Vec::new();
+    for msg in [
+        serde_json::json!({"op": "hello", "r": 1, "version": 1, "subgroupSize": 0}),
+        serde_json::json!({
+            "op": "vkCreateImage",
+            "id": 1,
+            "imageType": 1,
+            "format": 44, // VK_FORMAT_B8G8R8A8_UNORM
+            "extent": {"width": 2, "height": 2, "depth": 1},
+            "mipLevels": 1,
+            "arrayLayers": 1,
+            "samples": 1,
+            "usage": 16 | 1 | 2
+        }),
+        serde_json::json!({
+            "op": "vkCreateImageView",
+            "id": 2,
+            "image": 1,
+            "viewType": 1,
+            "format": 44,
+            "subresourceRange": {"aspectMask": 1, "baseMipLevel": 0, "levelCount": 1, "baseArrayLayer": 0, "layerCount": 1}
+        }),
+        serde_json::json!({
+            "op": "vkCreateRenderPass",
+            "id": 3,
+            "attachments": [{
+                "format": 44,
+                "samples": 1,
+                "loadOp": 1,
+                "storeOp": 0,
+                "initialLayout": 0,
+                "finalLayout": 1000001002 // VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+            }],
+            "subpasses": [{
+                "pipelineBindPoint": 0,
+                "colorAttachments": [{"attachment": 0, "layout": 2}]
+            }]
+        }),
+        serde_json::json!({
+            "op": "vkCreateFramebuffer",
+            "id": 4,
+            "renderPass": 3,
+            "attachments": [2],
+            "width": 2,
+            "height": 2,
+            "layers": 1
+        }),
+        serde_json::json!({
+            "op": "vkQueueSubmit",
+            "r": 2,
+            "cmds": [
+                {
+                    "c": "vkCmdBeginRenderPass",
+                    "renderPass": 3,
+                    "framebuffer": 4,
+                    "renderArea": {"offset": {"x": 0, "y": 0}, "extent": {"width": 2, "height": 2}},
+                    "clearValues": [{
+                        "color": {"float32": [0.0, 0.5, 1.0, 1.0], "int32": [0, 0, 0, 0], "uint32": [0, 0, 0, 0]},
+                        "depthStencil": {"depth": 0.0, "stencil": 0}
+                    }]
+                },
+                {"c": "vkCmdEndRenderPass"}
+            ]
+        }),
+        serde_json::json!({"op": "present", "r": 3, "image": 1, "readback": 1}),
+        serde_json::json!({"op": "destroy", "ids": [4, 3, 2, 1]}),
+    ] {
+        write_kwvk_frame(&mut wire, &msg, &[]).expect("encode kwvk request");
+    }
+
+    // Stream the kwvk session FROM INSIDE GUEST LINUX over AF_VSOCK port 1018 and decode every reply!
+    let mut cmd = ExecOptions::shell("timeout 5 kwbox vsock connect 1018");
+    cmd.stdin = Some(wire);
+    cmd.timeout_ms = Some(15_000);
+    let res = vm.exec(&cmd).expect("guest kwvk vsock roundtrip");
     let vk_stats = vm.vulkan().unwrap().stats();
     vm.terminate();
 
+    let mut cursor = std::io::Cursor::new(&res.stdout);
+    let mut scratch = Vec::new();
+    let (hello, _) = read_kwvk_frame(&mut cursor, &mut scratch)
+        .expect("expected kwvk hello reply over guest AF_VSOCK:1018");
+    assert_eq!(hello["r"], 1);
     assert!(
-        out.contains("native ash Vulkan") && out.contains("\"subgroupSize\""),
-        "expected native ash Vulkan hello reply over guest AF_VSOCK:1018, got: {out:?} (stderr={:?})",
-        res.stderr_lossy()
+        hello["adapter"]["description"]
+            .as_str()
+            .is_some_and(|s| s.contains("native ash Vulkan")),
+        "unexpected hello adapter: {hello}"
     );
+    assert!(hello.get("subgroupSize").is_some());
+
+    let (submit, _) = read_kwvk_frame(&mut cursor, &mut scratch)
+        .expect("expected kwvk submit reply over guest AF_VSOCK:1018");
+    assert_eq!(submit["r"], 2);
+    assert!(submit.get("err").is_none(), "submit failed: {submit}");
+
+    let (present, pixels) = read_kwvk_frame(&mut cursor, &mut scratch)
+        .expect("expected kwvk present reply over guest AF_VSOCK:1018");
+    assert_eq!(present["r"], 3);
+    assert!(present.get("err").is_none(), "present failed: {present}");
+    assert_eq!(present["width"], 2);
+    assert_eq!(present["height"], 2);
+    assert_eq!(pixels.len(), 2 * 2 * 4);
+    // B8G8R8A8_UNORM cleared to RGB(0.0, 0.5, 1.0, 1.0) -> BGRA = [255, ~128, 0, 255]
+    assert_eq!(pixels[0], 255);
+    assert!((pixels[1] as i32 - 128).abs() <= 1);
+    assert_eq!(pixels[2], 0);
+    assert_eq!(pixels[3], 255);
     assert!(vk_stats.connections >= 1);
-    assert!(vk_stats.messages >= 1);
+    assert!(vk_stats.submits >= 1);
+    assert!(vk_stats.presents >= 1);
 }
 
 #[test]

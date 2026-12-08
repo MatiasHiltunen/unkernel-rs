@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use wasmtime::{Result, bail, format_err};
 
 /// Default `AF_VSOCK` host port for `kwvk` (`libvulkan_kw.so`).
@@ -126,14 +126,49 @@ struct QueueExec {
 
 unsafe impl Send for QueueExec {}
 
+struct VulkanDeviceCaps {
+    dev_api: u32,
+    separate_depth_stencil_layouts: bool,
+    synchronization2: bool,
+    host_query_reset: bool,
+    shader_float16: bool,
+    texture_compression_bc: bool,
+    texture_compression_etc2: bool,
+    texture_compression_astc: bool,
+    dual_src_blend: bool,
+    clip_distances: bool,
+    wide_lines: bool,
+    timestamp_query: bool,
+    float32_filterable: bool,
+    depth32float_stencil8: bool,
+    subgroups: bool,
+}
+
+/// Keep the system Vulkan loader (`vulkan-1.dll` / `libvulkan.so.1`) mapped for the process
+/// lifetime so concurrent `VulkanDevice` drops never unload/reload the ICD underneath another thread.
+static VK_ENTRY: OnceLock<std::result::Result<ash::Entry, String>> = OnceLock::new();
+/// Serialize `vkCreateInstance` / `vkCreateDevice` / `vkDestroyDevice` / `vkDestroyInstance`
+/// across threads (some Windows Vulkan ICDs corrupt heap state on concurrent instance lifecycle).
+static VK_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
+fn load_vulkan_entry() -> Result<&'static ash::Entry> {
+    match VK_ENTRY.get_or_init(|| unsafe { ash::Entry::load() }.map_err(|e| e.to_string())) {
+        Ok(entry) => Ok(entry),
+        Err(msg) => bail!("failed to load native Vulkan library: {msg}"),
+    }
+}
+
 /// Shared native `ash` Vulkan device backing one or more guest `kwvk` connections.
 pub struct VulkanDevice {
-    _entry: ash::Entry,
     instance: ash::Instance,
     physical: vk::PhysicalDevice,
     device: ash::Device,
+    dyn_rendering_khr: Option<ash::khr::dynamic_rendering::Device>,
+    ext_dyn_state: Option<ash::ext::extended_dynamic_state::Device>,
+    ext_dyn_state2: Option<ash::ext::extended_dynamic_state2::Device>,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     props: vk::PhysicalDeviceProperties,
+    caps: VulkanDeviceCaps,
     info: VulkanAdapterInfo,
     exec: Mutex<QueueExec>,
 }
@@ -142,8 +177,8 @@ impl VulkanDevice {
     /// Load the system Vulkan loader (`vulkan-1.dll` / `libvulkan.so.1` / MoltenVK) and
     /// initialize the best available hardware GPU.
     pub fn new() -> Result<Arc<Self>> {
-        let entry = unsafe { ash::Entry::load() }
-            .map_err(|e| format_err!("failed to load native Vulkan library: {e}"))?;
+        let _lifecycle = VK_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = load_vulkan_entry()?;
 
         let loader_api = unsafe { entry.try_enumerate_instance_version() }
             .ok()
@@ -169,11 +204,17 @@ impl VulkanDevice {
         }
 
         // Rank GPUs: Discrete > Integrated > Virtual > CPU, requiring graphics + compute + transfer.
-        let mut best: Option<(i32, vk::PhysicalDevice, u32, vk::PhysicalDeviceProperties)> = None;
+        let mut best: Option<(
+            i32,
+            vk::PhysicalDevice,
+            u32,
+            u32,
+            vk::PhysicalDeviceProperties,
+        )> = None;
         for phys in physicals {
             let props = unsafe { instance.get_physical_device_properties(phys) };
             let qfamilies = unsafe { instance.get_physical_device_queue_family_properties(phys) };
-            let Some((qf_idx, _)) = qfamilies.iter().enumerate().find(|(_, q)| {
+            let Some((qf_idx, qf_props)) = qfamilies.iter().enumerate().find(|(_, q)| {
                 q.queue_count > 0
                     && q.queue_flags
                         .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
@@ -195,11 +236,17 @@ impl VulkanDevice {
                 score -= 10;
             }
             if best.as_ref().is_none_or(|b| score > b.0) {
-                best = Some((score, phys, qf_idx as u32, props));
+                best = Some((
+                    score,
+                    phys,
+                    qf_idx as u32,
+                    qf_props.timestamp_valid_bits,
+                    props,
+                ));
             }
         }
 
-        let Some((_, physical, queue_family, props)) = best else {
+        let Some((_, physical, queue_family, timestamp_valid_bits, props)) = best else {
             unsafe { instance.destroy_instance(None) };
             bail!("no Vulkan physical device with graphics+compute queue found");
         };
@@ -214,6 +261,8 @@ impl VulkanDevice {
         };
         let external_memory_host = has_ext(ash::ext::external_memory_host::NAME);
         let has_dyn_ext = has_ext(ash::khr::dynamic_rendering::NAME);
+        let has_eds_ext = has_ext(ash::ext::extended_dynamic_state::NAME);
+        let has_eds2_ext = has_ext(ash::ext::extended_dynamic_state2::NAME);
 
         let dev_api = props.api_version.min(target_api);
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
@@ -231,43 +280,149 @@ impl VulkanDevice {
         };
 
         let avail_features = unsafe { instance.get_physical_device_features(physical) };
+        let mut avail_11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut avail_12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut avail_13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut avail_dyn = vk::PhysicalDeviceDynamicRenderingFeatures::default();
+        let mut avail_eds = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default();
+        let mut avail_eds2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+        if dev_api >= vk::API_VERSION_1_1 {
+            let mut feat2 = vk::PhysicalDeviceFeatures2::default();
+            if dev_api >= vk::API_VERSION_1_2 {
+                feat2 = feat2.push_next(&mut avail_11).push_next(&mut avail_12);
+            }
+            if dev_api >= vk::API_VERSION_1_3 {
+                feat2 = feat2.push_next(&mut avail_13);
+            } else {
+                if has_dyn_ext {
+                    feat2 = feat2.push_next(&mut avail_dyn);
+                }
+                if has_eds_ext {
+                    feat2 = feat2.push_next(&mut avail_eds);
+                }
+                if has_eds2_ext {
+                    feat2 = feat2.push_next(&mut avail_eds2);
+                }
+            }
+            unsafe { instance.get_physical_device_features2(physical, &mut feat2) };
+        }
+
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .independent_blend(avail_features.independent_blend != 0)
-            .fill_mode_non_solid(avail_features.fill_mode_non_solid != 0)
-            .wide_lines(avail_features.wide_lines != 0)
-            .sampler_anisotropy(avail_features.sampler_anisotropy != 0)
+            .geometry_shader(avail_features.geometry_shader != 0)
+            .tessellation_shader(avail_features.tessellation_shader != 0)
+            .sample_rate_shading(avail_features.sample_rate_shading != 0)
+            .dual_src_blend(avail_features.dual_src_blend != 0)
+            .logic_op(avail_features.logic_op != 0)
+            .multi_draw_indirect(avail_features.multi_draw_indirect != 0)
+            .draw_indirect_first_instance(avail_features.draw_indirect_first_instance != 0)
             .depth_clamp(avail_features.depth_clamp != 0)
             .depth_bias_clamp(avail_features.depth_bias_clamp != 0)
-            .dual_src_blend(avail_features.dual_src_blend != 0)
-            .fragment_stores_and_atomics(avail_features.fragment_stores_and_atomics != 0)
+            .fill_mode_non_solid(avail_features.fill_mode_non_solid != 0)
+            .depth_bounds(avail_features.depth_bounds != 0)
+            .wide_lines(avail_features.wide_lines != 0)
+            .alpha_to_one(avail_features.alpha_to_one != 0)
+            .sampler_anisotropy(avail_features.sampler_anisotropy != 0)
+            .texture_compression_etc2(avail_features.texture_compression_etc2 != 0)
+            .texture_compression_astc_ldr(avail_features.texture_compression_astc_ldr != 0)
+            .texture_compression_bc(avail_features.texture_compression_bc != 0)
+            .occlusion_query_precise(avail_features.occlusion_query_precise != 0)
+            .pipeline_statistics_query(avail_features.pipeline_statistics_query != 0)
             .vertex_pipeline_stores_and_atomics(
                 avail_features.vertex_pipeline_stores_and_atomics != 0,
             )
-            .shader_clip_distance(avail_features.shader_clip_distance != 0)
-            .shader_cull_distance(avail_features.shader_cull_distance != 0)
-            .multi_draw_indirect(avail_features.multi_draw_indirect != 0)
-            .shader_sampled_image_array_dynamic_indexing(
-                avail_features.shader_sampled_image_array_dynamic_indexing != 0,
+            .fragment_stores_and_atomics(avail_features.fragment_stores_and_atomics != 0)
+            .shader_image_gather_extended(avail_features.shader_image_gather_extended != 0)
+            .shader_storage_image_extended_formats(
+                avail_features.shader_storage_image_extended_formats != 0,
+            )
+            .shader_storage_image_multisample(avail_features.shader_storage_image_multisample != 0)
+            .shader_storage_image_read_without_format(
+                avail_features.shader_storage_image_read_without_format != 0,
+            )
+            .shader_storage_image_write_without_format(
+                avail_features.shader_storage_image_write_without_format != 0,
             )
             .shader_uniform_buffer_array_dynamic_indexing(
                 avail_features.shader_uniform_buffer_array_dynamic_indexing != 0,
             )
+            .shader_sampled_image_array_dynamic_indexing(
+                avail_features.shader_sampled_image_array_dynamic_indexing != 0,
+            )
             .shader_storage_buffer_array_dynamic_indexing(
                 avail_features.shader_storage_buffer_array_dynamic_indexing != 0,
-            );
+            )
+            .shader_storage_image_array_dynamic_indexing(
+                avail_features.shader_storage_image_array_dynamic_indexing != 0,
+            )
+            .shader_clip_distance(avail_features.shader_clip_distance != 0)
+            .shader_cull_distance(avail_features.shader_cull_distance != 0)
+            .shader_float64(avail_features.shader_float64 != 0)
+            .shader_int64(avail_features.shader_int64 != 0)
+            .shader_int16(avail_features.shader_int16 != 0)
+            .image_cube_array(avail_features.image_cube_array != 0)
+            .full_draw_index_uint32(avail_features.full_draw_index_uint32 != 0)
+            .inherited_queries(avail_features.inherited_queries != 0);
+
+        let mut enabled_11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(avail_11.storage_buffer16_bit_access != 0)
+            .uniform_and_storage_buffer16_bit_access(
+                avail_11.uniform_and_storage_buffer16_bit_access != 0,
+            )
+            .multiview(avail_11.multiview != 0)
+            .variable_pointers_storage_buffer(avail_11.variable_pointers_storage_buffer != 0)
+            .variable_pointers(avail_11.variable_pointers != 0)
+            .shader_draw_parameters(avail_11.shader_draw_parameters != 0);
+
+        let mut enabled_12 = vk::PhysicalDeviceVulkan12Features::default()
+            .sampler_mirror_clamp_to_edge(avail_12.sampler_mirror_clamp_to_edge != 0)
+            .storage_buffer8_bit_access(avail_12.storage_buffer8_bit_access != 0)
+            .uniform_and_storage_buffer8_bit_access(
+                avail_12.uniform_and_storage_buffer8_bit_access != 0,
+            )
+            .shader_float16(avail_12.shader_float16 != 0)
+            .shader_int8(avail_12.shader_int8 != 0)
+            .sampler_filter_minmax(avail_12.sampler_filter_minmax != 0)
+            .scalar_block_layout(avail_12.scalar_block_layout != 0)
+            .imageless_framebuffer(avail_12.imageless_framebuffer != 0)
+            .uniform_buffer_standard_layout(avail_12.uniform_buffer_standard_layout != 0)
+            .shader_subgroup_extended_types(avail_12.shader_subgroup_extended_types != 0)
+            .separate_depth_stencil_layouts(avail_12.separate_depth_stencil_layouts != 0)
+            .host_query_reset(avail_12.host_query_reset != 0)
+            .timeline_semaphore(avail_12.timeline_semaphore != 0)
+            .subgroup_broadcast_dynamic_id(avail_12.subgroup_broadcast_dynamic_id != 0);
+
+        let mut enabled_13 = vk::PhysicalDeviceVulkan13Features::default()
+            .shader_demote_to_helper_invocation(avail_13.shader_demote_to_helper_invocation != 0)
+            .synchronization2(avail_13.synchronization2 != 0)
+            .dynamic_rendering(avail_13.dynamic_rendering != 0)
+            .maintenance4(avail_13.maintenance4 != 0);
 
         let mut ext_ptrs: Vec<*const std::ffi::c_char> = Vec::new();
-        let dynamic_rendering = if dev_api >= vk::API_VERSION_1_3 {
-            true
-        } else if has_dyn_ext {
+        let use_dyn_khr =
+            dev_api < vk::API_VERSION_1_3 && has_dyn_ext && avail_dyn.dynamic_rendering != 0;
+        let use_eds_ext =
+            dev_api < vk::API_VERSION_1_3 && has_eds_ext && avail_eds.extended_dynamic_state != 0;
+        let use_eds2_ext = dev_api < vk::API_VERSION_1_3
+            && has_eds2_ext
+            && avail_eds2.extended_dynamic_state2 != 0;
+        if use_dyn_khr {
             ext_ptrs.push(ash::khr::dynamic_rendering::NAME.as_ptr());
-            true
-        } else {
-            false
-        };
+        }
+        if use_eds_ext {
+            ext_ptrs.push(ash::ext::extended_dynamic_state::NAME.as_ptr());
+        }
+        if use_eds2_ext {
+            ext_ptrs.push(ash::ext::extended_dynamic_state2::NAME.as_ptr());
+        }
 
         let mut dyn_feat =
             vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true);
+        let mut eds_feat = vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT::default()
+            .extended_dynamic_state(true);
+        let mut eds2_feat = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default()
+            .extended_dynamic_state2(true);
+
         let priorities = [1.0f32];
         let q_ci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
@@ -276,12 +431,63 @@ impl VulkanDevice {
             .queue_create_infos(&q_ci)
             .enabled_extension_names(&ext_ptrs)
             .enabled_features(&enabled_features);
-        if dynamic_rendering {
-            dev_ci = dev_ci.push_next(&mut dyn_feat);
+        if dev_api >= vk::API_VERSION_1_2 {
+            dev_ci = dev_ci.push_next(&mut enabled_11).push_next(&mut enabled_12);
+        }
+        if dev_api >= vk::API_VERSION_1_3 {
+            dev_ci = dev_ci.push_next(&mut enabled_13);
+        } else {
+            if use_dyn_khr {
+                dev_ci = dev_ci.push_next(&mut dyn_feat);
+            }
+            if use_eds_ext {
+                dev_ci = dev_ci.push_next(&mut eds_feat);
+            }
+            if use_eds2_ext {
+                dev_ci = dev_ci.push_next(&mut eds2_feat);
+            }
         }
 
         let device = unsafe { instance.create_device(physical, &dev_ci, None) }
             .map_err(|e| format_err!("vkCreateDevice failed: {e}"))?;
+        let dyn_rendering_khr =
+            use_dyn_khr.then(|| ash::khr::dynamic_rendering::Device::new(&instance, &device));
+        let ext_dyn_state =
+            use_eds_ext.then(|| ash::ext::extended_dynamic_state::Device::new(&instance, &device));
+        let ext_dyn_state2 = use_eds2_ext
+            .then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
+
+        let dynamic_rendering =
+            (dev_api >= vk::API_VERSION_1_3 && avail_13.dynamic_rendering != 0) || use_dyn_khr;
+        let r32f_fp = unsafe {
+            instance.get_physical_device_format_properties(physical, vk::Format::R32_SFLOAT)
+        };
+        let d32s8_fp = unsafe {
+            instance.get_physical_device_format_properties(physical, vk::Format::D32_SFLOAT_S8_UINT)
+        };
+        let caps = VulkanDeviceCaps {
+            dev_api,
+            separate_depth_stencil_layouts: dev_api >= vk::API_VERSION_1_2
+                && avail_12.separate_depth_stencil_layouts != 0,
+            synchronization2: dev_api >= vk::API_VERSION_1_3 && avail_13.synchronization2 != 0,
+            host_query_reset: dev_api >= vk::API_VERSION_1_2 && avail_12.host_query_reset != 0,
+            shader_float16: dev_api >= vk::API_VERSION_1_2 && avail_12.shader_float16 != 0,
+            texture_compression_bc: avail_features.texture_compression_bc != 0,
+            texture_compression_etc2: avail_features.texture_compression_etc2 != 0,
+            texture_compression_astc: avail_features.texture_compression_astc_ldr != 0,
+            dual_src_blend: avail_features.dual_src_blend != 0,
+            clip_distances: avail_features.shader_clip_distance != 0,
+            wide_lines: avail_features.wide_lines != 0,
+            timestamp_query: timestamp_valid_bits > 0 && props.limits.timestamp_period > 0.0,
+            float32_filterable: r32f_fp
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR),
+            depth32float_stencil8: d32s8_fp
+                .optimal_tiling_features
+                .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT),
+            subgroups: dev_api >= vk::API_VERSION_1_1
+                && !subgroup_props.supported_stages.is_empty(),
+        };
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
 
@@ -326,12 +532,15 @@ impl VulkanDevice {
         };
 
         Ok(Arc::new(Self {
-            _entry: entry,
             instance,
             physical,
             device,
+            dyn_rendering_khr,
+            ext_dyn_state,
+            ext_dyn_state2,
             mem_props,
             props,
+            caps,
             info,
             exec: Mutex::new(QueueExec {
                 queue,
@@ -348,6 +557,174 @@ impl VulkanDevice {
 
     pub fn info(&self) -> &VulkanAdapterInfo {
         &self.info
+    }
+
+    unsafe fn cmd_begin_rendering(&self, cmd: vk::CommandBuffer, ri: &vk::RenderingInfo<'_>) {
+        if let Some(ref ext) = self.dyn_rendering_khr {
+            unsafe { ext.cmd_begin_rendering(cmd, ri) };
+        } else {
+            unsafe { self.device.cmd_begin_rendering(cmd, ri) };
+        }
+    }
+
+    unsafe fn cmd_end_rendering(&self, cmd: vk::CommandBuffer) {
+        if let Some(ref ext) = self.dyn_rendering_khr {
+            unsafe { ext.cmd_end_rendering(cmd) };
+        } else {
+            unsafe { self.device.cmd_end_rendering(cmd) };
+        }
+    }
+
+    unsafe fn cmd_set_cull_mode(&self, cmd: vk::CommandBuffer, mode: vk::CullModeFlags) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_cull_mode(cmd, mode) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_cull_mode(cmd, mode) };
+        }
+    }
+
+    unsafe fn cmd_set_front_face(&self, cmd: vk::CommandBuffer, face: vk::FrontFace) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_front_face(cmd, face) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_front_face(cmd, face) };
+        }
+    }
+
+    unsafe fn cmd_set_primitive_topology(
+        &self,
+        cmd: vk::CommandBuffer,
+        topology: vk::PrimitiveTopology,
+    ) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_primitive_topology(cmd, topology) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_primitive_topology(cmd, topology) };
+        }
+    }
+
+    unsafe fn cmd_set_viewport_with_count(&self, cmd: vk::CommandBuffer, vps: &[vk::Viewport]) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_viewport_with_count(cmd, vps) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_viewport_with_count(cmd, vps) };
+        } else {
+            unsafe { self.device.cmd_set_viewport(cmd, 0, vps) };
+        }
+    }
+
+    unsafe fn cmd_set_scissor_with_count(&self, cmd: vk::CommandBuffer, scs: &[vk::Rect2D]) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_scissor_with_count(cmd, scs) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_scissor_with_count(cmd, scs) };
+        } else {
+            unsafe { self.device.cmd_set_scissor(cmd, 0, scs) };
+        }
+    }
+
+    unsafe fn cmd_bind_vertex_buffers2(
+        &self,
+        cmd: vk::CommandBuffer,
+        first: u32,
+        bufs: &[vk::Buffer],
+        offs: &[vk::DeviceSize],
+        sizes: Option<&[vk::DeviceSize]>,
+        strides: Option<&[vk::DeviceSize]>,
+    ) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_bind_vertex_buffers2(cmd, first, bufs, offs, sizes, strides) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe {
+                self.device
+                    .cmd_bind_vertex_buffers2(cmd, first, bufs, offs, sizes, strides)
+            };
+        } else {
+            unsafe { self.device.cmd_bind_vertex_buffers(cmd, first, bufs, offs) };
+        }
+    }
+
+    unsafe fn cmd_set_depth_test_enable(&self, cmd: vk::CommandBuffer, enable: bool) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_depth_test_enable(cmd, enable) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_depth_test_enable(cmd, enable) };
+        }
+    }
+
+    unsafe fn cmd_set_depth_write_enable(&self, cmd: vk::CommandBuffer, enable: bool) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_depth_write_enable(cmd, enable) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_depth_write_enable(cmd, enable) };
+        }
+    }
+
+    unsafe fn cmd_set_depth_compare_op(&self, cmd: vk::CommandBuffer, op: vk::CompareOp) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_depth_compare_op(cmd, op) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_depth_compare_op(cmd, op) };
+        }
+    }
+
+    unsafe fn cmd_set_depth_bounds_test_enable(&self, cmd: vk::CommandBuffer, enable: bool) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_depth_bounds_test_enable(cmd, enable) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_depth_bounds_test_enable(cmd, enable) };
+        }
+    }
+
+    unsafe fn cmd_set_stencil_test_enable(&self, cmd: vk::CommandBuffer, enable: bool) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe { ext.cmd_set_stencil_test_enable(cmd, enable) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_stencil_test_enable(cmd, enable) };
+        }
+    }
+
+    unsafe fn cmd_set_stencil_op(
+        &self,
+        cmd: vk::CommandBuffer,
+        face_mask: vk::StencilFaceFlags,
+        fail_op: vk::StencilOp,
+        pass_op: vk::StencilOp,
+        depth_fail_op: vk::StencilOp,
+        compare_op: vk::CompareOp,
+    ) {
+        if let Some(ref ext) = self.ext_dyn_state {
+            unsafe {
+                ext.cmd_set_stencil_op(cmd, face_mask, fail_op, pass_op, depth_fail_op, compare_op)
+            };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe {
+                self.device.cmd_set_stencil_op(
+                    cmd,
+                    face_mask,
+                    fail_op,
+                    pass_op,
+                    depth_fail_op,
+                    compare_op,
+                )
+            };
+        }
+    }
+
+    unsafe fn cmd_set_depth_bias_enable(&self, cmd: vk::CommandBuffer, enable: bool) {
+        if let Some(ref ext) = self.ext_dyn_state2 {
+            unsafe { ext.cmd_set_depth_bias_enable(cmd, enable) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_depth_bias_enable(cmd, enable) };
+        }
+    }
+
+    unsafe fn cmd_set_primitive_restart_enable(&self, cmd: vk::CommandBuffer, enable: bool) {
+        if let Some(ref ext) = self.ext_dyn_state2 {
+            unsafe { ext.cmd_set_primitive_restart_enable(cmd, enable) };
+        } else if self.caps.dev_api >= vk::API_VERSION_1_3 {
+            unsafe { self.device.cmd_set_primitive_restart_enable(cmd, enable) };
+        }
     }
 
     fn find_memory_type(
@@ -604,6 +981,7 @@ impl VulkanDevice {
 
 impl Drop for VulkanDevice {
     fn drop(&mut self) {
+        let _lifecycle = VK_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let _ = self.device.device_wait_idle();
             if let Ok(exec) = self.exec.lock() {
@@ -628,7 +1006,9 @@ impl Drop for VulkanDevice {
 struct VkBufferObj {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
+    #[allow(dead_code)]
     size: u64,
+    aligned_size: u64,
     mapped_ptr: Option<*mut u8>,
 }
 
@@ -642,22 +1022,33 @@ struct VkImageObj {
     mip_levels: u32,
     array_layers: u32,
     aspect: vk::ImageAspectFlags,
-    layout: vk::ImageLayout,
+    mip_layouts: Vec<vk::ImageLayout>,
 }
 
 struct VkImageViewObj {
     view: vk::ImageView,
     image_id: u32,
+    format: vk::Format,
+    base_mip: u32,
+    level_count: u32,
 }
 
 struct VkDescriptorSetLayoutObj {
     layout: vk::DescriptorSetLayout,
 }
 
+struct VkRenderPassObj {
+    render_pass: vk::RenderPass,
+    attachment_layouts: Vec<(vk::ImageLayout, vk::ImageLayout)>,
+    attachment_formats: Vec<vk::Format>,
+}
+
 struct VkFramebufferObj {
     framebuffer: vk::Framebuffer,
     width: u32,
     height: u32,
+    /// `(image_id, base_mip, level_count)` for each framebuffer attachment view.
+    attachments: Vec<(u32, u32, u32)>,
 }
 
 struct VkPipelineObj {
@@ -684,14 +1075,16 @@ pub struct VulkanSession {
     shaders: HashMap<u32, vk::ShaderModule>,
     set_layouts: HashMap<u32, VkDescriptorSetLayoutObj>,
     pipeline_layouts: HashMap<u32, vk::PipelineLayout>,
-    render_passes: HashMap<u32, vk::RenderPass>,
+    render_passes: HashMap<u32, VkRenderPassObj>,
     framebuffers: HashMap<u32, VkFramebufferObj>,
     pipelines: HashMap<u32, VkPipelineObj>,
     descriptor_pools: Vec<vk::DescriptorPool>,
-    descriptor_sets: HashMap<u32, (vk::DescriptorSet, u32)>,
+    descriptor_sets: HashMap<u32, (vk::DescriptorSet, vk::DescriptorPool, u32)>,
     query_pools: HashMap<u32, VkQueryPoolObj>,
     tombstones: HashMap<u32, String>,
+    active_render_pass: Option<(u32, u32)>,
     presented_any: bool,
+    lost: Option<String>,
 }
 
 impl VulkanSession {
@@ -723,7 +1116,42 @@ impl VulkanSession {
             descriptor_sets: HashMap::new(),
             query_pools: HashMap::new(),
             tombstones: HashMap::new(),
+            active_render_pass: None,
             presented_any: false,
+            lost: None,
+        }
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.is_some()
+    }
+
+    fn sanitize_layout(&self, raw: i32) -> vk::ImageLayout {
+        let layout = vk::ImageLayout::from_raw(raw);
+        match layout {
+            vk::ImageLayout::PRESENT_SRC_KHR | vk::ImageLayout::SHARED_PRESENT_KHR => {
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+            }
+            vk::ImageLayout::PREINITIALIZED => vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL
+            | vk::ImageLayout::STENCIL_ATTACHMENT_OPTIMAL
+                if !self.dev.caps.separate_depth_stencil_layouts =>
+            {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            }
+            vk::ImageLayout::DEPTH_READ_ONLY_OPTIMAL
+            | vk::ImageLayout::STENCIL_READ_ONLY_OPTIMAL
+                if !self.dev.caps.separate_depth_stencil_layouts =>
+            {
+                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+            }
+            vk::ImageLayout::READ_ONLY_OPTIMAL if !self.dev.caps.synchronization2 => {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            }
+            vk::ImageLayout::ATTACHMENT_OPTIMAL if !self.dev.caps.synchronization2 => {
+                vk::ImageLayout::GENERAL
+            }
+            other => other,
         }
     }
 
@@ -837,13 +1265,27 @@ impl VulkanSession {
                 let reason = format!("{e:#}");
                 if let Some(r) = req_id {
                     Some((json!({ "r": r, "err": reason }), Vec::new()))
-                } else {
+                } else if is_creation_op(op) {
                     // Record tombstone for failed async creations so later use reports a clean error.
                     if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
                         self.tombstones
                             .insert(id as u32, format!("failed at creation ({op}: {reason})"));
+                    } else if let Some(sets) = msg.get("sets").and_then(|v| v.as_array()) {
+                        for s in sets {
+                            if let Some(id) = s.get("id").and_then(|v| v.as_u64()) {
+                                self.tombstones.insert(
+                                    id as u32,
+                                    format!("failed at creation ({op}: {reason})"),
+                                );
+                            }
+                        }
                     }
                     None
+                } else {
+                    // Per kwvk Loud Failures: a failed non-creation request without `r` loses the device.
+                    let msg_lost = format!("{op}: {reason}");
+                    self.lost = Some(msg_lost.clone());
+                    Some((json!({ "r": 0, "lost": msg_lost }), Vec::new()))
                 }
             }
         }
@@ -851,6 +1293,7 @@ impl VulkanSession {
 
     fn op_hello(&self, msg: &Value) -> Result<(Value, Vec<u8>)> {
         let lim = &self.dev.props.limits;
+        let caps = &self.dev.caps;
         let (formats, texel_formats) = self.dev.query_hello_formats();
         let req_sg = msg
             .get("subgroupSize")
@@ -862,8 +1305,8 @@ impl VulkanSession {
             self.dev.info.subgroup_size
         };
 
-        let max_storage = (lim.max_storage_buffer_range as u64).max(128 << 20);
-        let max_buffer = max_storage.max(256 << 20);
+        let max_storage = (lim.max_storage_buffer_range as u64).min(1 << 30);
+        let max_buffer = max_storage.max(256 << 20).min(1 << 30);
         let max_texel_elems = (lim.max_texel_buffer_elements as u64).max(65536);
 
         let limits = json!({
@@ -899,17 +1342,37 @@ impl VulkanSession {
             "maxComputeWorkgroupsPerDimension": lim.max_compute_work_group_count[0],
         });
 
-        let features = json!([
-            "float32-filterable",
-            "depth32float-stencil8",
-            "timestamp-query",
-            "texture-component-swizzle",
-            "clip-distances",
-            "dual-source-blending",
-            "subgroups",
-            "shader-f16",
-            "texture-compression-bc"
-        ]);
+        let mut features: Vec<&'static str> = vec!["texture-component-swizzle"];
+        if caps.float32_filterable {
+            features.push("float32-filterable");
+        }
+        if caps.depth32float_stencil8 {
+            features.push("depth32float-stencil8");
+        }
+        if caps.timestamp_query {
+            features.push("timestamp-query");
+        }
+        if caps.clip_distances {
+            features.push("clip-distances");
+        }
+        if caps.dual_src_blend {
+            features.push("dual-source-blending");
+        }
+        if caps.subgroups {
+            features.push("subgroups");
+        }
+        if caps.shader_float16 {
+            features.push("shader-f16");
+        }
+        if caps.texture_compression_bc {
+            features.push("texture-compression-bc");
+        }
+        if caps.texture_compression_etc2 {
+            features.push("texture-compression-etc2");
+        }
+        if caps.texture_compression_astc {
+            features.push("texture-compression-astc");
+        }
 
         let reply = json!({
             "version": 1,
@@ -940,10 +1403,11 @@ impl VulkanSession {
         let id = req_u32(msg, "id")?;
         let size = req_u64(msg, "size")?.max(4);
         let usage_raw = opt_u32(msg, "usage").unwrap_or(0);
-        let usage = vk::BufferUsageFlags::from_raw(usage_raw)
+        let usage = (vk::BufferUsageFlags::from_raw(usage_raw)
             | vk::BufferUsageFlags::TRANSFER_SRC
             | vk::BufferUsageFlags::TRANSFER_DST
-            | vk::BufferUsageFlags::STORAGE_BUFFER;
+            | vk::BufferUsageFlags::STORAGE_BUFFER)
+            & !vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let aligned_size = (size + 15) & !15;
 
         let buf_ci = vk::BufferCreateInfo::default()
@@ -1005,6 +1469,7 @@ impl VulkanSession {
                 buffer,
                 memory,
                 size,
+                aligned_size,
                 mapped_ptr,
             },
         );
@@ -1042,12 +1507,12 @@ impl VulkanSession {
         if len == 0 {
             return Ok(());
         }
-        let (vk_buf, mapped_ptr, size) = {
+        let (vk_buf, mapped_ptr, cap_size) = {
             let b = self.get_buffer(buf_id)?;
-            (b.buffer, b.mapped_ptr, b.size)
+            (b.buffer, b.mapped_ptr, b.aligned_size)
         };
-        if offset.saturating_add(len) > size {
-            bail!("writeBuffer({buf_id}) out of bounds: {offset}+{len} > {size}");
+        if offset.saturating_add(len) > cap_size {
+            bail!("writeBuffer({buf_id}) out of bounds: {offset}+{len} > {cap_size}");
         }
         if let Some(ptr) = mapped_ptr {
             // Fast path: persistent direct memcpy into host-visible Vulkan memory.
@@ -1086,7 +1551,7 @@ impl VulkanSession {
         }
         let (vk_buf, mapped_ptr, buf_size) = {
             let b = self.get_buffer(buf_id)?;
-            (b.buffer, b.mapped_ptr, b.size)
+            (b.buffer, b.mapped_ptr, b.aligned_size)
         };
         if offset.saturating_add(size) > buf_size {
             bail!("readBuffer({buf_id}) out of bounds: {offset}+{size} > {buf_size}");
@@ -1151,25 +1616,46 @@ impl VulkanSession {
         let mip_levels = opt_u32(msg, "mipLevels").unwrap_or(1).max(1);
         let array_layers = opt_u32(msg, "arrayLayers").unwrap_or(1).max(1);
         let samples = vk::SampleCountFlags::from_raw(opt_u32(msg, "samples").unwrap_or(1).max(1));
-        let flags = vk::ImageCreateFlags::from_raw(opt_u32(msg, "flags").unwrap_or(0));
-        let usage = vk::ImageUsageFlags::from_raw(opt_u32(msg, "usage").unwrap_or(0))
-            | vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::TRANSFER_DST;
+        let base_flags = vk::ImageCreateFlags::from_raw(opt_u32(msg, "flags").unwrap_or(0));
+        let base_usage = vk::ImageUsageFlags::from_raw(opt_u32(msg, "usage").unwrap_or(0));
+        let usage =
+            base_usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        // Per kwvk (`VK_KHR_swapchain_mutable_format` / `VK_KHR_image_format_list`): allow
+        // UNORM<->SRGB views on single-sampled color images that have an sRGB/UNORM twin.
+        let mut flags = base_flags;
+        if samples == vk::SampleCountFlags::TYPE_1 && format_has_srgb_twin(format) {
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+            if self.dev.caps.dev_api >= vk::API_VERSION_1_1
+                && usage.contains(vk::ImageUsageFlags::STORAGE)
+            {
+                flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+            }
+        }
 
-        let ci = vk::ImageCreateInfo::default()
-            .flags(flags)
-            .image_type(image_type)
-            .format(format)
-            .extent(extent)
-            .mip_levels(mip_levels)
-            .array_layers(array_layers)
-            .samples(samples)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .initial_layout(vk::ImageLayout::UNDEFINED);
-        let image = unsafe { self.dev.device.create_image(&ci, None) }
-            .map_err(|e| format_err!("vkCreateImage({id}): {e}"))?;
+        let make_ci = |f: vk::ImageCreateFlags, u: vk::ImageUsageFlags| {
+            vk::ImageCreateInfo::default()
+                .flags(f)
+                .image_type(image_type)
+                .format(format)
+                .extent(extent)
+                .mip_levels(mip_levels)
+                .array_layers(array_layers)
+                .samples(samples)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(u)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+        };
+        let ci = make_ci(flags, usage);
+        let image = match unsafe { self.dev.device.create_image(&ci, None) } {
+            Ok(img) => img,
+            Err(_) if flags != base_flags => {
+                let fallback_ci = make_ci(base_flags, usage);
+                unsafe { self.dev.device.create_image(&fallback_ci, None) }
+                    .map_err(|e| format_err!("vkCreateImage({id}): {e}"))?
+            }
+            Err(e) => bail!("vkCreateImage({id}): {e}"),
+        };
         let req = unsafe { self.dev.device.get_image_memory_requirements(image) };
         let mem_type = self
             .dev
@@ -1204,7 +1690,7 @@ impl VulkanSession {
                 mip_levels,
                 array_layers,
                 aspect: format_aspect(format),
-                layout: vk::ImageLayout::UNDEFINED,
+                mip_layouts: vec![vk::ImageLayout::UNDEFINED; mip_levels as usize],
             },
         );
         Ok(())
@@ -1226,6 +1712,17 @@ impl VulkanSession {
             img.mip_levels,
             img.array_layers,
         );
+        let base_mip = subresource_range
+            .base_mip_level
+            .min(img.mip_levels.saturating_sub(1));
+        let level_count = if subresource_range.level_count == vk::REMAINING_MIP_LEVELS {
+            img.mip_levels.saturating_sub(base_mip).max(1)
+        } else {
+            subresource_range
+                .level_count
+                .min(img.mip_levels.saturating_sub(base_mip))
+                .max(1)
+        };
         let ci = vk::ImageViewCreateInfo::default()
             .image(vk_img)
             .view_type(view_type)
@@ -1234,8 +1731,16 @@ impl VulkanSession {
             .subresource_range(subresource_range);
         let view = unsafe { self.dev.device.create_image_view(&ci, None) }
             .map_err(|e| format_err!("vkCreateImageView({id}): {e}"))?;
-        self.image_views
-            .insert(id, VkImageViewObj { view, image_id });
+        self.image_views.insert(
+            id,
+            VkImageViewObj {
+                view,
+                image_id,
+                format,
+                base_mip,
+                level_count,
+            },
+        );
         Ok(())
     }
 
@@ -1331,7 +1836,9 @@ impl VulkanSession {
                     .descriptor_type(dtype)
                     .descriptor_count(count)
                     .stage_flags(stage_flags);
-                if !immutable_holders[idx].is_empty() {
+                if !immutable_holders[idx].is_empty()
+                    && immutable_holders[idx].len() == count as usize
+                {
                     d = d.immutable_samplers(&immutable_holders[idx]);
                 }
                 d
@@ -1384,14 +1891,21 @@ impl VulkanSession {
         self.check_object_cap()?;
         let id = req_u32(msg, "id")?;
         let mut attachments = Vec::new();
+        let mut attachment_layouts = Vec::new();
+        let mut attachment_formats = Vec::new();
         if let Some(arr) = field(msg, "attachments").and_then(|v| v.as_array()) {
             for a in arr {
+                let fmt = vk::Format::from_raw(opt_i32(a, "format").unwrap_or(0));
+                let init_layout = self.sanitize_layout(opt_i32(a, "initialLayout").unwrap_or(0));
+                let final_layout = self.sanitize_layout(opt_i32(a, "finalLayout").unwrap_or(2));
+                attachment_layouts.push((init_layout, final_layout));
+                attachment_formats.push(fmt);
                 attachments.push(
                     vk::AttachmentDescription::default()
                         .flags(vk::AttachmentDescriptionFlags::from_raw(
                             opt_u32(a, "flags").unwrap_or(0),
                         ))
-                        .format(vk::Format::from_raw(opt_i32(a, "format").unwrap_or(0)))
+                        .format(fmt)
                         .samples(vk::SampleCountFlags::from_raw(
                             opt_u32(a, "samples").unwrap_or(1).max(1),
                         ))
@@ -1407,12 +1921,8 @@ impl VulkanSession {
                         .stencil_store_op(vk::AttachmentStoreOp::from_raw(
                             opt_i32(a, "stencilStoreOp").unwrap_or(1),
                         ))
-                        .initial_layout(vk::ImageLayout::from_raw(
-                            opt_i32(a, "initialLayout").unwrap_or(0),
-                        ))
-                        .final_layout(vk::ImageLayout::from_raw(
-                            opt_i32(a, "finalLayout").unwrap_or(2),
-                        )),
+                        .initial_layout(init_layout)
+                        .final_layout(final_layout),
                 );
             }
         }
@@ -1428,15 +1938,19 @@ impl VulkanSession {
         let mut sub_data = Vec::new();
         if let Some(arr) = field(msg, "subpasses").and_then(|v| v.as_array()) {
             for sp in arr {
+                let parse_ref = |v: &Value| vk::AttachmentReference {
+                    attachment: opt_u32(v, "attachment").unwrap_or(vk::ATTACHMENT_UNUSED),
+                    layout: self.sanitize_layout(opt_i32(v, "layout").unwrap_or(2)),
+                };
                 let parse_refs = |name: &str| -> Vec<vk::AttachmentReference> {
                     field(sp, name)
                         .and_then(|v| v.as_array())
-                        .map(|list| list.iter().map(parse_attachment_ref).collect())
+                        .map(|list| list.iter().map(parse_ref).collect())
                         .unwrap_or_default()
                 };
                 let depth = field(sp, "depthStencilAttachment")
                     .filter(|v| v.is_object())
-                    .map(parse_attachment_ref);
+                    .map(parse_ref);
                 let preserves = field(sp, "preserveAttachments")
                     .and_then(|v| v.as_array())
                     .map(|list| {
@@ -1507,7 +2021,14 @@ impl VulkanSession {
             .dependencies(&deps);
         let rp = unsafe { self.dev.device.create_render_pass(&ci, None) }
             .map_err(|e| format_err!("vkCreateRenderPass({id}): {e}"))?;
-        self.render_passes.insert(id, rp);
+        self.render_passes.insert(
+            id,
+            VkRenderPassObj {
+                render_pass: rp,
+                attachment_layouts,
+                attachment_formats,
+            },
+        );
         Ok(())
     }
 
@@ -1515,11 +2036,13 @@ impl VulkanSession {
         self.check_object_cap()?;
         let id = req_u32(msg, "id")?;
         let rp_id = req_u32(msg, "renderPass")?;
-        let rp = *self
+        let rp = self
             .render_passes
             .get(&rp_id)
-            .ok_or_else(|| format_err!("unknown renderPass {rp_id}"))?;
+            .ok_or_else(|| format_err!("unknown renderPass {rp_id}"))?
+            .render_pass;
         let mut views = Vec::new();
+        let mut att_meta = Vec::new();
         if let Some(arr) = field(msg, "attachments").and_then(|v| v.as_array()) {
             for v in arr {
                 let vid = v.as_u64().unwrap_or(0) as u32;
@@ -1528,6 +2051,7 @@ impl VulkanSession {
                     .get(&vid)
                     .ok_or_else(|| format_err!("unknown imageView {vid}"))?;
                 views.push(iv.view);
+                att_meta.push((iv.image_id, iv.base_mip, iv.level_count));
             }
         }
         let width = opt_u32(msg, "width").unwrap_or(1).max(1);
@@ -1547,6 +2071,7 @@ impl VulkanSession {
                 framebuffer: fb,
                 width,
                 height,
+                attachments: att_meta,
             },
         );
         Ok(())
@@ -1604,10 +2129,10 @@ impl VulkanSession {
         let render_pass = if rp_id == 0 {
             vk::RenderPass::null()
         } else {
-            *self
-                .render_passes
+            self.render_passes
                 .get(&rp_id)
                 .ok_or_else(|| format_err!("unknown renderPass {rp_id}"))?
+                .render_pass
         };
         let subpass = opt_u32(msg, "subpass").unwrap_or(0);
 
@@ -1677,22 +2202,43 @@ impl VulkanSession {
                     .unwrap_or(false),
             );
 
+        // Dynamic state (parsed early because VIEWPORT_WITH_COUNT / SCISSOR_WITH_COUNT require 0 counts).
+        let mut dyn_states = Vec::new();
+        if let Some(arr) = field(msg, "dynamicState")
+            .and_then(|x| field(x, "dynamicStates"))
+            .and_then(|v| v.as_array())
+        {
+            for d in arr {
+                if let Some(code) = d.as_i64() {
+                    dyn_states.push(vk::DynamicState::from_raw(code as i32));
+                }
+            }
+        }
+        let has_vp_with_count = dyn_states.contains(&vk::DynamicState::VIEWPORT_WITH_COUNT);
+        let has_sc_with_count = dyn_states.contains(&vk::DynamicState::SCISSOR_WITH_COUNT);
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
         // Viewport & scissor
         let mut viewports = Vec::new();
         let mut scissors = Vec::new();
-        let mut vp_count = 1u32;
-        let mut sc_count = 1u32;
+        let mut vp_count = if has_vp_with_count { 0 } else { 1 };
+        let mut sc_count = if has_sc_with_count { 0 } else { 1 };
         if let Some(vs) = field(msg, "viewportState") {
-            vp_count = opt_u32(vs, "viewportCount").unwrap_or(1);
-            sc_count = opt_u32(vs, "scissorCount").unwrap_or(1);
-            if let Some(arr) = field(vs, "viewports").and_then(|v| v.as_array()) {
-                for vp in arr {
-                    viewports.push(parse_viewport(vp));
+            if !has_vp_with_count {
+                vp_count = opt_u32(vs, "viewportCount").unwrap_or(1);
+                if let Some(arr) = field(vs, "viewports").and_then(|v| v.as_array()) {
+                    for vp in arr {
+                        viewports.push(parse_viewport(vp));
+                    }
                 }
             }
-            if let Some(arr) = field(vs, "scissors").and_then(|v| v.as_array()) {
-                for sc in arr {
-                    scissors.push(parse_rect2d(sc));
+            if !has_sc_with_count {
+                sc_count = opt_u32(vs, "scissorCount").unwrap_or(1);
+                if let Some(arr) = field(vs, "scissors").and_then(|v| v.as_array()) {
+                    for sc in arr {
+                        scissors.push(parse_rect2d(sc));
+                    }
                 }
             }
         }
@@ -1710,12 +2256,18 @@ impl VulkanSession {
 
         // Rasterization
         let rs = field(msg, "rasterizationState");
+        let rasterizer_discard = rs
+            .map(|x| opt_bool(x, "rasterizerDiscardEnable"))
+            .unwrap_or(false);
+        let raw_line_width = rs.and_then(|x| opt_f32(x, "lineWidth")).unwrap_or(1.0);
+        let line_width = if self.dev.caps.wide_lines {
+            raw_line_width.max(0.01)
+        } else {
+            1.0
+        };
         let rasterization = vk::PipelineRasterizationStateCreateInfo::default()
             .depth_clamp_enable(rs.map(|x| opt_bool(x, "depthClampEnable")).unwrap_or(false))
-            .rasterizer_discard_enable(
-                rs.map(|x| opt_bool(x, "rasterizerDiscardEnable"))
-                    .unwrap_or(false),
-            )
+            .rasterizer_discard_enable(rasterizer_discard)
             .polygon_mode(vk::PolygonMode::from_raw(
                 rs.and_then(|x| opt_i32(x, "polygonMode")).unwrap_or(0),
             ))
@@ -1735,15 +2287,20 @@ impl VulkanSession {
                 rs.and_then(|x| opt_f32(x, "depthBiasSlopeFactor"))
                     .unwrap_or(0.0),
             )
-            .line_width(
-                rs.and_then(|x| opt_f32(x, "lineWidth"))
-                    .unwrap_or(1.0)
-                    .max(1.0),
-            );
+            .line_width(line_width);
 
         // Multisample
         let ms = field(msg, "multisampleState");
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        let sample_masks: Vec<u32> = ms
+            .and_then(|x| field(x, "sampleMask"))
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64().map(|u| u as u32))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::from_raw(
                 ms.and_then(|x| opt_u32(x, "rasterizationSamples"))
                     .unwrap_or(1)
@@ -1762,6 +2319,9 @@ impl VulkanSession {
                     .unwrap_or(false),
             )
             .alpha_to_one_enable(ms.map(|x| opt_bool(x, "alphaToOneEnable")).unwrap_or(false));
+        if !sample_masks.is_empty() {
+            multisample = multisample.sample_mask(&sample_masks);
+        }
 
         // Depth/stencil
         let ds = field(msg, "depthStencilState");
@@ -1839,21 +2399,6 @@ impl VulkanSession {
             .attachments(&cb_atts)
             .blend_constants(blend_constants);
 
-        // Dynamic state
-        let mut dyn_states = Vec::new();
-        if let Some(arr) = field(msg, "dynamicState")
-            .and_then(|x| field(x, "dynamicStates"))
-            .and_then(|v| v.as_array())
-        {
-            for d in arr {
-                if let Some(code) = d.as_i64() {
-                    dyn_states.push(vk::DynamicState::from_raw(code as i32));
-                }
-            }
-        }
-        let dynamic_state =
-            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
-
         // Optional dynamic rendering info when renderPass == 0
         let mut dyn_color_fmts = Vec::new();
         let mut dyn_rendering_ci = None;
@@ -1883,15 +2428,23 @@ impl VulkanSession {
             .stages(&stage_cis)
             .vertex_input_state(&vertex_input)
             .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport_state)
             .rasterization_state(&rasterization)
-            .multisample_state(&multisample)
-            .depth_stencil_state(&depth_stencil)
-            .color_blend_state(&color_blend)
             .dynamic_state(&dynamic_state)
             .layout(layout)
             .render_pass(render_pass)
             .subpass(subpass);
+        if !rasterizer_discard || field(msg, "viewportState").is_some() {
+            ci = ci.viewport_state(&viewport_state);
+        }
+        if !rasterizer_discard || ms.is_some() {
+            ci = ci.multisample_state(&multisample);
+        }
+        if !rasterizer_discard || ds.is_some() {
+            ci = ci.depth_stencil_state(&depth_stencil);
+        }
+        if !rasterizer_discard || cb.is_some() {
+            ci = ci.color_blend_state(&color_blend);
+        }
         if let Some(ref mut drc) = dyn_rendering_ci {
             ci = ci.push_next(drc);
         }
@@ -1987,15 +2540,16 @@ impl VulkanSession {
                 .get(&layout_id)
                 .ok_or_else(|| format_err!("unknown descriptorSetLayout {layout_id}"))?
                 .layout;
-            let pool = *self.descriptor_pools.last().unwrap();
+            let mut used_pool = *self.descriptor_pools.last().unwrap();
             let layouts = [layout];
             let alloc_ci = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(pool)
+                .descriptor_pool(used_pool)
                 .set_layouts(&layouts);
             let allocated = match unsafe { self.dev.device.allocate_descriptor_sets(&alloc_ci) } {
                 Ok(v) => v[0],
                 Err(_) => {
                     let new_pool = self.alloc_descriptor_pool()?;
+                    used_pool = new_pool;
                     let retry = vk::DescriptorSetAllocateInfo::default()
                         .descriptor_pool(new_pool)
                         .set_layouts(&layouts);
@@ -2003,7 +2557,8 @@ impl VulkanSession {
                         .map_err(|e| format_err!("vkAllocateDescriptorSets({id}): {e}"))?[0]
                 }
             };
-            self.descriptor_sets.insert(id, (allocated, layout_id));
+            self.descriptor_sets
+                .insert(id, (allocated, used_pool, layout_id));
         }
         Ok(())
     }
@@ -2022,7 +2577,7 @@ impl VulkanSession {
         if let Some(writes) = field(msg, "descriptorWrites").and_then(|v| v.as_array()) {
             for w in writes {
                 let dst_id = req_u32(w, "dstSet")?;
-                let &(dst_set, _layout_id) = self
+                let &(dst_set, _, _layout_id) = self
                     .descriptor_sets
                     .get(&dst_id)
                     .ok_or_else(|| format_err!("unknown descriptorSet {dst_id}"))?;
@@ -2074,9 +2629,8 @@ impl VulkanSession {
                                 .ok_or_else(|| format_err!("unknown imageView {vid}"))?
                                 .view
                         };
-                        let image_layout = vk::ImageLayout::from_raw(
-                            opt_i32(ii, "imageLayout").unwrap_or(5), // SHADER_READ_ONLY_OPTIMAL
-                        );
+                        let image_layout =
+                            self.sanitize_layout(opt_i32(ii, "imageLayout").unwrap_or(5));
                         images.push(vk::DescriptorImageInfo {
                             sampler,
                             image_view,
@@ -2099,15 +2653,87 @@ impl VulkanSession {
                         texel_views.push(view);
                     }
                 }
-                holders.push(WriteHolder {
-                    dst_set,
-                    dst_binding,
-                    dst_array_element,
-                    dtype,
-                    buffers,
-                    images,
-                    texel_views,
-                });
+
+                // Split writes around null handles (kwvk allows `0` to mean "unwritten", which
+                // native Vulkan forbids without VK_EXT_robustness2 nullDescriptor).
+                if !buffers.is_empty() {
+                    let mut start = 0usize;
+                    while start < buffers.len() {
+                        if buffers[start].buffer == vk::Buffer::null() {
+                            start += 1;
+                            continue;
+                        }
+                        let mut end = start + 1;
+                        while end < buffers.len() && buffers[end].buffer != vk::Buffer::null() {
+                            end += 1;
+                        }
+                        holders.push(WriteHolder {
+                            dst_set,
+                            dst_binding,
+                            dst_array_element: dst_array_element + start as u32,
+                            dtype,
+                            buffers: buffers[start..end].to_vec(),
+                            images: Vec::new(),
+                            texel_views: Vec::new(),
+                        });
+                        start = end;
+                    }
+                } else if !images.is_empty() {
+                    let valid_image = |ii: &vk::DescriptorImageInfo| match dtype {
+                        vk::DescriptorType::SAMPLER => ii.sampler != vk::Sampler::null(),
+                        vk::DescriptorType::SAMPLED_IMAGE
+                        | vk::DescriptorType::STORAGE_IMAGE
+                        | vk::DescriptorType::INPUT_ATTACHMENT
+                        | vk::DescriptorType::COMBINED_IMAGE_SAMPLER => {
+                            ii.image_view != vk::ImageView::null()
+                        }
+                        _ => true,
+                    };
+                    let mut start = 0usize;
+                    while start < images.len() {
+                        if !valid_image(&images[start]) {
+                            start += 1;
+                            continue;
+                        }
+                        let mut end = start + 1;
+                        while end < images.len() && valid_image(&images[end]) {
+                            end += 1;
+                        }
+                        holders.push(WriteHolder {
+                            dst_set,
+                            dst_binding,
+                            dst_array_element: dst_array_element + start as u32,
+                            dtype,
+                            buffers: Vec::new(),
+                            images: images[start..end].to_vec(),
+                            texel_views: Vec::new(),
+                        });
+                        start = end;
+                    }
+                } else if !texel_views.is_empty() {
+                    let mut start = 0usize;
+                    while start < texel_views.len() {
+                        if texel_views[start] == vk::BufferView::null() {
+                            start += 1;
+                            continue;
+                        }
+                        let mut end = start + 1;
+                        while end < texel_views.len() && texel_views[end] != vk::BufferView::null()
+                        {
+                            end += 1;
+                        }
+                        holders.push(WriteHolder {
+                            dst_set,
+                            dst_binding,
+                            dst_array_element: dst_array_element + start as u32,
+                            dtype,
+                            buffers: Vec::new(),
+                            images: Vec::new(),
+                            texel_views: texel_views[start..end].to_vec(),
+                        });
+                        start = end;
+                    }
+                }
             }
         }
 
@@ -2116,11 +2742,11 @@ impl VulkanSession {
             for c in arr {
                 let src_id = req_u32(c, "srcSet")?;
                 let dst_id = req_u32(c, "dstSet")?;
-                let &(src_set, _) = self
+                let &(src_set, _, _) = self
                     .descriptor_sets
                     .get(&src_id)
                     .ok_or_else(|| format_err!("unknown srcSet {src_id}"))?;
-                let &(dst_set, _) = self
+                let &(dst_set, _, _) = self
                     .descriptor_sets
                     .get(&dst_id)
                     .ok_or_else(|| format_err!("unknown dstSet {dst_id}"))?;
@@ -2193,42 +2819,58 @@ impl VulkanSession {
             .get(&qp_id)
             .ok_or_else(|| format_err!("unknown queryPool {qp_id}"))?;
         let first = opt_u32(msg, "firstQuery").unwrap_or(0);
-        let count = opt_u32(msg, "queryCount").unwrap_or(qp.query_count);
+        let count = opt_u32(msg, "queryCount")
+            .unwrap_or(qp.query_count)
+            .min(qp.query_count.saturating_sub(first));
+        if count == 0 {
+            return Ok(());
+        }
         let pool = qp.pool;
-        self.dev.run_oneshot(|device, cmd, _| {
-            unsafe { device.cmd_reset_query_pool(cmd, pool, first, count) };
+        if self.dev.caps.host_query_reset {
+            unsafe { self.dev.device.reset_query_pool(pool, first, count) };
             Ok(())
-        })
+        } else {
+            self.dev.run_oneshot(|device, cmd, _| {
+                unsafe { device.cmd_reset_query_pool(cmd, pool, first, count) };
+                Ok(())
+            })
+        }
     }
 
     fn op_get_query_pool_results(&mut self, msg: &Value) -> Result<(Value, Vec<u8>)> {
+        let _ = self.op_sync();
         let qp_id = req_u32(msg, "queryPool")?;
         let qp = self
             .query_pools
             .get(&qp_id)
             .ok_or_else(|| format_err!("unknown queryPool {qp_id}"))?;
         let first = opt_u32(msg, "firstQuery").unwrap_or(0);
-        let count = opt_u32(msg, "queryCount").unwrap_or(1).min(qp.query_count);
+        let count = opt_u32(msg, "queryCount")
+            .unwrap_or(1)
+            .min(qp.query_count.saturating_sub(first));
         let mut raw = vec![0u64; (count as usize) * 2];
-        let _ = unsafe {
-            self.dev.device.get_query_pool_results(
-                qp.pool,
-                first,
-                &mut raw,
-                vk::QueryResultFlags::TYPE_64
-                    | vk::QueryResultFlags::WITH_AVAILABILITY
-                    | vk::QueryResultFlags::WAIT,
-            )
-        };
+        if count > 0 {
+            // Queue is already synchronized; omit `WAIT` so unwritten queries return `available=0`
+            // immediately instead of hanging forever.
+            let _ = unsafe {
+                self.dev.device.get_query_pool_results(
+                    qp.pool,
+                    first,
+                    &mut raw,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
+                )
+            };
+        }
         let mut avail = Vec::with_capacity(count as usize);
         let mut bin = Vec::with_capacity((count as usize) * 8);
         let period = self.dev.props.limits.timestamp_period as f64;
         for i in 0..count as usize {
-            let mut val = raw[i * 2];
-            if qp.query_type == vk::QueryType::TIMESTAMP && period > 0.0 {
+            let is_avail = raw[i * 2 + 1] != 0;
+            let mut val = if is_avail { raw[i * 2] } else { 0 };
+            if is_avail && qp.query_type == vk::QueryType::TIMESTAMP && period > 0.0 {
                 val = ((val as f64) * period) as u64;
             }
-            avail.push(if raw[i * 2 + 1] != 0 { 1 } else { 0 });
+            avail.push(if is_avail { 1 } else { 0 });
             bin.extend_from_slice(&val.to_le_bytes());
         }
         Ok((json!({ "available": avail }), bin))
@@ -2264,6 +2906,7 @@ impl VulkanSession {
                 .map_err(|e| format_err!("vkBeginCommandBuffer: {e}"))?;
         }
 
+        self.active_render_pass = None;
         let mut rec_err: Option<wasmtime::Error> = None;
         for entry in cmds {
             if let Err(e) = self.record_cmd(&dev.device, cmd, entry) {
@@ -2271,6 +2914,7 @@ impl VulkanSession {
                 break;
             }
         }
+        self.active_render_pass = None;
 
         unsafe {
             let end_res = dev.device.end_command_buffer(cmd);
@@ -2298,40 +2942,114 @@ impl VulkanSession {
         image_id: u32,
         new_layout: vk::ImageLayout,
     ) -> Result<()> {
+        let mips = self.get_image(image_id)?.mip_levels;
+        self.transition_image_mips(device, cmd, image_id, 0, mips, false, new_layout)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transition_image_mips(
+        &mut self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        image_id: u32,
+        base_mip: u32,
+        level_count: u32,
+        discard_old: bool,
+        new_layout: vk::ImageLayout,
+    ) -> Result<()> {
+        if new_layout == vk::ImageLayout::UNDEFINED || new_layout == vk::ImageLayout::PREINITIALIZED
+        {
+            return Ok(());
+        }
         let img = self
             .images
             .get_mut(&image_id)
             .ok_or_else(|| format_err!("unknown image {image_id}"))?;
-        if img.layout == new_layout {
+        let base = base_mip.min(img.mip_levels.saturating_sub(1));
+        let count = if level_count == vk::REMAINING_MIP_LEVELS {
+            img.mip_levels.saturating_sub(base)
+        } else {
+            level_count.min(img.mip_levels.saturating_sub(base))
+        };
+        if count == 0 {
             return Ok(());
         }
-        let barrier = [vk::ImageMemoryBarrier::default()
-            .old_layout(img.layout)
-            .new_layout(new_layout)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(img.image)
-            .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: img.aspect,
-                base_mip_level: 0,
-                level_count: img.mip_levels,
-                base_array_layer: 0,
-                layer_count: img.array_layers,
-            })];
-        unsafe {
-            device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barrier,
+        let start = base as usize;
+        let end = (base + count) as usize;
+        let mut barriers: Vec<vk::ImageMemoryBarrier<'static>> = Vec::new();
+        if discard_old && start == 0 && end == img.mip_layouts.len() {
+            barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(new_layout)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(img.image)
+                    .src_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: img.aspect,
+                        base_mip_level: 0,
+                        level_count: img.mip_levels,
+                        base_array_layer: 0,
+                        layer_count: img.array_layers,
+                    }),
             );
+            for slot in &mut img.mip_layouts {
+                *slot = new_layout;
+            }
+        } else {
+            let mut m = start;
+            while m < end {
+                let old = img.mip_layouts[m];
+                if old == new_layout {
+                    m += 1;
+                    continue;
+                }
+                let mut run_end = m + 1;
+                while run_end < end && img.mip_layouts[run_end] == old {
+                    run_end += 1;
+                }
+                barriers.push(
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(old)
+                        .new_layout(new_layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(img.image)
+                        .src_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .dst_access_mask(
+                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+                        )
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: img.aspect,
+                            base_mip_level: m as u32,
+                            level_count: (run_end - m) as u32,
+                            base_array_layer: 0,
+                            layer_count: img.array_layers,
+                        }),
+                );
+                for slot in &mut img.mip_layouts[m..run_end] {
+                    *slot = new_layout;
+                }
+                m = run_end;
+            }
         }
-        img.layout = new_layout;
+        if !barriers.is_empty() {
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2346,32 +3064,67 @@ impl VulkanSession {
             "vkCmdBeginRenderPass" | "vkCmdBeginRenderPass2" => {
                 let rp_id = req_u32(c, "renderPass")?;
                 let fb_id = req_u32(c, "framebuffer")?;
-                let rp = *self
-                    .render_passes
-                    .get(&rp_id)
-                    .ok_or_else(|| format_err!("unknown renderPass {rp_id}"))?;
-                let fb = self
-                    .framebuffers
-                    .get(&fb_id)
-                    .ok_or_else(|| format_err!("unknown framebuffer {fb_id}"))?;
+                let (rp_handle, rp_layouts, rp_formats) = {
+                    let rp = self
+                        .render_passes
+                        .get(&rp_id)
+                        .ok_or_else(|| format_err!("unknown renderPass {rp_id}"))?;
+                    (
+                        rp.render_pass,
+                        rp.attachment_layouts.clone(),
+                        rp.attachment_formats.clone(),
+                    )
+                };
+                let (fb_handle, fb_w, fb_h, fb_atts) = {
+                    let fb = self
+                        .framebuffers
+                        .get(&fb_id)
+                        .ok_or_else(|| format_err!("unknown framebuffer {fb_id}"))?;
+                    (fb.framebuffer, fb.width, fb.height, fb.attachments.clone())
+                };
+                for (&(img_id, base_mip, level_count), &(init_layout, _)) in
+                    fb_atts.iter().zip(rp_layouts.iter())
+                {
+                    if init_layout != vk::ImageLayout::UNDEFINED {
+                        self.transition_image_mips(
+                            device,
+                            cmd,
+                            img_id,
+                            base_mip,
+                            level_count,
+                            false,
+                            init_layout,
+                        )?;
+                    }
+                }
                 let render_area = c.get("renderArea").map(parse_rect2d).unwrap_or(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: vk::Extent2D {
-                        width: fb.width,
-                        height: fb.height,
+                        width: fb_w,
+                        height: fb_h,
                     },
                 });
                 let clears: Vec<vk::ClearValue> = field(c, "clearValues")
                     .and_then(|v| v.as_array())
-                    .map(|arr| arr.iter().map(parse_clear_value).collect())
+                    .map(|arr| {
+                        arr.iter()
+                            .enumerate()
+                            .map(|(i, cv)| {
+                                let fmt =
+                                    rp_formats.get(i).copied().unwrap_or(vk::Format::UNDEFINED);
+                                parse_clear_value_for_format(cv, fmt)
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let begin_info = vk::RenderPassBeginInfo::default()
-                    .render_pass(rp)
-                    .framebuffer(fb.framebuffer)
+                    .render_pass(rp_handle)
+                    .framebuffer(fb_handle)
                     .render_area(render_area)
                     .clear_values(&clears);
                 let contents = vk::SubpassContents::from_raw(opt_i32(c, "contents").unwrap_or(0));
                 unsafe { device.cmd_begin_render_pass(cmd, &begin_info, contents) };
+                self.active_render_pass = Some((rp_id, fb_id));
             }
             "vkCmdNextSubpass" | "vkCmdNextSubpass2" => {
                 let contents = vk::SubpassContents::from_raw(opt_i32(c, "contents").unwrap_or(0));
@@ -2379,6 +3132,30 @@ impl VulkanSession {
             }
             "vkCmdEndRenderPass" | "vkCmdEndRenderPass2" => {
                 unsafe { device.cmd_end_render_pass(cmd) };
+                if let Some((rp_id, fb_id)) = self.active_render_pass.take()
+                    && let (Some(rp), Some(fb)) = (
+                        self.render_passes.get(&rp_id),
+                        self.framebuffers.get(&fb_id),
+                    )
+                {
+                    let updates: Vec<(u32, u32, u32, vk::ImageLayout)> = fb
+                        .attachments
+                        .iter()
+                        .zip(rp.attachment_layouts.iter())
+                        .map(|(&(img_id, base_mip, level_count), &(_, final_layout))| {
+                            (img_id, base_mip, level_count, final_layout)
+                        })
+                        .collect();
+                    for (img_id, base_mip, level_count, final_layout) in updates {
+                        if let Some(img) = self.images.get_mut(&img_id) {
+                            let start = base_mip as usize;
+                            let end = (base_mip + level_count).min(img.mip_levels) as usize;
+                            for slot in &mut img.mip_layouts[start..end] {
+                                *slot = final_layout;
+                            }
+                        }
+                    }
+                }
             }
             "vkCmdBeginRendering" => {
                 if !self.dev.info.dynamic_rendering {
@@ -2390,29 +3167,82 @@ impl VulkanSession {
                 let mut color_atts = Vec::new();
                 if let Some(arr) = field(c, "colorAttachments").and_then(|v| v.as_array()) {
                     for a in arr {
+                        let att_layout = self.sanitize_layout(
+                            opt_i32(a, "imageLayout")
+                                .unwrap_or(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw()),
+                        );
+                        let res_layout = self.sanitize_layout(
+                            opt_i32(a, "resolveImageLayout")
+                                .unwrap_or(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw()),
+                        );
                         let vid = opt_u32(a, "imageView").unwrap_or(0);
                         if vid != 0
                             && let Some(iv) = self.image_views.get(&vid)
                         {
-                            let img_id = iv.image_id;
-                            self.transition_image(
-                                device,
-                                cmd,
-                                img_id,
-                                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            let (img_id, bm, lc) = (iv.image_id, iv.base_mip, iv.level_count);
+                            self.transition_image_mips(
+                                device, cmd, img_id, bm, lc, false, att_layout,
                             )?;
                         }
-                        color_atts.push(self.parse_rendering_attachment(a)?);
+                        let rvid = opt_u32(a, "resolveImageView").unwrap_or(0);
+                        if rvid != 0
+                            && let Some(iv) = self.image_views.get(&rvid)
+                        {
+                            let (img_id, bm, lc) = (iv.image_id, iv.base_mip, iv.level_count);
+                            self.transition_image_mips(
+                                device, cmd, img_id, bm, lc, false, res_layout,
+                            )?;
+                        }
+                        color_atts.push(self.parse_rendering_attachment(a, false)?);
                     }
                 }
-                let depth_att = field(c, "depthAttachment")
+                let mut depth_img_id = 0u32;
+                let depth_att = if let Some(a) = field(c, "depthAttachment")
                     .filter(|v| opt_u32(v, "imageView").unwrap_or(0) != 0)
-                    .map(|a| self.parse_rendering_attachment(a))
-                    .transpose()?;
-                let stencil_att = field(c, "stencilAttachment")
+                {
+                    let att_layout = self.sanitize_layout(
+                        opt_i32(a, "imageLayout")
+                            .unwrap_or(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL.as_raw()),
+                    );
+                    let res_layout = self.sanitize_layout(
+                        opt_i32(a, "resolveImageLayout")
+                            .unwrap_or(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL.as_raw()),
+                    );
+                    let vid = opt_u32(a, "imageView").unwrap_or(0);
+                    if let Some(iv) = self.image_views.get(&vid) {
+                        depth_img_id = iv.image_id;
+                        let (img_id, bm, lc) = (iv.image_id, iv.base_mip, iv.level_count);
+                        self.transition_image_mips(device, cmd, img_id, bm, lc, false, att_layout)?;
+                    }
+                    let rvid = opt_u32(a, "resolveImageView").unwrap_or(0);
+                    if rvid != 0
+                        && let Some(iv) = self.image_views.get(&rvid)
+                    {
+                        let (img_id, bm, lc) = (iv.image_id, iv.base_mip, iv.level_count);
+                        self.transition_image_mips(device, cmd, img_id, bm, lc, false, res_layout)?;
+                    }
+                    Some(self.parse_rendering_attachment(a, true)?)
+                } else {
+                    None
+                };
+                let stencil_att = if let Some(a) = field(c, "stencilAttachment")
                     .filter(|v| opt_u32(v, "imageView").unwrap_or(0) != 0)
-                    .map(|a| self.parse_rendering_attachment(a))
-                    .transpose()?;
+                {
+                    let att_layout = self.sanitize_layout(
+                        opt_i32(a, "imageLayout")
+                            .unwrap_or(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL.as_raw()),
+                    );
+                    let vid = opt_u32(a, "imageView").unwrap_or(0);
+                    if let Some(iv) = self.image_views.get(&vid)
+                        && iv.image_id != depth_img_id
+                    {
+                        let (img_id, bm, lc) = (iv.image_id, iv.base_mip, iv.level_count);
+                        self.transition_image_mips(device, cmd, img_id, bm, lc, false, att_layout)?;
+                    }
+                    Some(self.parse_rendering_attachment(a, true)?)
+                } else {
+                    None
+                };
                 let mut ri = vk::RenderingInfo::default()
                     .render_area(area)
                     .layer_count(layer_count)
@@ -2424,10 +3254,10 @@ impl VulkanSession {
                 if let Some(ref s) = stencil_att {
                     ri = ri.stencil_attachment(s);
                 }
-                unsafe { device.cmd_begin_rendering(cmd, &ri) };
+                unsafe { self.dev.cmd_begin_rendering(cmd, &ri) };
             }
             "vkCmdEndRendering" => {
-                unsafe { device.cmd_end_rendering(cmd) };
+                unsafe { self.dev.cmd_end_rendering(cmd) };
             }
             "vkCmdBindPipeline" => {
                 let pid = req_u32(c, "pipeline")?;
@@ -2453,7 +3283,7 @@ impl VulkanSession {
                 if let Some(arr) = field(c, "descriptorSets").and_then(|v| v.as_array()) {
                     for v in arr {
                         let sid = v.as_u64().unwrap_or(0) as u32;
-                        let &(ds, _) = self
+                        let &(ds, _, _) = self
                             .descriptor_sets
                             .get(&sid)
                             .ok_or_else(|| format_err!("unknown descriptorSet {sid}"))?;
@@ -2475,7 +3305,7 @@ impl VulkanSession {
                     }
                 }
             }
-            "vkCmdBindVertexBuffers" | "vkCmdBindVertexBuffers2" => {
+            "vkCmdBindVertexBuffers" => {
                 let first = opt_u32(c, "firstBinding").unwrap_or(0);
                 let mut bufs = Vec::new();
                 if let Some(arr) = field(c, "buffers").and_then(|v| v.as_array()) {
@@ -2493,6 +3323,56 @@ impl VulkanSession {
                     unsafe { device.cmd_bind_vertex_buffers(cmd, first, &bufs, &offs) };
                 }
             }
+            "vkCmdBindVertexBuffers2" => {
+                let first = opt_u32(c, "firstBinding").unwrap_or(0);
+                let mut bufs = Vec::new();
+                if let Some(arr) = field(c, "buffers").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        let bid = v.as_u64().unwrap_or(0) as u32;
+                        bufs.push(self.get_buffer(bid)?.buffer);
+                    }
+                }
+                let mut offs: Vec<u64> = field(c, "offsets")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+                    .unwrap_or_default();
+                offs.resize(bufs.len(), 0);
+                let sizes: Option<Vec<u64>> = field(c, "sizes")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| !a.is_empty())
+                    .map(|a| {
+                        let mut v: Vec<u64> = a
+                            .iter()
+                            .map(|x| match x.as_i64() {
+                                Some(i) if i < 0 => vk::WHOLE_SIZE,
+                                Some(i) => i as u64,
+                                None => x.as_u64().unwrap_or(vk::WHOLE_SIZE),
+                            })
+                            .collect();
+                        v.resize(bufs.len(), vk::WHOLE_SIZE);
+                        v
+                    });
+                let strides: Option<Vec<u64>> = field(c, "strides")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| !a.is_empty())
+                    .map(|a| {
+                        let mut v: Vec<u64> = a.iter().map(|x| x.as_u64().unwrap_or(0)).collect();
+                        v.resize(bufs.len(), 0);
+                        v
+                    });
+                if !bufs.is_empty() {
+                    unsafe {
+                        self.dev.cmd_bind_vertex_buffers2(
+                            cmd,
+                            first,
+                            &bufs,
+                            &offs,
+                            sizes.as_deref(),
+                            strides.as_deref(),
+                        );
+                    }
+                }
+            }
             "vkCmdBindIndexBuffer" => {
                 let bid = req_u32(c, "buffer")?;
                 let buf = self.get_buffer(bid)?.buffer;
@@ -2500,7 +3380,7 @@ impl VulkanSession {
                 let idx_type = vk::IndexType::from_raw(opt_i32(c, "indexType").unwrap_or(0));
                 unsafe { device.cmd_bind_index_buffer(cmd, buf, offset, idx_type) };
             }
-            "vkCmdSetViewport" | "vkCmdSetViewportWithCount" => {
+            "vkCmdSetViewport" => {
                 let first = opt_u32(c, "firstViewport").unwrap_or(0);
                 let vps: Vec<vk::Viewport> = field(c, "viewports")
                     .and_then(|v| v.as_array())
@@ -2510,7 +3390,16 @@ impl VulkanSession {
                     unsafe { device.cmd_set_viewport(cmd, first, &vps) };
                 }
             }
-            "vkCmdSetScissor" | "vkCmdSetScissorWithCount" => {
+            "vkCmdSetViewportWithCount" => {
+                let vps: Vec<vk::Viewport> = field(c, "viewports")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().map(parse_viewport).collect())
+                    .unwrap_or_default();
+                if !vps.is_empty() {
+                    unsafe { self.dev.cmd_set_viewport_with_count(cmd, &vps) };
+                }
+            }
+            "vkCmdSetScissor" => {
                 let first = opt_u32(c, "firstScissor").unwrap_or(0);
                 let scs: Vec<vk::Rect2D> = field(c, "scissors")
                     .and_then(|v| v.as_array())
@@ -2520,8 +3409,92 @@ impl VulkanSession {
                     unsafe { device.cmd_set_scissor(cmd, first, &scs) };
                 }
             }
+            "vkCmdSetScissorWithCount" => {
+                let scs: Vec<vk::Rect2D> = field(c, "scissors")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().map(parse_rect2d).collect())
+                    .unwrap_or_default();
+                if !scs.is_empty() {
+                    unsafe { self.dev.cmd_set_scissor_with_count(cmd, &scs) };
+                }
+            }
+            "vkCmdSetCullMode" => {
+                let mode = vk::CullModeFlags::from_raw(opt_u32(c, "cullMode").unwrap_or(0));
+                unsafe { self.dev.cmd_set_cull_mode(cmd, mode) };
+            }
+            "vkCmdSetFrontFace" => {
+                let face = vk::FrontFace::from_raw(opt_i32(c, "frontFace").unwrap_or(0));
+                unsafe { self.dev.cmd_set_front_face(cmd, face) };
+            }
+            "vkCmdSetPrimitiveTopology" => {
+                let topo =
+                    vk::PrimitiveTopology::from_raw(opt_i32(c, "primitiveTopology").unwrap_or(3));
+                unsafe { self.dev.cmd_set_primitive_topology(cmd, topo) };
+            }
+            "vkCmdSetDepthTestEnable" => {
+                unsafe {
+                    self.dev
+                        .cmd_set_depth_test_enable(cmd, opt_bool(c, "depthTestEnable"))
+                };
+            }
+            "vkCmdSetDepthWriteEnable" => {
+                unsafe {
+                    self.dev
+                        .cmd_set_depth_write_enable(cmd, opt_bool(c, "depthWriteEnable"))
+                };
+            }
+            "vkCmdSetDepthCompareOp" => {
+                let op = vk::CompareOp::from_raw(opt_i32(c, "depthCompareOp").unwrap_or(1));
+                unsafe { self.dev.cmd_set_depth_compare_op(cmd, op) };
+            }
+            "vkCmdSetDepthBoundsTestEnable" => {
+                unsafe {
+                    self.dev
+                        .cmd_set_depth_bounds_test_enable(cmd, opt_bool(c, "depthBoundsTestEnable"))
+                };
+            }
+            "vkCmdSetDepthBounds" => {
+                let min_b = opt_f32(c, "minDepthBounds").unwrap_or(0.0);
+                let max_b = opt_f32(c, "maxDepthBounds").unwrap_or(1.0);
+                unsafe { device.cmd_set_depth_bounds(cmd, min_b, max_b) };
+            }
+            "vkCmdSetStencilTestEnable" => {
+                unsafe {
+                    self.dev
+                        .cmd_set_stencil_test_enable(cmd, opt_bool(c, "stencilTestEnable"))
+                };
+            }
+            "vkCmdSetStencilOp" => {
+                let face = vk::StencilFaceFlags::from_raw(opt_u32(c, "faceMask").unwrap_or(3));
+                let fail = vk::StencilOp::from_raw(opt_i32(c, "failOp").unwrap_or(0));
+                let pass = vk::StencilOp::from_raw(opt_i32(c, "passOp").unwrap_or(0));
+                let depth_fail = vk::StencilOp::from_raw(opt_i32(c, "depthFailOp").unwrap_or(0));
+                let cmp = vk::CompareOp::from_raw(opt_i32(c, "compareOp").unwrap_or(7));
+                unsafe {
+                    self.dev
+                        .cmd_set_stencil_op(cmd, face, fail, pass, depth_fail, cmp)
+                };
+            }
+            "vkCmdSetDepthBiasEnable" => {
+                unsafe {
+                    self.dev
+                        .cmd_set_depth_bias_enable(cmd, opt_bool(c, "depthBiasEnable"))
+                };
+            }
+            "vkCmdSetPrimitiveRestartEnable" => {
+                unsafe {
+                    self.dev.cmd_set_primitive_restart_enable(
+                        cmd,
+                        opt_bool(c, "primitiveRestartEnable"),
+                    )
+                };
+            }
             "vkCmdSetLineWidth" => {
-                let w = opt_f32(c, "lineWidth").unwrap_or(1.0);
+                let w = if self.dev.caps.wide_lines {
+                    opt_f32(c, "lineWidth").unwrap_or(1.0).max(0.01)
+                } else {
+                    1.0
+                };
                 unsafe { device.cmd_set_line_width(cmd, w) };
             }
             "vkCmdSetDepthBias" => unsafe {
@@ -2693,19 +3666,42 @@ impl VulkanSession {
                             .collect()
                     })
                     .unwrap_or_default();
-                if !data.is_empty() {
-                    unsafe { device.cmd_update_buffer(cmd, dst, offset, &data) };
+                let mut pos = 0usize;
+                while pos < data.len() {
+                    let chunk_len = (data.len() - pos).min(65_536) & !3;
+                    if chunk_len == 0 {
+                        break;
+                    }
+                    unsafe {
+                        device.cmd_update_buffer(
+                            cmd,
+                            dst,
+                            offset + pos as u64,
+                            &data[pos..pos + chunk_len],
+                        );
+                    }
+                    pos += chunk_len;
                 }
             }
             "vkCmdCopyBufferToImage" => {
                 let src = self.get_buffer(req_u32(c, "srcBuffer")?)?.buffer;
                 let dst_id = req_u32(c, "dstImage")?;
-                self.transition_image(device, cmd, dst_id, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
-                let dst = self.get_image(dst_id)?.image;
                 let regions: Vec<vk::BufferImageCopy> = field(c, "regions")
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().map(parse_buffer_image_copy).collect())
                     .unwrap_or_default();
+                for r in &regions {
+                    self.transition_image_mips(
+                        device,
+                        cmd,
+                        dst_id,
+                        r.image_subresource.mip_level,
+                        1,
+                        false,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    )?;
+                }
+                let dst = self.get_image(dst_id)?.image;
                 if !regions.is_empty() {
                     unsafe {
                         device.cmd_copy_buffer_to_image(
@@ -2720,13 +3716,23 @@ impl VulkanSession {
             }
             "vkCmdCopyImageToBuffer" => {
                 let src_id = req_u32(c, "srcImage")?;
-                self.transition_image(device, cmd, src_id, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-                let src = self.get_image(src_id)?.image;
                 let dst = self.get_buffer(req_u32(c, "dstBuffer")?)?.buffer;
                 let regions: Vec<vk::BufferImageCopy> = field(c, "regions")
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().map(parse_buffer_image_copy).collect())
                     .unwrap_or_default();
+                for r in &regions {
+                    self.transition_image_mips(
+                        device,
+                        cmd,
+                        src_id,
+                        r.image_subresource.mip_level,
+                        1,
+                        false,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    )?;
+                }
+                let src = self.get_image(src_id)?.image;
                 if !regions.is_empty() {
                     unsafe {
                         device.cmd_copy_image_to_buffer(
@@ -2742,78 +3748,225 @@ impl VulkanSession {
             "vkCmdCopyImage" => {
                 let src_id = req_u32(c, "srcImage")?;
                 let dst_id = req_u32(c, "dstImage")?;
-                self.transition_image(device, cmd, src_id, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-                self.transition_image(device, cmd, dst_id, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
-                let src = self.get_image(src_id)?.image;
-                let dst = self.get_image(dst_id)?.image;
                 let regions: Vec<vk::ImageCopy> = field(c, "regions")
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().map(parse_image_copy).collect())
                     .unwrap_or_default();
                 if !regions.is_empty() {
-                    unsafe {
-                        device.cmd_copy_image(
-                            cmd,
-                            src,
+                    let overlap = src_id == dst_id
+                        && regions
+                            .iter()
+                            .any(|r| r.src_subresource.mip_level == r.dst_subresource.mip_level);
+                    let (src_layout, dst_layout) = if overlap {
+                        for r in &regions {
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                src_id,
+                                r.src_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::GENERAL,
+                            )?;
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                dst_id,
+                                r.dst_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::GENERAL,
+                            )?;
+                        }
+                        (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
+                    } else {
+                        for r in &regions {
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                src_id,
+                                r.src_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            )?;
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                dst_id,
+                                r.dst_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            )?;
+                        }
+                        (
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            dst,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &regions,
-                        );
+                        )
+                    };
+                    let src = self.get_image(src_id)?.image;
+                    let dst = self.get_image(dst_id)?.image;
+                    unsafe {
+                        device.cmd_copy_image(cmd, src, src_layout, dst, dst_layout, &regions);
                     }
                 }
             }
             "vkCmdBlitImage" => {
                 let src_id = req_u32(c, "srcImage")?;
                 let dst_id = req_u32(c, "dstImage")?;
-                self.transition_image(device, cmd, src_id, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)?;
-                self.transition_image(device, cmd, dst_id, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
-                let src = self.get_image(src_id)?.image;
-                let dst = self.get_image(dst_id)?.image;
                 let filter = vk::Filter::from_raw(opt_i32(c, "filter").unwrap_or(1));
                 let regions: Vec<vk::ImageBlit> = field(c, "regions")
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().map(parse_image_blit).collect())
                     .unwrap_or_default();
                 if !regions.is_empty() {
+                    let overlap = src_id == dst_id
+                        && regions
+                            .iter()
+                            .any(|r| r.src_subresource.mip_level == r.dst_subresource.mip_level);
+                    let (src_layout, dst_layout) = if overlap {
+                        for r in &regions {
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                src_id,
+                                r.src_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::GENERAL,
+                            )?;
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                dst_id,
+                                r.dst_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::GENERAL,
+                            )?;
+                        }
+                        (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
+                    } else {
+                        for r in &regions {
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                src_id,
+                                r.src_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            )?;
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                dst_id,
+                                r.dst_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            )?;
+                        }
+                        (
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        )
+                    };
+                    let src = self.get_image(src_id)?.image;
+                    let dst = self.get_image(dst_id)?.image;
                     unsafe {
                         device.cmd_blit_image(
-                            cmd,
-                            src,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            dst,
-                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                            &regions,
-                            filter,
+                            cmd, src, src_layout, dst, dst_layout, &regions, filter,
                         );
+                    }
+                }
+            }
+            "vkCmdResolveImage" => {
+                let src_id = req_u32(c, "srcImage")?;
+                let dst_id = req_u32(c, "dstImage")?;
+                let regions: Vec<vk::ImageResolve> = field(c, "regions")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().map(parse_image_resolve).collect())
+                    .unwrap_or_default();
+                if !regions.is_empty() {
+                    let overlap = src_id == dst_id
+                        && regions
+                            .iter()
+                            .any(|r| r.src_subresource.mip_level == r.dst_subresource.mip_level);
+                    let (src_layout, dst_layout) = if overlap {
+                        self.transition_image(device, cmd, src_id, vk::ImageLayout::GENERAL)?;
+                        (vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL)
+                    } else {
+                        for r in &regions {
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                src_id,
+                                r.src_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            )?;
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                dst_id,
+                                r.dst_subresource.mip_level,
+                                1,
+                                false,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            )?;
+                        }
+                        (
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        )
+                    };
+                    let src = self.get_image(src_id)?.image;
+                    let dst = self.get_image(dst_id)?.image;
+                    unsafe {
+                        device.cmd_resolve_image(cmd, src, src_layout, dst, dst_layout, &regions);
                     }
                 }
             }
             "vkCmdClearColorImage" => {
                 let img_id = req_u32(c, "image")?;
-                self.transition_image(device, cmd, img_id, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
-                let img = self.get_image(img_id)?;
-                let color = parse_clear_color(c.get("color"));
+                let (vk_img, fmt, aspect, mips, layers) = {
+                    let img = self.get_image(img_id)?;
+                    (
+                        img.image,
+                        img.format,
+                        img.aspect,
+                        img.mip_levels,
+                        img.array_layers,
+                    )
+                };
+                let color = parse_clear_color_for_format(c.get("color"), fmt);
                 let ranges: Vec<vk::ImageSubresourceRange> = field(c, "ranges")
                     .and_then(|v| v.as_array())
                     .map(|a| {
                         a.iter()
-                            .map(|r| {
-                                parse_subresource_range(
-                                    Some(r),
-                                    img.aspect,
-                                    img.mip_levels,
-                                    img.array_layers,
-                                )
-                            })
+                            .map(|r| parse_subresource_range(Some(r), aspect, mips, layers))
                             .collect()
                     })
                     .unwrap_or_default();
+                for r in &ranges {
+                    self.transition_image_mips(
+                        device,
+                        cmd,
+                        img_id,
+                        r.base_mip_level,
+                        r.level_count,
+                        false,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    )?;
+                }
                 if !ranges.is_empty() {
                     unsafe {
                         device.cmd_clear_color_image(
                             cmd,
-                            img.image,
+                            vk_img,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             &color,
                             &ranges,
@@ -2821,16 +3974,167 @@ impl VulkanSession {
                     }
                 }
             }
+            "vkCmdClearDepthStencilImage" => {
+                let img_id = req_u32(c, "image")?;
+                let (vk_img, aspect, mips, layers) = {
+                    let img = self.get_image(img_id)?;
+                    (img.image, img.aspect, img.mip_levels, img.array_layers)
+                };
+                let ds_obj = c.get("depthStencil");
+                let ds_val = vk::ClearDepthStencilValue {
+                    depth: ds_obj.and_then(|d| opt_f32(d, "depth")).unwrap_or(1.0),
+                    stencil: ds_obj.and_then(|d| opt_u32(d, "stencil")).unwrap_or(0),
+                };
+                let ranges: Vec<vk::ImageSubresourceRange> = field(c, "ranges")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .map(|r| parse_subresource_range(Some(r), aspect, mips, layers))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for r in &ranges {
+                    self.transition_image_mips(
+                        device,
+                        cmd,
+                        img_id,
+                        r.base_mip_level,
+                        r.level_count,
+                        false,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    )?;
+                }
+                if !ranges.is_empty() {
+                    unsafe {
+                        device.cmd_clear_depth_stencil_image(
+                            cmd,
+                            vk_img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &ds_val,
+                            &ranges,
+                        );
+                    }
+                }
+            }
+            "vkCmdClearAttachments" => {
+                let rp_formats = self
+                    .active_render_pass
+                    .and_then(|(rp_id, _)| self.render_passes.get(&rp_id))
+                    .map(|rp| rp.attachment_formats.clone())
+                    .unwrap_or_default();
+                let atts: Vec<vk::ClearAttachment> = field(c, "attachments")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|a| {
+                                let aspect_mask = vk::ImageAspectFlags::from_raw(
+                                    opt_u32(a, "aspectMask").unwrap_or(1),
+                                );
+                                let color_attachment = opt_u32(a, "colorAttachment").unwrap_or(0);
+                                let clear_value = if aspect_mask.intersects(
+                                    vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+                                ) && !aspect_mask
+                                    .contains(vk::ImageAspectFlags::COLOR)
+                                {
+                                    a.get("clearValue")
+                                        .map(|cv| {
+                                            parse_clear_value_for_format(
+                                                cv,
+                                                vk::Format::D32_SFLOAT_S8_UINT,
+                                            )
+                                        })
+                                        .unwrap_or_default()
+                                } else {
+                                    let fmt = rp_formats
+                                        .get(color_attachment as usize)
+                                        .copied()
+                                        .unwrap_or(vk::Format::R8G8B8A8_UNORM);
+                                    a.get("clearValue")
+                                        .map(|cv| parse_clear_value_for_format(cv, fmt))
+                                        .unwrap_or_default()
+                                };
+                                vk::ClearAttachment {
+                                    aspect_mask,
+                                    color_attachment,
+                                    clear_value,
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let rects: Vec<vk::ClearRect> = field(c, "rects")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|r| vk::ClearRect {
+                                rect: r.get("rect").map(parse_rect2d).unwrap_or_default(),
+                                base_array_layer: opt_u32(r, "baseArrayLayer").unwrap_or(0),
+                                layer_count: opt_u32(r, "layerCount").unwrap_or(1).max(1),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !atts.is_empty() && !rects.is_empty() {
+                    unsafe { device.cmd_clear_attachments(cmd, &atts, &rects) };
+                }
+            }
             "vkCmdPipelineBarrier" | "vkCmdPipelineBarrier2" => {
-                // Issue a conservative full memory barrier so cross-pass GPU hazards stay ordered.
+                // Honor requested image layout transitions outside render passes using tracked
+                // per-mip host layouts so sampled/storage/depth attachments match what shaders expect.
+                if self.active_render_pass.is_none() {
+                    let barriers_arr = field(c, "imageMemoryBarriers")
+                        .and_then(|v| v.as_array())
+                        .or_else(|| {
+                            field(c, "dependencyInfo")
+                                .and_then(|d| field(d, "imageMemoryBarriers"))
+                                .and_then(|v| v.as_array())
+                        });
+                    if let Some(arr) = barriers_arr {
+                        for b in arr {
+                            let Some(img_id) = opt_u32(b, "image").filter(|&id| id != 0) else {
+                                continue;
+                            };
+                            let Ok(img) = self.get_image(img_id) else {
+                                continue;
+                            };
+                            let (aspect, mips, layers) =
+                                (img.aspect, img.mip_levels, img.array_layers);
+                            let raw_old = opt_i32(b, "oldLayout").unwrap_or(0);
+                            let raw_new = opt_i32(b, "newLayout")
+                                .unwrap_or(vk::ImageLayout::GENERAL.as_raw());
+                            let new_layout = self.sanitize_layout(raw_new);
+                            let range = parse_subresource_range(
+                                b.get("subresourceRange"),
+                                aspect,
+                                mips,
+                                layers,
+                            );
+                            self.transition_image_mips(
+                                device,
+                                cmd,
+                                img_id,
+                                range.base_mip_level,
+                                range.level_count,
+                                raw_old == vk::ImageLayout::UNDEFINED.as_raw(),
+                                new_layout,
+                            )?;
+                        }
+                    }
+                }
+                // Issue a conservative memory barrier so cross-pass GPU hazards stay ordered.
                 let barrier = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                     .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+                let stages = if self.active_render_pass.is_some() {
+                    vk::PipelineStageFlags::ALL_GRAPHICS
+                } else {
+                    vk::PipelineStageFlags::ALL_COMMANDS
+                };
                 unsafe {
                     device.cmd_pipeline_barrier(
                         cmd,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
-                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        stages,
+                        stages,
                         vk::DependencyFlags::empty(),
                         &barrier,
                         &[],
@@ -2917,14 +4221,8 @@ impl VulkanSession {
                     );
                 }
             }
-            "vkCmdSetEvent"
-            | "vkCmdResetEvent"
-            | "vkCmdWaitEvents"
-            | "vkCmdSetEvent2"
-            | "vkCmdResetEvent2"
-            | "vkCmdWaitEvents2"
-            | "vkCmdSetPrimitiveRestartEnable"
-            | "vkCmdSetDepthBoundsTestEnable" => {}
+            "vkCmdSetEvent" | "vkCmdResetEvent" | "vkCmdWaitEvents" | "vkCmdSetEvent2"
+            | "vkCmdResetEvent2" | "vkCmdWaitEvents2" => {}
             other => {
                 bail!("unsupported Vulkan command {other:?}");
             }
@@ -2942,13 +4240,23 @@ impl VulkanSession {
                 img.extent.width,
                 img.extent.height,
                 img.format,
-                img.layout,
+                img.mip_layouts
+                    .first()
+                    .copied()
+                    .unwrap_or(vk::ImageLayout::UNDEFINED),
                 img.aspect,
             )
         };
-        let stride = width * 4;
+        let bpp = format_texel_bytes(format);
+        let stride = width * bpp;
         let total = (stride as u64) * (height as u64);
-        let need_pixels = readback || self.display.is_enabled();
+        // When a Wayland/DRM compositor (`virtio-gpu`) owns the desktop scanout and the guest ICD
+        // requests `readback=1` (wl_shm / XCB window compositing), return pixels directly to the
+        // guest without overriding the compositor's full-screen scanout.
+        let present_to_display = self.display.is_enabled()
+            && bpp == 4
+            && (!readback || !self.display.has_virtio_scanout());
+        let need_pixels = readback || present_to_display;
 
         let pixels = if need_pixels && total > 0 {
             let dev = self.dev.clone();
@@ -3004,8 +4312,10 @@ impl VulkanSession {
                 }
                 Ok(())
             })?;
-            if let Some(img) = self.images.get_mut(&img_id) {
-                img.layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+            if let Some(img) = self.images.get_mut(&img_id)
+                && let Some(slot) = img.mip_layouts.first_mut()
+            {
+                *slot = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
             }
             let mut buf = vec![0u8; total as usize];
             let exec = self.dev.exec.lock().unwrap();
@@ -3018,7 +4328,7 @@ impl VulkanSession {
         };
 
         self.stats.presents.fetch_add(1, Ordering::Relaxed);
-        if self.display.is_enabled() && !pixels.is_empty() {
+        if present_to_display && !pixels.is_empty() {
             let fourcc = match format {
                 vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => FOURCC_ABGR8888,
                 _ => FOURCC_XRGB8888,
@@ -3066,7 +4376,7 @@ impl VulkanSession {
                 } else if let Some(fb) = self.framebuffers.remove(&id) {
                     self.dev.device.destroy_framebuffer(fb.framebuffer, None);
                 } else if let Some(rp) = self.render_passes.remove(&id) {
-                    self.dev.device.destroy_render_pass(rp, None);
+                    self.dev.device.destroy_render_pass(rp.render_pass, None);
                 } else if let Some(pl) = self.pipeline_layouts.remove(&id) {
                     self.dev.device.destroy_pipeline_layout(pl, None);
                 } else if let Some(sl) = self.set_layouts.remove(&id) {
@@ -3092,8 +4402,8 @@ impl VulkanSession {
                     self.dev.device.free_memory(buf.memory, None);
                 } else if let Some(qp) = self.query_pools.remove(&id) {
                     self.dev.device.destroy_query_pool(qp.pool, None);
-                } else {
-                    self.descriptor_sets.remove(&id);
+                } else if let Some((ds, pool, _)) = self.descriptor_sets.remove(&id) {
+                    let _ = self.dev.device.free_descriptor_sets(pool, &[ds]);
                 }
             }
         }
@@ -3157,15 +4467,17 @@ impl VulkanSession {
     fn parse_rendering_attachment(
         &self,
         a: &Value,
+        is_depth_stencil: bool,
     ) -> Result<vk::RenderingAttachmentInfo<'static>> {
         let vid = opt_u32(a, "imageView").unwrap_or(0);
-        let view = if vid == 0 {
-            vk::ImageView::null()
+        let (view, view_fmt) = if vid == 0 {
+            (vk::ImageView::null(), vk::Format::UNDEFINED)
         } else {
-            self.image_views
+            let iv = self
+                .image_views
                 .get(&vid)
-                .ok_or_else(|| format_err!("unknown imageView {vid}"))?
-                .view
+                .ok_or_else(|| format_err!("unknown imageView {vid}"))?;
+            (iv.view, iv.format)
         };
         let rvid = opt_u32(a, "resolveImageView").unwrap_or(0);
         let rview = if rvid == 0 {
@@ -3176,18 +4488,26 @@ impl VulkanSession {
                 .ok_or_else(|| format_err!("unknown resolveImageView {rvid}"))?
                 .view
         };
+        let default_layout = if is_depth_stencil {
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL.as_raw()
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw()
+        };
+        let clear_fmt = if is_depth_stencil {
+            vk::Format::D32_SFLOAT_S8_UINT
+        } else {
+            view_fmt
+        };
         Ok(vk::RenderingAttachmentInfo::default()
             .image_view(view)
-            .image_layout(vk::ImageLayout::from_raw(
-                opt_i32(a, "imageLayout").unwrap_or(2),
-            ))
+            .image_layout(self.sanitize_layout(opt_i32(a, "imageLayout").unwrap_or(default_layout)))
             .resolve_mode(vk::ResolveModeFlags::from_raw(
                 opt_u32(a, "resolveMode").unwrap_or(0),
             ))
             .resolve_image_view(rview)
-            .resolve_image_layout(vk::ImageLayout::from_raw(
-                opt_i32(a, "resolveImageLayout").unwrap_or(2),
-            ))
+            .resolve_image_layout(
+                self.sanitize_layout(opt_i32(a, "resolveImageLayout").unwrap_or(default_layout)),
+            )
             .load_op(vk::AttachmentLoadOp::from_raw(
                 opt_i32(a, "loadOp").unwrap_or(0),
             ))
@@ -3196,7 +4516,7 @@ impl VulkanSession {
             ))
             .clear_value(
                 a.get("clearValue")
-                    .map(parse_clear_value)
+                    .map(|cv| parse_clear_value_for_format(cv, clear_fmt))
                     .unwrap_or_default(),
             ))
     }
@@ -3216,7 +4536,7 @@ impl Drop for VulkanSession {
                 self.dev.device.destroy_framebuffer(fb.framebuffer, None);
             }
             for (_, rp) in self.render_passes.drain() {
-                self.dev.device.destroy_render_pass(rp, None);
+                self.dev.device.destroy_render_pass(rp.render_pass, None);
             }
             for (_, pl) in self.pipeline_layouts.drain() {
                 self.dev.device.destroy_pipeline_layout(pl, None);
@@ -3609,10 +4929,13 @@ fn serve_kwvk_stream<S: Read + Write>(
         let Some((json_val, bin_slice)) = read_kwvk_frame(&mut stream, &mut frame_buf) else {
             break;
         };
-        if let Some((reply_json, reply_bin)) = session.handle_message(&json_val, bin_slice)
-            && write_kwvk_frame(&mut stream, &reply_json, &reply_bin).is_err()
-        {
-            break;
+        if let Some((reply_json, reply_bin)) = session.handle_message(&json_val, bin_slice) {
+            if write_kwvk_frame(&mut stream, &reply_json, &reply_bin).is_err() {
+                break;
+            }
+            if session.is_lost() {
+                break;
+            }
         }
     }
 }
@@ -3722,9 +5045,15 @@ fn cstr_to_string(arr: &[std::ffi::c_char]) -> String {
         .into_owned()
 }
 
+fn is_creation_op(op: &str) -> bool {
+    op.starts_with("vkCreate") || op == "vkAllocateDescriptorSets"
+}
+
 fn format_aspect(fmt: vk::Format) -> vk::ImageAspectFlags {
     match fmt {
-        vk::Format::D16_UNORM | vk::Format::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
+        vk::Format::D16_UNORM | vk::Format::X8_D24_UNORM_PACK32 | vk::Format::D32_SFLOAT => {
+            vk::ImageAspectFlags::DEPTH
+        }
         vk::Format::S8_UINT => vk::ImageAspectFlags::STENCIL,
         vk::Format::D16_UNORM_S8_UINT
         | vk::Format::D24_UNORM_S8_UINT
@@ -3733,6 +5062,99 @@ fn format_aspect(fmt: vk::Format) -> vk::ImageAspectFlags {
         }
         _ => vk::ImageAspectFlags::COLOR,
     }
+}
+
+fn format_has_srgb_twin(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::R8G8B8A8_UNORM
+            | vk::Format::R8G8B8A8_SRGB
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::B8G8R8A8_SRGB
+            | vk::Format::A8B8G8R8_UNORM_PACK32
+            | vk::Format::A8B8G8R8_SRGB_PACK32
+            | vk::Format::BC1_RGBA_UNORM_BLOCK
+            | vk::Format::BC1_RGBA_SRGB_BLOCK
+            | vk::Format::BC2_UNORM_BLOCK
+            | vk::Format::BC2_SRGB_BLOCK
+            | vk::Format::BC3_UNORM_BLOCK
+            | vk::Format::BC3_SRGB_BLOCK
+            | vk::Format::BC7_UNORM_BLOCK
+            | vk::Format::BC7_SRGB_BLOCK
+    )
+}
+
+fn format_texel_bytes(fmt: vk::Format) -> u32 {
+    match fmt {
+        vk::Format::R16G16B16A16_UNORM
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R16G16B16A16_SFLOAT => 8,
+        vk::Format::R32G32B32A32_UINT
+        | vk::Format::R32G32B32A32_SINT
+        | vk::Format::R32G32B32A32_SFLOAT => 16,
+        _ => 4,
+    }
+}
+
+fn format_is_depth_stencil(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::D16_UNORM
+            | vk::Format::X8_D24_UNORM_PACK32
+            | vk::Format::D32_SFLOAT
+            | vk::Format::S8_UINT
+            | vk::Format::D16_UNORM_S8_UINT
+            | vk::Format::D24_UNORM_S8_UINT
+            | vk::Format::D32_SFLOAT_S8_UINT
+    )
+}
+
+fn format_is_sint(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::R8_SINT
+            | vk::Format::R8G8_SINT
+            | vk::Format::R8G8B8_SINT
+            | vk::Format::B8G8R8_SINT
+            | vk::Format::R8G8B8A8_SINT
+            | vk::Format::B8G8R8A8_SINT
+            | vk::Format::A8B8G8R8_SINT_PACK32
+            | vk::Format::A2R10G10B10_SINT_PACK32
+            | vk::Format::A2B10G10R10_SINT_PACK32
+            | vk::Format::R16_SINT
+            | vk::Format::R16G16_SINT
+            | vk::Format::R16G16B16_SINT
+            | vk::Format::R16G16B16A16_SINT
+            | vk::Format::R32_SINT
+            | vk::Format::R32G32_SINT
+            | vk::Format::R32G32B32_SINT
+            | vk::Format::R32G32B32A32_SINT
+    )
+}
+
+fn format_is_uint(fmt: vk::Format) -> bool {
+    matches!(
+        fmt,
+        vk::Format::R8_UINT
+            | vk::Format::R8G8_UINT
+            | vk::Format::R8G8B8_UINT
+            | vk::Format::B8G8R8_UINT
+            | vk::Format::R8G8B8A8_UINT
+            | vk::Format::B8G8R8A8_UINT
+            | vk::Format::A8B8G8R8_UINT_PACK32
+            | vk::Format::A2R10G10B10_UINT_PACK32
+            | vk::Format::A2B10G10R10_UINT_PACK32
+            | vk::Format::R16_UINT
+            | vk::Format::R16G16_UINT
+            | vk::Format::R16G16B16_UINT
+            | vk::Format::R16G16B16A16_UINT
+            | vk::Format::R32_UINT
+            | vk::Format::R32G32_UINT
+            | vk::Format::R32G32B32_UINT
+            | vk::Format::R32G32B32A32_UINT
+    )
 }
 
 fn parse_component_mapping(v: Option<&Value>) -> vk::ComponentMapping {
@@ -3787,13 +5209,6 @@ fn parse_subresource_layers(v: Option<&Value>) -> vk::ImageSubresourceLayers {
         mip_level: opt_u32(o, "mipLevel").unwrap_or(0),
         base_array_layer: opt_u32(o, "baseArrayLayer").unwrap_or(0),
         layer_count: opt_u32(o, "layerCount").unwrap_or(1),
-    }
-}
-
-fn parse_attachment_ref(v: &Value) -> vk::AttachmentReference {
-    vk::AttachmentReference {
-        attachment: opt_u32(v, "attachment").unwrap_or(vk::ATTACHMENT_UNUSED),
-        layout: vk::ImageLayout::from_raw(opt_i32(v, "layout").unwrap_or(2)),
     }
 }
 
@@ -3864,35 +5279,67 @@ fn parse_stencil_op(v: Option<&Value>) -> vk::StencilOpState {
     }
 }
 
-fn parse_clear_color(v: Option<&Value>) -> vk::ClearColorValue {
+fn parse_clear_color_for_format(v: Option<&Value>, fmt: vk::Format) -> vk::ClearColorValue {
     let Some(o) = v else {
         return vk::ClearColorValue { float32: [0.0; 4] };
     };
+    let parse_f32 = |arr: &[Value]| vk::ClearColorValue {
+        float32: [
+            arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            arr.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+        ],
+    };
+    let parse_i32 = |arr: &[Value]| vk::ClearColorValue {
+        int32: [
+            arr.first().and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            arr.get(1).and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            arr.get(2).and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            arr.get(3).and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+        ],
+    };
+    let parse_u32 = |arr: &[Value]| vk::ClearColorValue {
+        uint32: [
+            arr.first().and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            arr.get(1).and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            arr.get(2).and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+            arr.get(3).and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        ],
+    };
+    if format_is_sint(fmt) {
+        if let Some(arr) = o.get("int32").and_then(|a| a.as_array()) {
+            return parse_i32(arr);
+        }
+        if let Some(arr) = o.get("uint32").and_then(|a| a.as_array()) {
+            return parse_u32(arr);
+        }
+    } else if format_is_uint(fmt) {
+        if let Some(arr) = o.get("uint32").and_then(|a| a.as_array()) {
+            return parse_u32(arr);
+        }
+        if let Some(arr) = o.get("int32").and_then(|a| a.as_array()) {
+            return parse_i32(arr);
+        }
+    }
     if let Some(arr) = o.get("float32").and_then(|a| a.as_array()) {
-        return vk::ClearColorValue {
-            float32: [
-                arr.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                arr.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                arr.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
-                arr.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
-            ],
-        };
+        return parse_f32(arr);
     }
     if let Some(arr) = o.get("uint32").and_then(|a| a.as_array()) {
-        return vk::ClearColorValue {
-            uint32: [
-                arr.first().and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-                arr.get(1).and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-                arr.get(2).and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-                arr.get(3).and_then(|x| x.as_u64()).unwrap_or(0) as u32,
-            ],
-        };
+        return parse_u32(arr);
+    }
+    if let Some(arr) = o.get("int32").and_then(|a| a.as_array()) {
+        return parse_i32(arr);
     }
     vk::ClearColorValue { float32: [0.0; 4] }
 }
 
-fn parse_clear_value(v: &Value) -> vk::ClearValue {
-    if let Some(ds) = v.get("depthStencil") {
+fn parse_clear_value_for_format(v: &Value, fmt: vk::Format) -> vk::ClearValue {
+    // Per kwvk protocol: `libvulkan_kw.so` serializes the full C `VkClearValue` union with BOTH
+    // `"color"` and `"depthStencil"` keys present simultaneously, so pick by attachment format!
+    let want_ds = format_is_depth_stencil(fmt)
+        || (v.get("color").is_none() && v.get("depthStencil").is_some());
+    if want_ds && let Some(ds) = v.get("depthStencil") {
         return vk::ClearValue {
             depth_stencil: vk::ClearDepthStencilValue {
                 depth: opt_f32(ds, "depth").unwrap_or(1.0),
@@ -3901,7 +5348,17 @@ fn parse_clear_value(v: &Value) -> vk::ClearValue {
         };
     }
     vk::ClearValue {
-        color: parse_clear_color(v.get("color")),
+        color: parse_clear_color_for_format(v.get("color"), fmt),
+    }
+}
+
+fn parse_image_resolve(r: &Value) -> vk::ImageResolve {
+    vk::ImageResolve {
+        src_subresource: parse_subresource_layers(r.get("srcSubresource")),
+        src_offset: parse_offset3d(r.get("srcOffset")),
+        dst_subresource: parse_subresource_layers(r.get("dstSubresource")),
+        dst_offset: parse_offset3d(r.get("dstOffset")),
+        extent: parse_extent3d(r.get("extent")),
     }
 }
 
@@ -4103,6 +5560,509 @@ mod tests {
         assert_ne!(
             frame0.pixels, frame1.pixels,
             "animated compute frames at t=0 and t=1.5 must differ"
+        );
+    }
+
+    #[test]
+    fn native_ash_vulkan_render_pass_union_clear_barriers_mip_blit_and_wsi_coexistence() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let display = DisplayHost::new(true, DisplaySize::default());
+        // Simulate an active Wayland/Sway virtio-gpu compositor owning scanout 0.
+        display.set_virtio_scanout(Some(crate::display::ExternalScanout {
+            kind: crate::display::DisplaySourceKind::VirtioGpu,
+            mode: crate::display::DisplayMode {
+                width: 4,
+                height: 4,
+                stride: 16,
+                format: FOURCC_XRGB8888,
+            },
+            offset: 0,
+            pixels: Arc::new(Mutex::new(vec![0x42u8; 4 * 4 * 4])),
+        }));
+        assert!(display.has_virtio_scanout());
+
+        let mut sess = VulkanSession::new(dev, display.clone());
+
+        // 1. Create a 2-mip B8G8R8A8_UNORM color image + sRGB twin view + D32_SFLOAT depth image.
+        assert!(
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImage",
+                    "id": 100,
+                    "imageType": 1,
+                    "format": vk::Format::B8G8R8A8_UNORM.as_raw(),
+                    "extent": {"width": 4, "height": 4, "depth": 1},
+                    "mipLevels": 2,
+                    "arrayLayers": 1,
+                    "samples": 1,
+                    "usage": 16 | 4 | 1 | 2 // COLOR_ATTACHMENT | SAMPLED | TRANSFER_SRC | TRANSFER_DST
+                }),
+                &[],
+            )
+            .is_none()
+        );
+        // Verify MUTABLE_FORMAT allows an sRGB view on the UNORM swapchain image.
+        assert!(
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImageView",
+                    "id": 101,
+                    "image": 100,
+                    "viewType": 1,
+                    "format": vk::Format::B8G8R8A8_SRGB.as_raw(),
+                    "subresourceRange": {"aspectMask": 1, "baseMipLevel": 0, "levelCount": 1, "baseArrayLayer": 0, "layerCount": 1}
+                }),
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImageView",
+                    "id": 102,
+                    "image": 100,
+                    "viewType": 1,
+                    "format": vk::Format::B8G8R8A8_UNORM.as_raw(),
+                    "subresourceRange": {"aspectMask": 1, "baseMipLevel": 0, "levelCount": 1, "baseArrayLayer": 0, "layerCount": 1}
+                }),
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImage",
+                    "id": 103,
+                    "imageType": 1,
+                    "format": vk::Format::D32_SFLOAT.as_raw(),
+                    "extent": {"width": 4, "height": 4, "depth": 1},
+                    "mipLevels": 1,
+                    "arrayLayers": 1,
+                    "samples": 1,
+                    "usage": 32 // DEPTH_STENCIL_ATTACHMENT
+                }),
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImageView",
+                    "id": 104,
+                    "image": 103,
+                    "viewType": 1,
+                    "format": vk::Format::D32_SFLOAT.as_raw(),
+                    "subresourceRange": {"aspectMask": 2, "baseMipLevel": 0, "levelCount": 1, "baseArrayLayer": 0, "layerCount": 1}
+                }),
+                &[],
+            )
+            .is_none()
+        );
+
+        // 2. RenderPass with VK_IMAGE_LAYOUT_PRESENT_SRC_KHR (1000001002) as finalLayout.
+        assert!(
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateRenderPass",
+                    "id": 110,
+                    "attachments": [
+                        {
+                            "format": vk::Format::B8G8R8A8_UNORM.as_raw(),
+                            "samples": 1,
+                            "loadOp": 1, // CLEAR
+                            "storeOp": 0, // STORE
+                            "initialLayout": 0, // UNDEFINED
+                            "finalLayout": vk::ImageLayout::PRESENT_SRC_KHR.as_raw()
+                        },
+                        {
+                            "format": vk::Format::D32_SFLOAT.as_raw(),
+                            "samples": 1,
+                            "loadOp": 1, // CLEAR
+                            "storeOp": 1, // DONT_CARE
+                            "initialLayout": 0,
+                            "finalLayout": vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL.as_raw()
+                        }
+                    ],
+                    "subpasses": [{
+                        "pipelineBindPoint": 0,
+                        "colorAttachments": [{"attachment": 0, "layout": 2}],
+                        "depthStencilAttachment": {"attachment": 1, "layout": 3}
+                    }]
+                }),
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateFramebuffer",
+                    "id": 111,
+                    "renderPass": 110,
+                    "attachments": [102, 104],
+                    "width": 4,
+                    "height": 4,
+                    "layers": 1
+                }),
+                &[],
+            )
+            .is_none()
+        );
+
+        // 3. Submit RenderPass with libvulkan_kw.so's C-union clearValues (BOTH color + depthStencil!),
+        //    plus vkCmdClearAttachments on top-left 2x2, pipeline barrier with PRESENT_SRC_KHR,
+        //    and a same-image mip 0 -> mip 1 blit!
+        let (sub_reply, _) = sess
+            .handle_message(
+                &json!({
+                    "op": "vkQueueSubmit",
+                    "r": 10,
+                    "cmds": [
+                        {
+                            "c": "vkCmdBeginRenderPass",
+                            "renderPass": 110,
+                            "framebuffer": 111,
+                            "renderArea": {"offset": {"x": 0, "y": 0}, "extent": {"width": 4, "height": 4}},
+                            "clearValues": [
+                                {
+                                    "color": {"float32": [0.0, 0.5, 1.0, 1.0], "int32": [0, 0, 0, 0], "uint32": [0, 0, 0, 0]},
+                                    "depthStencil": {"depth": 0.0, "stencil": 0}
+                                },
+                                {
+                                    "color": {"float32": [1.0, 0.0, 0.0, 0.0]},
+                                    "depthStencil": {"depth": 1.0, "stencil": 0}
+                                }
+                            ]
+                        },
+                        {
+                            "c": "vkCmdClearAttachments",
+                            "attachments": [{
+                                "aspectMask": 1,
+                                "colorAttachment": 0,
+                                "clearValue": {
+                                    "color": {"float32": [1.0, 0.0, 0.0, 1.0]},
+                                    "depthStencil": {"depth": 1.0, "stencil": 0}
+                                }
+                            }],
+                            "rects": [{
+                                "rect": {"offset": {"x": 0, "y": 0}, "extent": {"width": 2, "height": 2}},
+                                "baseArrayLayer": 0,
+                                "layerCount": 1
+                            }]
+                        },
+                        {"c": "vkCmdEndRenderPass"},
+                        {
+                            "c": "vkCmdPipelineBarrier",
+                            "imageMemoryBarriers": [{
+                                "image": 100,
+                                "oldLayout": vk::ImageLayout::PRESENT_SRC_KHR.as_raw(),
+                                "newLayout": vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw(),
+                                "subresourceRange": {"aspectMask": 1, "baseMipLevel": 0, "levelCount": 1, "baseArrayLayer": 0, "layerCount": 1}
+                            }]
+                        },
+                        {
+                            "c": "vkCmdBlitImage",
+                            "srcImage": 100,
+                            "dstImage": 100,
+                            "filter": 1,
+                            "regions": [{
+                                "srcSubresource": {"aspectMask": 1, "mipLevel": 0, "baseArrayLayer": 0, "layerCount": 1},
+                                "srcOffsets": [{"x": 0, "y": 0, "z": 0}, {"x": 4, "y": 4, "z": 1}],
+                                "dstSubresource": {"aspectMask": 1, "mipLevel": 1, "baseArrayLayer": 0, "layerCount": 1},
+                                "dstOffsets": [{"x": 0, "y": 0, "z": 0}, {"x": 2, "y": 2, "z": 1}]
+                            }]
+                        }
+                    ]
+                }),
+                &[],
+            )
+            .expect("submit reply");
+        assert!(sub_reply.get("err").is_none(), "submit failed: {sub_reply}");
+
+        // 4. Present with readback=1 while virtio-gpu scanout is active:
+        //    must return BGRA pixels cleanly WITHOUT overriding DisplayHost's virtio-gpu scanout!
+        let (pres_reply, pixels) = sess
+            .handle_message(
+                &json!({"op": "present", "r": 11, "image": 100, "readback": 1}),
+                &[],
+            )
+            .expect("present reply");
+        assert!(
+            pres_reply.get("err").is_none(),
+            "present failed: {pres_reply}"
+        );
+        assert_eq!(pixels.len(), 4 * 4 * 4);
+        // Top-left (0,0) cleared to red -> BGRA = [0, 0, 255, 255]
+        assert_eq!(&pixels[0..4], &[0, 0, 255, 255]);
+        // Bottom-right (3,3) cleared to (0.0, 0.5, 1.0, 1.0) -> BGRA = [255, ~128, 0, 255]
+        let br = (3 * 4 + 3) * 4;
+        assert_eq!(pixels[br], 255); // B (verifies union bug did not zero B!)
+        assert!((pixels[br + 1] as i32 - 128).abs() <= 1); // G
+        assert_eq!(pixels[br + 2], 0); // R
+        assert_eq!(pixels[br + 3], 255); // A (verifies union bug did not zero A!)
+        assert_eq!(
+            display.stats().vulkan_presents,
+            0,
+            "readback present must not clobber active virtio-gpu Wayland scanout"
+        );
+
+        sess.handle_message(
+            &json!({"op": "destroy", "ids": [111, 110, 104, 103, 102, 101, 100]}),
+            &[],
+        );
+    }
+
+    #[test]
+    fn native_ash_vulkan_extended_dynamic_state_queries_null_desc_and_lost_device() {
+        let Ok(dev) = VulkanDevice::new() else {
+            return;
+        };
+        let display = DisplayHost::new(false, DisplaySize::default());
+        let mut sess = VulkanSession::new(dev.clone(), display);
+
+        // 1. 4-byte-widened writeBuffer/readBuffer on a 5-byte buffer (ICD diff alignment).
+        sess.handle_message(
+            &json!({"op": "vkCreateBuffer", "id": 200, "size": 5, "usage": 16 | 128}),
+            &[],
+        );
+        let widened = [1u8, 2, 3, 4, 5, 0, 0, 0];
+        assert!(
+            sess.handle_message(
+                &json!({"op": "writeBuffer", "buffer": 200, "offset": 0}),
+                &widened,
+            )
+            .is_none()
+        );
+        let (rr, rb) = sess
+            .handle_message(
+                &json!({"op": "readBuffer", "r": 1, "buffer": 200, "offset": 0, "size": 8}),
+                &[],
+            )
+            .expect("readBuffer");
+        assert!(rr.get("err").is_none(), "readBuffer failed: {rr}");
+        assert_eq!(rb, widened);
+
+        // 2. Descriptor set write skipping null buffer (0) alongside a live buffer + free on destroy.
+        sess.handle_message(
+            &json!({
+                "op": "vkCreateDescriptorSetLayout",
+                "id": 201,
+                "bindings": [{"binding": 0, "descriptorType": 7, "descriptorCount": 2, "stageFlags": 0x20}]
+            }),
+            &[],
+        );
+        sess.handle_message(
+            &json!({"op": "vkAllocateDescriptorSets", "sets": [{"id": 202, "layout": 201}]}),
+            &[],
+        );
+        assert!(
+            sess.handle_message(
+                &json!({
+                    "op": "vkUpdateDescriptorSets",
+                    "descriptorWrites": [{
+                        "dstSet": 202,
+                        "dstBinding": 0,
+                        "dstArrayElement": 0,
+                        "descriptorType": 7,
+                        "bufferInfo": [
+                            {"buffer": 0, "offset": 0, "range": -1},
+                            {"buffer": 200, "offset": 0, "range": -1}
+                        ]
+                    }]
+                }),
+                &[],
+            )
+            .is_none()
+        );
+
+        // 3. Query pool: unwritten query 1 must return available=0 immediately without hanging.
+        if dev.caps.timestamp_query {
+            sess.handle_message(
+                &json!({"op": "vkCreateQueryPool", "id": 210, "queryType": 2, "queryCount": 2}),
+                &[],
+            );
+            sess.handle_message(
+                &json!({"op": "vkResetQueryPool", "queryPool": 210, "firstQuery": 0, "queryCount": 2}),
+                &[],
+            );
+            let (ts_sub, _) = sess
+                .handle_message(
+                    &json!({
+                        "op": "vkQueueSubmit",
+                        "r": 2,
+                        "cmds": [{"c": "vkCmdWriteTimestamp", "pipelineStage": 0x10000, "queryPool": 210, "query": 0}]
+                    }),
+                    &[],
+                )
+                .expect("ts submit");
+            assert!(ts_sub.get("err").is_none(), "ts submit failed: {ts_sub}");
+            let (qres, qbin) = sess
+                .handle_message(
+                    &json!({"op": "getQueryPoolResults", "r": 3, "queryPool": 210, "firstQuery": 0, "queryCount": 2}),
+                    &[],
+                )
+                .expect("query results");
+            assert!(qres.get("err").is_none(), "query failed: {qres}");
+            assert_eq!(qres["available"], json!([1, 0]));
+            assert_eq!(qbin.len(), 16);
+        }
+
+        // 4. Dynamic rendering + depth/stencil clear + extended dynamic state + bindVertexBuffers2 + resolveImage.
+        if dev.info.dynamic_rendering {
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImage",
+                    "id": 220,
+                    "imageType": 1,
+                    "format": vk::Format::R8G8B8A8_UNORM.as_raw(),
+                    "extent": {"width": 4, "height": 4, "depth": 1},
+                    "mipLevels": 1,
+                    "arrayLayers": 1,
+                    "samples": 4,
+                    "usage": 16 | 1 | 2
+                }),
+                &[],
+            );
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImage",
+                    "id": 221,
+                    "imageType": 1,
+                    "format": vk::Format::R8G8B8A8_UNORM.as_raw(),
+                    "extent": {"width": 4, "height": 4, "depth": 1},
+                    "mipLevels": 1,
+                    "arrayLayers": 1,
+                    "samples": 1,
+                    "usage": 16 | 1 | 2
+                }),
+                &[],
+            );
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImageView",
+                    "id": 222,
+                    "image": 221,
+                    "viewType": 1,
+                    "format": vk::Format::R8G8B8A8_UNORM.as_raw()
+                }),
+                &[],
+            );
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImage",
+                    "id": 223,
+                    "imageType": 1,
+                    "format": vk::Format::D32_SFLOAT.as_raw(),
+                    "extent": {"width": 4, "height": 4, "depth": 1},
+                    "mipLevels": 1,
+                    "arrayLayers": 1,
+                    "samples": 1,
+                    "usage": 32 | 2
+                }),
+                &[],
+            );
+            sess.handle_message(
+                &json!({
+                    "op": "vkCreateImageView",
+                    "id": 224,
+                    "image": 223,
+                    "viewType": 1,
+                    "format": vk::Format::D32_SFLOAT.as_raw()
+                }),
+                &[],
+            );
+
+            let (dyn_sub, _) = sess
+                .handle_message(
+                    &json!({
+                        "op": "vkQueueSubmit",
+                        "r": 4,
+                        "cmds": [
+                            {
+                                "c": "vkCmdClearDepthStencilImage",
+                                "image": 223,
+                                "depthStencil": {"depth": 0.5, "stencil": 0},
+                                "ranges": [{"aspectMask": 2, "baseMipLevel": 0, "levelCount": 1, "baseArrayLayer": 0, "layerCount": 1}]
+                            },
+                            {
+                                "c": "vkCmdClearColorImage",
+                                "image": 220,
+                                "color": {"float32": [0.25, 0.75, 0.5, 1.0]},
+                                "ranges": [{"aspectMask": 1, "baseMipLevel": 0, "levelCount": 1, "baseArrayLayer": 0, "layerCount": 1}]
+                            },
+                            {
+                                "c": "vkCmdResolveImage",
+                                "srcImage": 220,
+                                "dstImage": 221,
+                                "regions": [{
+                                    "srcSubresource": {"aspectMask": 1, "mipLevel": 0, "baseArrayLayer": 0, "layerCount": 1},
+                                    "srcOffset": {"x": 0, "y": 0, "z": 0},
+                                    "dstSubresource": {"aspectMask": 1, "mipLevel": 0, "baseArrayLayer": 0, "layerCount": 1},
+                                    "dstOffset": {"x": 0, "y": 0, "z": 0},
+                                    "extent": {"width": 4, "height": 4, "depth": 1}
+                                }]
+                            },
+                            {
+                                "c": "vkCmdBeginRendering",
+                                "renderArea": {"offset": {"x": 0, "y": 0}, "extent": {"width": 4, "height": 4}},
+                                "layerCount": 1,
+                                "colorAttachments": [{
+                                    "imageView": 222,
+                                    "imageLayout": 2,
+                                    "loadOp": 0,
+                                    "storeOp": 0
+                                }],
+                                "depthAttachment": {
+                                    "imageView": 224,
+                                    "imageLayout": 3,
+                                    "loadOp": 0,
+                                    "storeOp": 0
+                                }
+                            },
+                            {"c": "vkCmdSetCullMode", "cullMode": 2},
+                            {"c": "vkCmdSetFrontFace", "frontFace": 1},
+                            {"c": "vkCmdSetPrimitiveTopology", "primitiveTopology": 3},
+                            {"c": "vkCmdSetViewportWithCount", "viewports": [{"x": 0.0, "y": 0.0, "width": 4.0, "height": 4.0, "minDepth": 0.0, "maxDepth": 1.0}]},
+                            {"c": "vkCmdSetScissorWithCount", "scissors": [{"offset": {"x": 0, "y": 0}, "extent": {"width": 4, "height": 4}}]},
+                            {"c": "vkCmdSetDepthTestEnable", "depthTestEnable": 1},
+                            {"c": "vkCmdSetDepthWriteEnable", "depthWriteEnable": 1},
+                            {"c": "vkCmdSetDepthCompareOp", "depthCompareOp": 3},
+                            {"c": "vkCmdSetStencilTestEnable", "stencilTestEnable": 0},
+                            {"c": "vkCmdSetStencilOp", "faceMask": 3, "failOp": 0, "passOp": 0, "depthFailOp": 0, "compareOp": 7},
+                            {"c": "vkCmdSetDepthBiasEnable", "depthBiasEnable": 0},
+                            {"c": "vkCmdBindVertexBuffers2", "firstBinding": 0, "buffers": [200], "offsets": [0], "sizes": [-1], "strides": [4]},
+                            {"c": "vkCmdEndRendering"}
+                        ]
+                    }),
+                    &[],
+                )
+                .expect("dynamic rendering submit");
+            assert!(dyn_sub.get("err").is_none(), "dyn submit failed: {dyn_sub}");
+        }
+
+        // 5. Failed non-creation no-r op triggers kwvk loud-failure lost-device reply.
+        let (lost_reply, _) = sess
+            .handle_message(
+                &json!({"op": "writeBuffer", "buffer": 9999, "offset": 0}),
+                &[1, 2, 3, 4],
+            )
+            .expect("lost-device reply");
+        assert_eq!(lost_reply["r"], 0);
+        assert!(
+            lost_reply["lost"]
+                .as_str()
+                .is_some_and(|s| s.contains("9999"))
+        );
+        assert!(sess.is_lost());
+
+        sess.handle_message(
+            &json!({"op": "destroy", "ids": [224, 223, 222, 221, 220, 210, 202, 201, 200]}),
+            &[],
         );
     }
 }

@@ -469,6 +469,11 @@ impl DisplayHost {
         self.bump_generation();
     }
 
+    /// Returns `true` when a `virtio-gpu` KMS scanout (e.g. Sway/Wayland) currently owns the display.
+    pub fn has_virtio_scanout(&self) -> bool {
+        self.inner.lock().unwrap().scanout.is_some()
+    }
+
     /// Record a `virtio-gpu` `RESOURCE_FLUSH` notification.
     pub(crate) fn notify_scanout_flush(&self) {
         let mut inner = self.inner.lock().unwrap();

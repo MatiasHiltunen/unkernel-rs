@@ -178,6 +178,10 @@ struct CommonVmArgs {
     /// Bind a host TCP port (e.g. 127.0.0.1:2323) forwarding raw guest console stdin/stdout
     #[arg(long)]
     tcp_console: Option<String>,
+
+    /// Enable Tier-3 native ash Vulkan host for guest kwvk ICD (AF_VSOCK:1018; requires `--features vulkan`)
+    #[arg(long)]
+    vulkan: bool,
 }
 
 impl CommonVmArgs {
@@ -318,6 +322,7 @@ impl CommonVmArgs {
             require_sandbox: self.require_sandbox,
             forward_console: self.console,
             tcp_console: self.tcp_console.clone(),
+            vulkan: self.vulkan,
             ..VmConfig::default()
         })
     }
@@ -521,10 +526,6 @@ enum Commands {
         #[arg(long)]
         no_vulkan: bool,
 
-        /// Require Tier-3 native ash Vulkan host for kwvk (AF_VSOCK:1018; requires `--features vulkan`)
-        #[arg(long)]
-        vulkan: bool,
-
         /// Start with the live inspector sidebar collapsed (toggle anytime with F12)
         #[arg(long)]
         no_inspector: bool,
@@ -664,7 +665,6 @@ fn run() -> Result<i32> {
             no_virtio_gpu,
             no_audio,
             no_vulkan,
-            vulkan,
             no_inspector,
             cmd,
         } => cmd_ui(
@@ -675,7 +675,6 @@ fn run() -> Result<i32> {
             no_virtio_gpu,
             no_audio,
             no_vulkan,
-            vulkan,
             no_inspector,
             cmd,
         ),
@@ -691,7 +690,6 @@ fn cmd_ui(
     no_virtio_gpu: bool,
     no_audio: bool,
     no_vulkan: bool,
-    vulkan: bool,
     no_inspector: bool,
     cmd: Vec<String>,
 ) -> Result<i32> {
@@ -705,7 +703,6 @@ fn cmd_ui(
             no_virtio_gpu,
             no_audio,
             no_vulkan,
-            vulkan,
             no_inspector,
             cmd,
         );
@@ -733,12 +730,10 @@ fn cmd_ui(
         #[cfg(feature = "vulkan")]
         {
             cfg.vulkan = !no_vulkan;
-            let _ = vulkan;
         }
         #[cfg(not(feature = "vulkan"))]
         {
             let _ = no_vulkan;
-            cfg.vulkan = vulkan;
         }
 
         let vm = Arc::new(Vm::boot(cfg)?);

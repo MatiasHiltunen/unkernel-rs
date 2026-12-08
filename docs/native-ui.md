@@ -91,3 +91,35 @@ These captures show Thunar 4.20.2 running in Sway on an 848 MiB Debian guest on 
 | Before dragging the corner | After dragging the corner |
 | --- | --- |
 | ![Floating Thunar window with three columns of folders](images/thunar-floating.jpg) | ![The same Thunar window with five columns of folders after the drag](images/thunar-floating-resized.jpg) |
+
+## Hardware-accelerated 3D (Vulkan & OpenGL via Mesa Zink)
+
+Building with `--features full-gpu` (or `--features vulkan` for headless CLI workloads) enables the native Tier-3 `ash` Vulkan host on `AF_VSOCK` port `1018`. Both `alpine` and `debian` rootfs images already ship the guest Vulkan ICD at `/usr/lib/kw/libvulkan_kw.so` (`/usr/share/vulkan/icd.d/kw_icd.json`), which forwards raw SPIR-V shaders and Vulkan 1.2 commands directly to the host GPU driver with zero WGSL translation.
+
+```sh
+cargo install --locked --path . --features full-gpu
+unkernel-rs ui --distro debian --mem 848 --disk debian-ui.ext4 --no-inspector -- setsid -f /usr/local/bin/start-unkernel-wayland
+```
+
+Install the Vulkan loader, tools, and Mesa Zink drivers inside the Debian guest:
+
+```sh
+apt-get update
+apt-get install -y --no-install-recommends vulkan-tools libgl1-mesa-dri libegl1 libgles2 mesa-utils
+```
+
+- **Verify Vulkan inside the guest** (also works headless via `unkernel-rs exec --distro debian --vulkan -- vulkaninfo --summary`):
+  ```sh
+  vulkaninfo --summary
+  ```
+  The device reports as `kwvk (WebGPU: native ash Vulkan <version> (<Host GPU>))` with Vulkan 1.2 API support.
+- **Run 3D Vulkan apps inside Sway:**
+  ```sh
+  vkcube-wayland
+  ```
+  Swapchain readback presents directly into the application's Wayland `wl_shm` surface so Sway composites it inside its own window without replacing the desktop scanout.
+- **Run OpenGL / OpenGL ES apps on host Vulkan via Mesa Zink:**
+  ```sh
+  MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink eglinfo -B
+  ```
+  Prefix Wayland/EGL OpenGL applications with `MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink` to translate OpenGL/GLES through Mesa Zink onto `libvulkan_kw.so` and the host Vulkan GPU.
