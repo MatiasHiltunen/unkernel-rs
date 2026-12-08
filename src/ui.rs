@@ -19,16 +19,134 @@ use crate::kwtty::ExecOptions;
 use crate::sandbox::peak_rss_mib;
 use crate::vmi::ProcInfo;
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use wasmtime::{Result, format_err};
+use wasmtime::{Result, bail, format_err};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
+
+/// Default Sway Wayland compositor configuration installed on first desktop launch.
+pub const DEFAULT_SWAY_CONFIG: &str = r#"# unkernel-rs default Wayland desktop (Sway)
+set $mod Mod1
+xwayland disable
+
+output * bg #1b222c solid_color
+font pango:DejaVu Sans 10
+default_border normal 2
+floating_modifier $mod normal
+
+# Focus & window management (Alt-based so Windows/macOS Super keys aren't hijacked)
+bindsym $mod+Left focus left
+bindsym $mod+Down focus down
+bindsym $mod+Up focus up
+bindsym $mod+Right focus right
+bindsym $mod+Shift+Left move left
+bindsym $mod+Shift+Down move down
+bindsym $mod+Shift+Up move up
+bindsym $mod+Shift+Right move right
+bindsym $mod+f fullscreen toggle
+bindsym $mod+e layout toggle split
+bindsym $mod+s layout stacking
+bindsym $mod+w layout tabbed
+bindsym Ctrl+Shift+space floating toggle
+bindsym $mod+Shift+q kill
+
+# Workspaces
+bindsym $mod+1 workspace number 1
+bindsym $mod+2 workspace number 2
+bindsym $mod+3 workspace number 3
+bindsym $mod+4 workspace number 4
+bindsym $mod+Shift+1 move container to workspace number 1
+bindsym $mod+Shift+2 move container to workspace number 2
+bindsym $mod+Shift+3 move container to workspace number 3
+bindsym $mod+Shift+4 move container to workspace number 4
+
+# Launchers
+bindsym Ctrl+Return exec foot
+bindsym $mod+Return exec foot
+bindsym $mod+t exec thunar /home/user
+
+bar {
+    position top
+    status_command while printf 'unkernel-rs Wayland  |  Ctrl+Enter: Terminal  |  Alt+T: Files  |  Alt+Shift+Q: Close  |  F12: Inspector  |  %s\n' "$(date '+%H:%M')"; do sleep 5; done
+    colors {
+        statusline #d8dee9
+        background #161b22
+        focused_workspace #3b82f6 #1f2937 #f8fafc
+        inactive_workspace #161b22 #161b22 #8b949e
+    }
+}
+
+exec thunar /home/user
+exec foot
+"#;
+
+/// Default guest session launcher script (`/usr/local/bin/start-unkernel-wayland`).
+pub const DEFAULT_WAYLAND_LAUNCHER: &str = r#"#!/bin/sh
+set -eu
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+for sock in "$XDG_RUNTIME_DIR"/wayland-[0-9]*; do
+    if [ -S "$sock" ]; then
+        exit 0
+    fi
+done
+exec </dev/null >/tmp/unkernel-wayland.log 2>&1
+sudo -n install -d -m 700 -o "$(id -u)" -g "$(id -g)" "$XDG_RUNTIME_DIR"
+sudo -n env SEATD_VTBOUND=0 /etc/init.d/seatd restart
+if [ ! -S /run/udev/control ]; then
+    sudo -n /usr/lib/systemd/systemd-udevd --daemon
+fi
+sudo -n udevadm trigger --action=add --subsystem-match=drm
+sudo -n udevadm trigger --action=add --subsystem-match=input
+sudo -n udevadm settle
+export LIBSEAT_BACKEND=seatd WLR_BACKENDS=drm,libinput WLR_RENDERER=pixman
+export WLR_DRM_NO_MODIFIERS=1
+export XDG_CURRENT_DESKTOP=sway
+exec dbus-run-session -- sway --config /etc/sway/unkernel.conf
+"#;
+
+/// Debian packages installed automatically on first Wayland desktop boot.
+pub const DEBIAN_WAYLAND_PACKAGES: &[&str] = &[
+    "sway",
+    "swaybg",
+    "foot",
+    "thunar",
+    "wl-clipboard",
+    "seatd",
+    "udev",
+    "dbus-daemon",
+    "fonts-dejavu-core",
+    "adwaita-icon-theme",
+    "vulkan-tools",
+    "alsa-utils",
+];
+
+/// Default persistent ext4 overlay disk path used by `unkernel-rs ui` for the Debian Wayland desktop.
+pub fn default_wayland_desktop_disk(cache_root: &Path) -> PathBuf {
+    cache_root.join("desktop-debian.ext4")
+}
+
+/// Host-side marker path recorded once Wayland desktop packages and launcher are synced to `disk`.
+pub fn wayland_ready_marker_path(disk: &Path) -> PathBuf {
+    let mut name = disk.file_name().unwrap_or_default().to_os_string();
+    name.push(".wayland-v1.ready");
+    disk.with_file_name(name)
+}
+
+/// Configuration for automatic Debian Wayland desktop (Sway) provisioning and startup.
+#[derive(Debug, Clone)]
+pub struct WaylandDesktopConfig {
+    /// Allow one-time `apt-get` installation of Wayland desktop packages when absent on disk.
+    pub allow_install: bool,
+    /// Optional host-side marker file written once packages and launcher are synced to disk.
+    pub ready_marker: Option<PathBuf>,
+}
 
 /// Configuration for the native `wgpu` + `egui` host window.
 #[derive(Debug, Clone)]
@@ -38,6 +156,8 @@ pub struct UiConfig {
     pub window_height: u32,
     pub show_inspector: bool,
     pub target_fps: u32,
+    /// When set, automatically provisions (if needed) and launches the Debian Wayland desktop.
+    pub desktop: Option<WaylandDesktopConfig>,
 }
 
 impl Default for UiConfig {
@@ -48,8 +168,246 @@ impl Default for UiConfig {
             window_height: 820,
             show_inspector: true,
             target_fps: 60,
+            desktop: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopPhase {
+    Idle,
+    Checking,
+    Installing,
+    Starting,
+    Running,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+struct DesktopLaunchState {
+    phase: DesktopPhase,
+    headline: String,
+    log: String,
+}
+
+impl Default for DesktopLaunchState {
+    fn default() -> Self {
+        Self {
+            phase: DesktopPhase::Idle,
+            headline: String::new(),
+            log: String::new(),
+        }
+    }
+}
+
+fn build_wayland_install_configs_script() -> String {
+    format!(
+        r#"set -eu
+install -d -m 755 /etc/sway /usr/local/bin
+if [ ! -f /etc/sway/unkernel.conf ]; then
+cat > /etc/sway/unkernel.conf <<'UNKERNEL_SWAY_EOF'
+{sway_cfg}UNKERNEL_SWAY_EOF
+fi
+if [ ! -x /usr/local/bin/start-unkernel-wayland ]; then
+cat > /usr/local/bin/start-unkernel-wayland <<'UNKERNEL_LAUNCH_EOF'
+{launcher}UNKERNEL_LAUNCH_EOF
+chmod 755 /usr/local/bin/start-unkernel-wayland
+fi
+sync
+"#,
+        sway_cfg = DEFAULT_SWAY_CONFIG,
+        launcher = DEFAULT_WAYLAND_LAUNCHER,
+    )
+}
+
+/// Provision (on first run if `cfg.allow_install` is true) and start the Debian Sway Wayland
+/// session inside `vm`, reporting progress via `on_progress(phase, headline, log)`.
+fn provision_and_start_wayland_desktop<F>(
+    vm: &Arc<Vm>,
+    cfg: &WaylandDesktopConfig,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(DesktopPhase, &str, &str),
+{
+    on_progress(
+        DesktopPhase::Checking,
+        "Checking Debian Wayland desktop packages...",
+        "",
+    );
+
+    let mut check_opts = ExecOptions::shell(
+        "if command -v sway >/dev/null 2>&1 && command -v foot >/dev/null 2>&1 && command -v thunar >/dev/null 2>&1; then \
+            if [ -x /usr/local/bin/start-unkernel-wayland ]; then echo READY; else echo NEED_CONFIG; fi; \
+         else echo NEED_INSTALL; fi",
+    );
+    check_opts.user = Some("root".to_string());
+    check_opts.timeout_ms = Some(15_000);
+    let check_res = vm.exec(&check_opts)?;
+    let status_tag = check_res.stdout_lossy().trim().to_string();
+
+    if status_tag == "NEED_INSTALL" {
+        if !cfg.allow_install {
+            bail!(
+                "Debian Wayland desktop packages (sway, thunar, foot) are not installed on this disk yet. \
+                 Re-run once without --offline / --disk-ro to install automatically, or pass --no-desktop for console mode."
+            );
+        }
+
+        let pkg_list = DEBIAN_WAYLAND_PACKAGES.join(" ");
+        on_progress(
+            DesktopPhase::Installing,
+            "First-time setup: installing Debian Wayland desktop (Sway, Thunar, Foot, Vulkan tools)...",
+            "Updating Debian package index (deb.debian.org)...\n",
+        );
+
+        // Stream live apt-get/dpkg output via a small background log poller while apt runs.
+        let install_done = Arc::new(AtomicBool::new(false));
+        let log_snapshot = Arc::new(Mutex::new(String::new()));
+        let vm_poll = vm.clone();
+        let done_poll = install_done.clone();
+        let log_poll = log_snapshot.clone();
+        let poller = std::thread::Builder::new()
+            .name("unkernel-desktop-log-poll".into())
+            .spawn(move || {
+                while !done_poll.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    if done_poll.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut tail = ExecOptions::shell(
+                        "tail -n 18 /tmp/unkernel-desktop-setup.log 2>/dev/null || true",
+                    );
+                    tail.user = Some("root".to_string());
+                    tail.timeout_ms = Some(3_000);
+                    if let Ok(r) = vm_poll.exec(&tail) {
+                        let s = r.stdout_lossy();
+                        if !s.is_empty() {
+                            *log_poll.lock().unwrap() = s;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let install_script = format!(
+            "set -eu\n\
+             : > /tmp/unkernel-desktop-setup.log\n\
+             dpkg --configure -a >> /tmp/unkernel-desktop-setup.log 2>&1 || true\n\
+             apt-get update >> /tmp/unkernel-desktop-setup.log 2>&1\n\
+             DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {pkg_list} >> /tmp/unkernel-desktop-setup.log 2>&1\n\
+             apt-get clean >> /tmp/unkernel-desktop-setup.log 2>&1 || true\n"
+        );
+        let vm_inst = vm.clone();
+        let inst_handle = std::thread::Builder::new()
+            .name("unkernel-desktop-apt".into())
+            .spawn(move || {
+                let mut opts = ExecOptions::shell(install_script);
+                opts.user = Some("root".to_string());
+                opts.timeout_ms = Some(900_000);
+                vm_inst.exec(&opts)
+            })
+            .map_err(|e| format_err!("spawn desktop apt thread: {e}"))?;
+
+        let mut last_seen = String::new();
+        while !inst_handle.is_finished() {
+            std::thread::sleep(Duration::from_millis(400));
+            let cur = log_snapshot.lock().unwrap().clone();
+            if cur != last_seen && !cur.is_empty() {
+                on_progress(
+                    DesktopPhase::Installing,
+                    "First-time setup: installing Debian Wayland desktop (Sway, Thunar, Foot, Vulkan tools)...",
+                    &cur,
+                );
+                last_seen = cur;
+            }
+        }
+        install_done.store(true, Ordering::Release);
+        if let Some(p) = poller {
+            let _ = p.join();
+        }
+        let inst_res = inst_handle
+            .join()
+            .map_err(|_| format_err!("desktop install thread panicked"))??;
+        if inst_res.exit_code != Some(0) {
+            let mut tail = ExecOptions::shell(
+                "tail -n 30 /tmp/unkernel-desktop-setup.log 2>/dev/null || true",
+            );
+            tail.user = Some("root".to_string());
+            tail.timeout_ms = Some(3_000);
+            let log = vm
+                .exec(&tail)
+                .map(|r| r.stdout_lossy())
+                .unwrap_or_else(|_| inst_res.stderr_lossy());
+            bail!(
+                "Debian Wayland desktop package install failed (exit {:?}):\n{log}",
+                inst_res.exit_code
+            );
+        }
+    }
+
+    if status_tag != "READY" {
+        on_progress(
+            DesktopPhase::Starting,
+            "Writing Sway configuration & Wayland launcher...",
+            "Installing /etc/sway/unkernel.conf and /usr/local/bin/start-unkernel-wayland...\n",
+        );
+        let mut cfg_opts = ExecOptions::shell(build_wayland_install_configs_script());
+        cfg_opts.user = Some("root".to_string());
+        cfg_opts.timeout_ms = Some(30_000);
+        let cfg_res = vm.exec(&cfg_opts)?;
+        if cfg_res.exit_code != Some(0) {
+            bail!(
+                "failed to write Wayland launcher (exit {:?}): {}",
+                cfg_res.exit_code,
+                cfg_res.stderr_lossy()
+            );
+        }
+    }
+
+    if let Some(marker) = &cfg.ready_marker {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(marker, b"wayland-v1\n");
+    }
+
+    on_progress(
+        DesktopPhase::Starting,
+        "Starting Wayland compositor (Sway)...",
+        "Launching seatd, udevd, dbus, Sway, Thunar, and Foot...\n",
+    );
+
+    let mut launch = ExecOptions::new("setsid", ["-f", "/usr/local/bin/start-unkernel-wayland"]);
+    launch.timeout_ms = Some(15_000);
+    let launch_res = vm.exec(&launch)?;
+    if launch_res.exit_code != Some(0) {
+        bail!(
+            "failed to launch /usr/local/bin/start-unkernel-wayland (exit {:?}): {}",
+            launch_res.exit_code,
+            launch_res.stderr_lossy()
+        );
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if vm.display().has_virtio_scanout() {
+            on_progress(DesktopPhase::Running, "Wayland desktop active (Sway)", "");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let mut log_opts =
+        ExecOptions::shell("tail -n 30 /tmp/unkernel-wayland.log 2>/dev/null || true");
+    log_opts.timeout_ms = Some(3_000);
+    let log = vm
+        .exec(&log_opts)
+        .map(|r| r.stdout_lossy())
+        .unwrap_or_default();
+    bail!(
+        "Sway Wayland compositor did not attach a virtio-gpu scanout within 20s.\n/tmp/unkernel-wayland.log:\n{log}"
+    );
 }
 
 /// GPU shader that unpacks little-endian `XRGB8888` (`[B, G, R, X]`) or `ABGR8888` (`[R, G, B, A]`)
@@ -916,6 +1274,9 @@ struct UiApp {
     ram_snapshots: Arc<Mutex<Vec<(String, usize, RamSnapshot)>>>,
     restored_vm: Arc<Mutex<Option<RestoredVm>>>,
     clipboard: ClipboardBridge,
+    desktop_state: Arc<Mutex<DesktopLaunchState>>,
+    desktop_running: Arc<AtomicBool>,
+    force_console: bool,
     #[cfg(feature = "vulkan")]
     vk_demo: Option<(crate::vulkan::VulkanPlasmaDemo, Instant)>,
 }
@@ -923,7 +1284,8 @@ struct UiApp {
 impl UiApp {
     fn new(vm: Arc<Vm>, config: UiConfig) -> Self {
         let show_inspector = config.show_inspector;
-        Self {
+        let desktop_cfg = config.desktop.clone();
+        let app = Self {
             vm,
             config,
             gpu: None,
@@ -949,8 +1311,72 @@ impl UiApp {
             ram_snapshots: Arc::new(Mutex::new(Vec::new())),
             restored_vm: Arc::new(Mutex::new(None)),
             clipboard: ClipboardBridge::new(),
+            desktop_state: Arc::new(Mutex::new(DesktopLaunchState::default())),
+            desktop_running: Arc::new(AtomicBool::new(false)),
+            force_console: false,
             #[cfg(feature = "vulkan")]
             vk_demo: None,
+        };
+        if let Some(dcfg) = desktop_cfg {
+            app.spawn_wayland_desktop(dcfg);
+        }
+        app
+    }
+
+    fn spawn_wayland_desktop(&self, cfg: WaylandDesktopConfig) {
+        if self
+            .desktop_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let vm = self.vm.clone();
+        let state = self.desktop_state.clone();
+        let banner = self.status_banner.clone();
+        let running = self.desktop_running.clone();
+        {
+            let mut st = state.lock().unwrap();
+            st.phase = DesktopPhase::Checking;
+            st.headline = "Starting Debian Wayland desktop...".to_string();
+            st.log.clear();
+        }
+        *banner.lock().unwrap() = "Starting Wayland desktop...".to_string();
+        let spawn = std::thread::Builder::new()
+            .name("unkernel-ui-wayland".into())
+            .spawn(move || {
+                struct ResetFlag(Arc<AtomicBool>);
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _guard = ResetFlag(running);
+
+                let res = provision_and_start_wayland_desktop(&vm, &cfg, |phase, headline, log| {
+                    let mut st = state.lock().unwrap();
+                    st.phase = phase;
+                    st.headline = headline.to_string();
+                    if !log.is_empty() {
+                        st.log = log.to_string();
+                    }
+                    *banner.lock().unwrap() = if phase == DesktopPhase::Running {
+                        String::new()
+                    } else {
+                        headline.to_string()
+                    };
+                });
+                if let Err(e) = res {
+                    let msg = format!("{e:#}");
+                    let mut st = state.lock().unwrap();
+                    st.phase = DesktopPhase::Failed;
+                    st.headline = "Wayland desktop startup failed".to_string();
+                    st.log = msg.clone();
+                    *banner.lock().unwrap() = "Wayland desktop failed (see log)".to_string();
+                }
+            });
+        if spawn.is_err() {
+            self.desktop_running.store(false, Ordering::Release);
         }
     }
 
@@ -1225,6 +1651,10 @@ exec 3>&-
         let mut action_clip_pull = false;
         let clip_status = self.clipboard.status();
         let clip_auto_sync = &mut self.clipboard.auto_sync;
+        let desktop_snapshot = self.desktop_state.lock().unwrap().clone();
+        let has_desktop_cfg = self.config.desktop.is_some();
+        let force_console = &mut self.force_console;
+        let mut action_retry_desktop = false;
         // A window drag can generate dozens of sizes. Negotiate the settled drawable area once.
         let fit_window = self
             .window_resize_at
@@ -1314,7 +1744,17 @@ exec 3>&-
                         Some(DisplaySourceKind::VulkanPresent) => "Vulkan (ash)",
                         Some(DisplaySourceKind::VirtioGpu) => "virtio-gpu",
                         Some(DisplaySourceKind::Framebuffer) => "/dev/fb0",
-                        None => "Console (no display client)",
+                        None if has_desktop_cfg
+                            && matches!(
+                                desktop_snapshot.phase,
+                                DesktopPhase::Checking
+                                    | DesktopPhase::Installing
+                                    | DesktopPhase::Starting
+                            ) =>
+                        {
+                            "Wayland (starting...)"
+                        }
+                        None => "Console (hvc0)",
                     };
                     ui.label(format!("Source: {src_badge}"));
                     ui.separator();
@@ -1325,6 +1765,12 @@ exec 3>&-
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.toggle_value(show_inspector, "Inspector (F12)");
+                        if guest_tex.is_some() || has_desktop_cfg {
+                            let label = if *force_console { "Desktop" } else { "Console" };
+                            if ui.selectable_label(*force_console, label).clicked() {
+                                *force_console = !*force_console;
+                            }
+                        }
                     });
                 });
             });
@@ -1575,79 +2021,178 @@ exec 3>&-
                     });
             }
 
-            // Central guest display / fallback console canvas
-            egui::CentralPanel::default().show(ui, |ui| {
-                if fit_window {
-                    let pixels = ui.available_size() * ui.ctx().pixels_per_point();
-                    if pixels.x >= 64.0 && pixels.y >= 64.0 {
-                        window_mode = Some((pixels.x.round() as u32, pixels.y.round() as u32));
+            // Central guest display / desktop startup / fallback console canvas
+            let show_desktop_frame = guest_tex.is_some() && !*force_console;
+            let central_frame = if show_desktop_frame {
+                egui::Frame::NONE.fill(egui::Color32::from_rgb(15, 18, 24))
+            } else {
+                egui::Frame::central_panel(ui.style())
+            };
+            egui::CentralPanel::default()
+                .frame(central_frame)
+                .show(ui, |ui| {
+                    if fit_window {
+                        let pixels = ui.available_size() * ui.ctx().pixels_per_point();
+                        if pixels.x >= 64.0 && pixels.y >= 64.0 {
+                            window_mode = Some((pixels.x.round() as u32, pixels.y.round() as u32));
+                        }
                     }
-                }
-                if let Some((tex_id, [w, h])) = guest_tex {
-                    let canvas = GuestCanvas::fit(ui, w, h);
-                    egui::Image::new((tex_id, canvas.rect.size())).paint_at(ui, canvas.rect);
-                    let hide_host_cursor = guest_meta
-                        .is_some_and(|m| m.source == DisplaySourceKind::VirtioGpu)
-                        && hw_cursor.is_some()
-                        && last_cursor_pos
-                            .is_some_and(|pt| canvas.pointer_at(ui.ctx(), pt).is_some());
-                    if hide_host_cursor {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-                    }
-                    new_canvas = Some(canvas);
-                } else {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.heading("Guest Console (hvc0)");
-                            ui.weak(
-                                "— Click \"Vulkan SPIR-V Demo\" or \"FB0 Test Pattern\" above, or run any DRM/FB/Vulkan guest app",
-                            );
-                        });
-                        ui.separator();
-                        egui::Frame::new()
-                            .fill(egui::Color32::from_rgb(13, 17, 23))
-                            .inner_margin(egui::Margin::same(8))
-                            .corner_radius(4.0)
-                            .show(ui, |ui| {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("console_scroll")
-                                    .stick_to_bottom(true)
-                                    .max_height((ui.available_height() - 42.0).max(120.0))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.add(
-                                            egui::Label::new(console_job.clone())
-                                                .selectable(true)
-                                                .wrap(),
-                                        );
+                    if let Some((tex_id, [w, h])) = guest_tex
+                        && !*force_console
+                    {
+                        let canvas = GuestCanvas::fit(ui, w, h);
+                        egui::Image::new((tex_id, canvas.rect.size())).paint_at(ui, canvas.rect);
+                        let hide_host_cursor = guest_meta
+                            .is_some_and(|m| m.source == DisplaySourceKind::VirtioGpu)
+                            && hw_cursor.is_some()
+                            && last_cursor_pos
+                                .is_some_and(|pt| canvas.pointer_at(ui.ctx(), pt).is_some());
+                        if hide_host_cursor {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                        }
+                        new_canvas = Some(canvas);
+                    } else if has_desktop_cfg
+                        && !*force_console
+                        && desktop_snapshot.phase != DesktopPhase::Idle
+                    {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((ui.available_height() * 0.14).max(24.0));
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(22, 27, 34))
+                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 54, 61)))
+                                .inner_margin(egui::Margin::same(20))
+                                .corner_radius(8.0)
+                                .show(ui, |ui| {
+                                    ui.set_max_width(720.0);
+                                    ui.horizontal(|ui| {
+                                        if desktop_snapshot.phase != DesktopPhase::Failed {
+                                            ui.spinner();
+                                        }
+                                        ui.heading(&desktop_snapshot.headline);
                                     });
-                            });
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.monospace("hvc0>");
-                            let r = ui.add(
-                                egui::TextEdit::singleline(console_input)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_width((ui.available_width() - 180.0).max(160.0)),
-                            );
-                            let enter =
-                                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if enter || ui.button("Send").clicked() {
-                                let mut line = std::mem::take(console_input);
-                                line.push('\n');
-                                vm.push_console_input(line.as_bytes());
-                                r.request_focus();
-                            }
-                            if ui.button("Ctrl+C").clicked() {
-                                vm.push_console_input(&[0x03]);
-                            }
-                            if ui.button("Ctrl+D").clicked() {
-                                vm.push_console_input(&[0x04]);
-                            }
+                                    ui.add_space(6.0);
+                                    match desktop_snapshot.phase {
+                                        DesktopPhase::Installing => {
+                                            ui.weak(
+                                                "Downloading and installing Sway, Thunar, Foot, clipboard, audio, and Vulkan tools onto your persistent Debian disk. Future launches boot straight into the desktop in ~2 seconds.",
+                                            );
+                                        }
+                                        DesktopPhase::Failed => {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(248, 81, 73),
+                                                "Could not start the Wayland desktop. Review the log below, retry, or switch to the hvc0 console.",
+                                            );
+                                        }
+                                        _ => {
+                                            ui.weak(
+                                                "Connecting Wayland (Sway) to virtio-gpu (/dev/dri/card0), hardware cursor, audio, and native Vulkan...",
+                                            );
+                                        }
+                                    }
+                                    if !desktop_snapshot.log.is_empty() {
+                                        ui.add_space(10.0);
+                                        egui::Frame::new()
+                                            .fill(egui::Color32::from_rgb(13, 17, 23))
+                                            .inner_margin(egui::Margin::same(10))
+                                            .corner_radius(4.0)
+                                            .show(ui, |ui| {
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("desktop_setup_log")
+                                                    .stick_to_bottom(true)
+                                                    .max_height(260.0)
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_width(ui.available_width());
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    &desktop_snapshot.log,
+                                                                )
+                                                                .monospace()
+                                                                .size(12.0),
+                                                            )
+                                                            .selectable(true)
+                                                            .wrap(),
+                                                        );
+                                                    });
+                                            });
+                                    }
+                                    ui.add_space(12.0);
+                                    ui.horizontal(|ui| {
+                                        if desktop_snapshot.phase == DesktopPhase::Failed
+                                            && ui.button("Retry Wayland Desktop").clicked()
+                                        {
+                                            action_retry_desktop = true;
+                                        }
+                                        if ui.button("Show Console (hvc0)").clicked() {
+                                            *force_console = true;
+                                        }
+                                    });
+                                });
                         });
-                    });
-                }
-            });
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.heading("Guest Console (hvc0)");
+                                if guest_tex.is_some() {
+                                    if ui.button("Back to Desktop").clicked() {
+                                        *force_console = false;
+                                    }
+                                } else if has_desktop_cfg {
+                                    if ui.button("Launch Wayland Desktop").clicked() {
+                                        *force_console = false;
+                                        action_retry_desktop = true;
+                                    }
+                                } else {
+                                    ui.weak(
+                                        "— Click \"Vulkan SPIR-V Demo\" or \"FB0 Test Pattern\" above, or run any DRM/FB/Vulkan guest app",
+                                    );
+                                }
+                            });
+                            ui.separator();
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgb(13, 17, 23))
+                                .inner_margin(egui::Margin::same(8))
+                                .corner_radius(4.0)
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("console_scroll")
+                                        .stick_to_bottom(true)
+                                        .max_height((ui.available_height() - 42.0).max(120.0))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width());
+                                            ui.add(
+                                                egui::Label::new(console_job.clone())
+                                                    .selectable(true)
+                                                    .wrap(),
+                                            );
+                                        });
+                                });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.monospace("hvc0>");
+                                let r = ui.add(
+                                    egui::TextEdit::singleline(console_input)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width((ui.available_width() - 180.0).max(160.0)),
+                                );
+                                let enter = r.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if enter || ui.button("Send").clicked() {
+                                    let mut line = std::mem::take(console_input);
+                                    line.push('\n');
+                                    vm.push_console_input(line.as_bytes());
+                                    r.request_focus();
+                                }
+                                if ui.button("Ctrl+C").clicked() {
+                                    vm.push_console_input(&[0x03]);
+                                }
+                                if ui.button("Ctrl+D").clicked() {
+                                    vm.push_console_input(&[0x04]);
+                                }
+                            });
+                        });
+                    }
+                });
         });
 
         self.guest_canvas = new_canvas;
@@ -1713,6 +2258,9 @@ exec 3>&-
         gpu.queue.present(frame);
 
         // Execute deferred UI actions outside borrow of `self.gpu`.
+        if action_retry_desktop && let Some(dcfg) = self.config.desktop.clone() {
+            self.spawn_wayland_desktop(dcfg);
+        }
         if let Some(cmd) = action_run_cmd {
             self.spawn_guest_cmd(cmd, false);
         }
@@ -1866,6 +2414,7 @@ impl ApplicationHandler for UiApp {
                     return;
                 }
                 if !egui_wants_kb
+                    && (!self.force_console || ke.state == ElementState::Released)
                     && let PhysicalKey::Code(code) = ke.physical_key
                     && let Some(linux_code) = keycode_to_linux(code)
                 {
@@ -2538,5 +3087,27 @@ mod tests {
         );
         assert!(res2.is_some());
         queue.submit(std::iter::once(enc.finish()));
+    }
+
+    #[test]
+    fn wayland_desktop_paths_and_scripts_are_well_formed() {
+        let root = Path::new("/tmp/unkernel-cache");
+        let disk = default_wayland_desktop_disk(root);
+        assert_eq!(disk, root.join("desktop-debian.ext4"));
+        let marker = wayland_ready_marker_path(&disk);
+        assert_eq!(marker, root.join("desktop-debian.ext4.wayland-v1.ready"));
+
+        assert!(DEFAULT_SWAY_CONFIG.contains("set $mod Mod1"));
+        assert!(DEFAULT_SWAY_CONFIG.contains("xwayland disable"));
+        assert!(DEFAULT_SWAY_CONFIG.contains("exec thunar"));
+        assert!(DEFAULT_SWAY_CONFIG.contains("exec foot"));
+        assert!(DEFAULT_WAYLAND_LAUNCHER.contains("WLR_BACKENDS=drm,libinput"));
+        assert!(DEFAULT_WAYLAND_LAUNCHER.contains("WLR_RENDERER=pixman"));
+        assert!(!DEFAULT_WAYLAND_LAUNCHER.contains("WLR_NO_HARDWARE_CURSORS"));
+
+        let script = build_wayland_install_configs_script();
+        assert!(script.contains("/etc/sway/unkernel.conf"));
+        assert!(script.contains("/usr/local/bin/start-unkernel-wayland"));
+        assert!(script.contains("sync"));
     }
 }

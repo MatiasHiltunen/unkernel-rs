@@ -31,17 +31,17 @@ struct Cli {
 
 #[derive(Args, Debug, Clone)]
 struct CommonVmArgs {
-    /// Guest Linux RAM in MiB (48..=2048)
-    #[arg(long, default_value_t = 128)]
-    mem: u32,
+    /// Guest Linux RAM in MiB (48..=2048; defaults to 128, or 848 for `ui` Debian desktop)
+    #[arg(long)]
+    mem: Option<u32>,
 
-    /// Guest virtual CPUs (1..=16)
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=i64::from(unkernel_rs::host::MAX_VCPUS)))]
-    cpus: u32,
+    /// Guest virtual CPUs (1..=16; defaults to 1)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=i64::from(unkernel_rs::host::MAX_VCPUS)))]
+    cpus: Option<u32>,
 
-    /// Distro image name to boot (e.g. "alpine", "debian", or "none")
-    #[arg(long, default_value = "alpine")]
-    distro: String,
+    /// Distro image name to boot (e.g. "alpine", "debian", or "none"; defaults to "alpine", or "debian" for `ui`)
+    #[arg(long)]
+    distro: Option<String>,
 
     /// Explicit path to a local .erofs/.ext4 distro image
     #[arg(long)]
@@ -264,13 +264,17 @@ impl CommonVmArgs {
             );
         }
 
+        let effective_mem = self.mem.unwrap_or(128);
+        let effective_cpus = self.cpus.unwrap_or(1);
+        let effective_distro = self.distro.as_deref().unwrap_or("alpine");
+
         Ok(VmConfig {
-            memory_mib: self.mem,
-            cpus: self.cpus,
-            distro: if self.distro == "none" {
+            memory_mib: effective_mem,
+            cpus: effective_cpus,
+            distro: if effective_distro == "none" {
                 None
             } else {
-                Some(self.distro.clone())
+                Some(effective_distro.to_string())
             },
             distro_file: self.distro_file.clone(),
             image: self.image.clone(),
@@ -526,7 +530,15 @@ enum Commands {
         #[arg(long)]
         no_vulkan: bool,
 
-        /// Start with the live inspector sidebar collapsed (toggle anytime with F12)
+        /// Start in raw console mode (skip automatic Debian Wayland desktop provisioning/launch)
+        #[arg(long, alias = "console-only")]
+        no_desktop: bool,
+
+        /// Start with the live inspector sidebar expanded (collapsed by default in desktop view; toggle with F12)
+        #[arg(long)]
+        inspector: bool,
+
+        /// Start with the live inspector sidebar collapsed (default in desktop view; toggle anytime with F12)
         #[arg(long)]
         no_inspector: bool,
 
@@ -665,6 +677,8 @@ fn run() -> Result<i32> {
             no_virtio_gpu,
             no_audio,
             no_vulkan,
+            no_desktop,
+            inspector,
             no_inspector,
             cmd,
         } => cmd_ui(
@@ -675,6 +689,8 @@ fn run() -> Result<i32> {
             no_virtio_gpu,
             no_audio,
             no_vulkan,
+            no_desktop,
+            inspector,
             no_inspector,
             cmd,
         ),
@@ -690,6 +706,8 @@ fn cmd_ui(
     no_virtio_gpu: bool,
     no_audio: bool,
     no_vulkan: bool,
+    no_desktop: bool,
+    inspector: bool,
     no_inspector: bool,
     cmd: Vec<String>,
 ) -> Result<i32> {
@@ -703,6 +721,8 @@ fn cmd_ui(
             no_virtio_gpu,
             no_audio,
             no_vulkan,
+            no_desktop,
+            inspector,
             no_inspector,
             cmd,
         );
@@ -713,6 +733,56 @@ fn cmd_ui(
 
     #[cfg(feature = "ui")]
     {
+        let mut vm_args = vm_args;
+        let explicit_distro = vm_args.distro.clone();
+        let desktop_mode = !no_desktop
+            && !no_virtio_gpu
+            && cmd.is_empty()
+            && vm_args.image.is_none()
+            && vm_args.distro_file.is_none()
+            && explicit_distro.as_deref().unwrap_or("debian") == "debian";
+
+        if vm_args.distro.is_none() && vm_args.image.is_none() && vm_args.distro_file.is_none() {
+            vm_args.distro = Some(if desktop_mode {
+                "debian".to_string()
+            } else {
+                "alpine".to_string()
+            });
+        }
+        if vm_args.mem.is_none() {
+            let is_debian = vm_args.distro.as_deref() == Some("debian");
+            vm_args.mem = Some(if desktop_mode || is_debian { 848 } else { 128 });
+        }
+
+        let mut desktop_cfg = None;
+        if desktop_mode {
+            let cache_root = vm_args.cache_dir.clone().unwrap_or_else(default_cache_dir);
+            let disk_path = vm_args
+                .data_disk
+                .clone()
+                .unwrap_or_else(|| unkernel_rs::default_wayland_desktop_disk(&cache_root));
+            if vm_args.data_disk.is_none() {
+                vm_args.data_disk = Some(disk_path.clone());
+            }
+            let marker = unkernel_rs::wayland_ready_marker_path(&disk_path);
+            let already_ready = disk_path.is_file() && marker.is_file();
+            let allow_install = !vm_args.offline && !vm_args.disk_ro;
+
+            // Enable domain-allowlisted egress strictly for Debian apt mirrors during first-time
+            // desktop setup; subsequent launches stay air-gapped unless --net/--allow-host is set.
+            if !already_ready && allow_install && !vm_args.net {
+                for host in ["deb.debian.org", "security.debian.org"] {
+                    if !vm_args.allow_hosts.iter().any(|h| h == host) {
+                        vm_args.allow_hosts.push(host.to_string());
+                    }
+                }
+            }
+            desktop_cfg = Some(unkernel_rs::WaylandDesktopConfig {
+                allow_install,
+                ready_marker: (!vm_args.disk_ro && !vm_args.disk_snapshot).then_some(marker),
+            });
+        }
+
         let mut cfg = vm_args.to_vm_config()?;
         let persistent_writable_disk =
             cfg.data_disk.is_some() && !cfg.data_disk_ro && !cfg.data_disk_snapshot;
@@ -747,17 +817,28 @@ fn cmd_ui(
                 })
                 .ok();
         }
+        // Desktop mode opens straight into full desktop view (inspector collapsed; press F12).
+        let show_inspector = if desktop_mode {
+            inspector && !no_inspector
+        } else {
+            !no_inspector
+        };
+        let distro_label = vm_args.distro.as_deref().unwrap_or("custom");
+        let cpus_label = vm_args.cpus.unwrap_or(1);
+        let mem_label = vm_args.mem.unwrap_or(128);
         let ui_cfg = unkernel_rs::UiConfig {
-            title: format!(
-                "unkernel-rs — {} ({} vCPU, {} MiB)",
-                vm_args.distro, vm_args.cpus, vm_args.mem
-            ),
+            title: if desktop_mode {
+                format!("unkernel-rs — {distro_label} Wayland ({cpus_label} vCPU, {mem_label} MiB)")
+            } else {
+                format!("unkernel-rs — {distro_label} ({cpus_label} vCPU, {mem_label} MiB)")
+            },
             window_width: width
-                .saturating_add(if no_inspector { 40 } else { 380 })
+                .saturating_add(if show_inspector { 368 } else { 0 })
                 .max(960),
-            window_height: height.saturating_add(72).max(600),
-            show_inspector: !no_inspector,
+            window_height: height.saturating_add(44).max(600),
+            show_inspector,
             target_fps: fps,
+            desktop: desktop_cfg,
         };
         let res = unkernel_rs::run_ui(vm.clone(), ui_cfg);
         if persistent_writable_disk {
@@ -779,10 +860,11 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
     let engine = Engine::new(&wt_cfg)?;
 
     let cache_root = args.cache_dir.clone().unwrap_or_else(default_cache_dir);
-    let distro = if args.distro == "none" {
+    let distro_str = args.distro.as_deref().unwrap_or("alpine");
+    let distro = if distro_str == "none" {
         None
     } else {
-        Some(args.distro.as_str())
+        Some(distro_str)
     };
     let art = prepare_artifacts_for_cpus(
         &engine,
@@ -794,7 +876,7 @@ fn cmd_fetch(args: CommonVmArgs) -> Result<i32> {
         args.offline,
         true,
         KernelCacheMode::from_options(args.rebuild_cache, args.no_disk_cache),
-        args.cpus,
+        args.cpus.unwrap_or(1),
     )?;
 
     println!(
@@ -1547,7 +1629,7 @@ fn cmd_bench(vm_args: CommonVmArgs, json: bool) -> Result<i32> {
     } else {
         println!(
             "=== unkernel-rs Benchmark (Alpine / Linux 7.3.4+ aarch64, {} MiB) ===",
-            vm_args.mem
+            vm_args.mem.unwrap_or(128)
         );
         println!(
             "Module load ({}):  {} ms",
@@ -2276,4 +2358,42 @@ fn cmd_audit_pkg(
     }
 
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_ui_and_exec_defaults_stay_distinct() {
+        let ui_cli = Cli::try_parse_from(["unkernel-rs", "ui"]).expect("parse default ui");
+        match ui_cli.command {
+            Commands::Ui {
+                vm,
+                no_desktop,
+                inspector,
+                no_inspector,
+                ..
+            } => {
+                assert!(vm.distro.is_none());
+                assert!(vm.mem.is_none());
+                assert!(!no_desktop);
+                assert!(!inspector);
+                assert!(!no_inspector);
+            }
+            other => panic!("expected Ui command, got {other:?}"),
+        }
+
+        let exec_cli =
+            Cli::try_parse_from(["unkernel-rs", "exec", "--", "true"]).expect("parse default exec");
+        match exec_cli.command {
+            Commands::Exec { vm, .. } => {
+                let cfg = vm.to_vm_config().expect("exec VmConfig");
+                assert_eq!(cfg.distro.as_deref(), Some("alpine"));
+                assert_eq!(cfg.memory_mib, 128);
+                assert_eq!(cfg.cpus, 1);
+            }
+            other => panic!("expected Exec command, got {other:?}"),
+        }
+    }
 }

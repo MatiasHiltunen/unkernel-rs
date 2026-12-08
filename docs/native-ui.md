@@ -1,33 +1,40 @@
 # Native guest window
 
-`unkernel-rs ui` displays the Linux guest in a native host window. It shows the `hvc0` console until a graphical client supplies a frame. Guest applications can draw to `/dev/fb0`, and a Wayland compositor such as Sway can drive the virtio-gpu display through the virtual DRM device at `/dev/dri/card0`.
+`unkernel-rs ui` opens a native GPU-accelerated host window (`wgpu` + `egui`) directly into a **Debian Wayland desktop (Sway)** by default. On first launch it automatically creates a persistent sparse ext4 disk in the `unkernel-rs` cache (`desktop-debian.ext4`), installs Sway, Thunar, Foot, clipboard, audio, and Vulkan tools over a domain-allowlisted connection to `deb.debian.org`, and launches the desktop. Subsequent runs boot straight into the Wayland desktop in ~2 seconds with no network access required.
 
-## Open the window
+## Open the desktop window
 
-From the repository root, install the CLI with the optional `ui` Cargo feature and open a Debian guest.
+From the repository root, build or install the CLI with `--features full-gpu` (or `--features ui` without native Vulkan) and launch:
 
 ```sh
-cargo install --locked --path . --features ui
-unkernel-rs ui --distro debian --mem 848
+cargo install --locked --path . --features full-gpu
+unkernel-rs ui
 ```
 
-Click **FB0 Test Pattern** to display a color gradient for eight seconds. This works on a fresh guest before installing a desktop. The toolbar identifies the active display source. On the Sway desktop shown below it reads `virtio-gpu`.
+The window opens directly in desktop view (inspector sidebar collapsed; press **F12** anytime to open it) with **Thunar** and **Foot** running inside Sway:
+
+- **Ctrl+Enter** / **Alt+Enter**: open a new Foot Wayland terminal
+- **Alt+T**: open Thunar file manager
+- **Alt+Shift+Q**: close the focused window
+- **Ctrl+Shift+Space**: toggle floating mode (`Alt` + left-drag moves, `Alt` + right-drag resizes)
+- **Console / Desktop** toolbar button: switch between the Wayland desktop and the raw `hvc0` serial console anytime
 
 | Control | What it does |
 | --- | --- |
 | `--width`, `--height`, `--fps` | Set the initial guest resolution and target refresh rate. The defaults are 1024 × 768 and 60 FPS. |
+| `--no-desktop` (`--console-only`) | Skip automatic Debian Wayland desktop startup and open the raw `hvc0` console (defaults to Alpine / 128 MiB unless `--distro` is specified). |
+| `--inspector` / **F12** | Open the live inspector sidebar to see display, audio, clipboard, Vulkan, and input telemetry, list guest processes, or run guest commands. |
 | Window border or resolution menu | Drag the host window to request a guest mode matching the display area once the drag settles, or choose a preset from the toolbar. |
-| Keyboard, pointer and wheel | Send input to guest applications. Click a folder to select it and double-click to open it in Thunar. |
-| **F12** | Toggle the inspector to see display, audio, clipboard and input activity, list guest processes or run a guest command. Use `--no-inspector` to start with it closed. |
+| Keyboard, pointer and wheel | Send input to guest applications with hardware cursor compositing. Click a folder to select it and double-click to open it in Thunar. |
 | **Audio: ON / Muted** and Inspector volume | Control live `kwsnd` ALSA playback (`/dev/snd/pcmC0D0p`) routed to host speakers. Pass `--no-audio` to disable sound. |
-| **Clipboard (Host ↔ Guest)** | Syncs UTF-8 text automatically on window focus/unfocus (or via the Inspector buttons) when `wl-clipboard` (`wl-copy`/`wl-paste`) is installed in the guest. |
+| **Clipboard (Host ↔ Guest)** | Syncs UTF-8 text automatically on window focus/unfocus (or via the Inspector buttons) via `wl-clipboard` (`wl-copy`/`wl-paste`). |
 | **Pause** and **RAM Snapshot** | Pause or resume the VM, or capture a checkpoint and restore it from the inspector. |
 
-Use `--no-virtio-gpu` to test framebuffer-only applications. Leave virtio-gpu enabled for Sway. Building with `--features full-gpu` also supports guest Vulkan presentation and adds the **Vulkan SPIR-V Demo** shown in the screenshots. The Debian walkthrough works with `ui` alone. Run `unkernel-rs ui --help` for the other VM options.
+Use `--no-virtio-gpu` (with `--no-desktop`) to test `/dev/fb0` framebuffer-only applications (click **FB0 Test Pattern** in the toolbar for a quick color gradient). Building with `--features full-gpu` also enables guest 3D Vulkan acceleration and the **Vulkan SPIR-V Demo** toolbar button. Run `unkernel-rs ui --help` for the other VM options.
 
-## Run a Debian Wayland desktop
+## Custom Debian Wayland disk setup
 
-The base Debian image starts at the console. To open Thunar automatically, install the desktop packages once on a persistent guest disk. From the host, start a root shell in the guest. The CLI creates the disk if it is missing.
+`unkernel-rs ui` provisions `<cache_dir>/desktop-debian.ext4` automatically, or you can point it at your own disk (`unkernel-rs ui --disk my-desktop.ext4`). If you want to customize packages or the Sway config ahead of time, open a root shell on a persistent disk:
 
 ```sh
 unkernel-rs shell --distro debian --mem 848 --disk debian-ui.ext4 --allow-host deb.debian.org -u root

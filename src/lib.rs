@@ -63,7 +63,9 @@ pub use sound::{
 pub use switch::{MacTableEntry, SwitchAttachment, SwitchPort, SwitchPortStats, VirtualSwitch};
 pub use tls_inspect::{MitmCa, VmiTlsContext};
 #[cfg(feature = "ui")]
-pub use ui::{UiConfig, run_ui};
+pub use ui::{
+    UiConfig, WaylandDesktopConfig, default_wayland_desktop_disk, run_ui, wayland_ready_marker_path,
+};
 pub use virtio::{VirtioDeviceModel, VirtioHost, VirtioStats};
 pub use virtio_gpu::{Gpu3dBackend, VirtioGpu, VirtioGpuStats};
 pub use vmi::{ProcInfo, TaskStructOffsets, VmiTracker};
