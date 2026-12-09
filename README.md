@@ -9,6 +9,14 @@
 
 Boot a disposable Linux VM in **~185 ms** (**~51 MiB RAM**), mount your repo in draft mode (`:cow`), pull Docker images without a daemon, wrap untrusted MCP servers, or freeze the entire guest OS before `.env` leaves disk.
 
+### ARM64 system-machine development
+
+The experimental `machine` command runs a standalone ARM64 firmware-facing
+Wasm runtime, with its own privileged CPU state and memory translation. It is
+the implementation track for Windows ARM64; Windows boot and the Windows guest
+agent are not available yet. Build instructions, supported behavior, licensing,
+and the remaining gates are in [`system/README.md`](system/README.md).
+
 ### Install
 
 ```bash

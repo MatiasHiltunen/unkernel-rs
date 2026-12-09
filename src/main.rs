@@ -29,6 +29,52 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Debug)]
+struct MachineArgs {
+    /// Standalone unkernel-machine.wasm built with system/build.sh
+    #[arg(long)]
+    runtime: PathBuf,
+    /// Verify the runtime's SHA-256 before compiling it
+    #[arg(long)]
+    runtime_sha256: Option<String>,
+    /// Firmware ROM loaded at guest physical address zero
+    #[arg(long, conflicts_with = "payload", required_unless_present_any = ["payload", "inspect"])]
+    firmware: Option<PathBuf>,
+    /// Raw ARM64 bring-up payload loaded into guest RAM at 0x40000000
+    #[arg(long, conflicts_with = "firmware")]
+    payload: Option<PathBuf>,
+    /// Reset entry address, decimal or 0x-prefixed (defaults to the image's base)
+    #[arg(long, value_parser = parse_machine_address)]
+    entry: Option<u64>,
+    /// Guest system RAM in MiB (16..=8192); separate from Linux --mem
+    #[arg(long, default_value_t = 256)]
+    mem: u32,
+    /// Cooperative virtual CPUs (1..=2)
+    #[arg(long, default_value_t = 1)]
+    cpus: u32,
+    /// Maximum architectural execution steps, including faulting instructions
+    #[arg(long, default_value_t = 10_000_000)]
+    instructions: u64,
+    /// Maximum execution time in milliseconds
+    #[arg(long, default_value_t = 30_000)]
+    timeout_ms: u64,
+    /// Inspect ABI and capabilities without executing guest instructions
+    #[arg(long)]
+    inspect: bool,
+    /// Emit the run report and captured serial output as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_machine_address(text: &str) -> std::result::Result<u64, String> {
+    let result = if let Some(hex) = text.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16)
+    } else {
+        text.parse()
+    };
+    result.map_err(|e| e.to_string())
+}
+
 #[derive(Args, Debug, Clone)]
 struct CommonVmArgs {
     /// Guest Linux RAM in MiB (48..=2048; defaults to 128, or 848 for `ui` Debian desktop)
@@ -334,6 +380,9 @@ impl CommonVmArgs {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Run the experimental ARM64 system-machine bring-up profile (Windows boot is pending)
+    Machine(MachineArgs),
+
     /// Download and verify the kernel and distro image, then export compiled code
     Fetch {
         #[command(flatten)]
@@ -622,6 +671,7 @@ fn main() -> ExitCode {
 fn run() -> Result<i32> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Machine(args) => cmd_machine(args),
         Commands::Fetch { vm } => cmd_fetch(vm),
         Commands::Images { cache_dir } => cmd_images(cache_dir),
         Commands::Exec {
@@ -695,6 +745,95 @@ fn run() -> Result<i32> {
             cmd,
         ),
     }
+}
+
+fn read_machine_artifact(path: &std::path::Path, maximum: u64) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(maximum + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > maximum {
+        bail!(
+            "machine artifact {} exceeds {maximum} bytes",
+            path.display()
+        );
+    }
+    Ok(bytes)
+}
+
+fn cmd_machine(args: MachineArgs) -> Result<i32> {
+    use sha2::{Digest, Sha256};
+    use unkernel_rs::machine::{
+        GuestPa, MACHINE_PROFILE, Machine, MachineConfig, MachineStop, RAM_BASE,
+    };
+    let wasm = read_machine_artifact(&args.runtime, 16 * 1024 * 1024)?;
+    if let Some(expected) = &args.runtime_sha256 {
+        let actual = format!("{:x}", Sha256::digest(&wasm));
+        if !actual.eq_ignore_ascii_case(expected) {
+            bail!("system runtime SHA-256 mismatch: expected {expected}, got {actual}");
+        }
+    }
+    let firmware = args
+        .firmware
+        .as_deref()
+        .map(|p| read_machine_artifact(p, 64 * 1024 * 1024))
+        .transpose()?
+        .unwrap_or_default();
+    let mut machine = Machine::new(
+        &wasm,
+        &firmware,
+        MachineConfig {
+            memory_mib: args.mem,
+            cpus: args.cpus,
+            ..MachineConfig::default()
+        },
+    )?;
+    if args.inspect {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile": MACHINE_PROFILE, "runtime_sha256": machine.runtime_sha256(),
+                "capabilities": machine.capabilities(),
+            }))?
+        );
+        return Ok(0);
+    }
+    let entry = if let Some(path) = args.payload.as_deref() {
+        let payload = read_machine_artifact(path, 64 * 1024 * 1024)?;
+        if payload.is_empty() {
+            bail!("ARM64 payload is empty");
+        }
+        machine.write_ram(GuestPa(RAM_BASE), &payload)?;
+        args.entry.unwrap_or(RAM_BASE)
+    } else {
+        if firmware.is_empty() {
+            bail!("firmware ROM is empty");
+        }
+        args.entry.unwrap_or(0)
+    };
+    machine.reset(GuestPa(entry))?;
+    let report = machine.run(args.instructions, Duration::from_millis(args.timeout_ms))?;
+    let serial = machine.take_serial();
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "profile": MACHINE_PROFILE, "report": report,
+                "serial": String::from_utf8_lossy(&serial),
+                "capabilities": machine.capabilities(),
+            }))?
+        );
+    } else {
+        io::stdout().write_all(&serial)?;
+        eprintln!(
+            "machine stopped: {:?}; retired {}; steps {}; pc {:?}",
+            report.stop, report.retired_instructions, report.execution_steps, report.pc
+        );
+    }
+    Ok(match report.stop {
+        MachineStop::PoweredOff | MachineStop::Idle => 0,
+        MachineStop::Reset => 2,
+        MachineStop::Budget | MachineStop::Timeout => 124,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

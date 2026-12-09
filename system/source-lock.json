@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/pithings/unkernel",
+  "commit": "8a09fc177abc18a8b5b92dba0ddb2f1ee2a0ae2f",
+  "patched_tree": "6a237cd48c0704b03a627f53ff9571b3903b770e",
+  "patch_sha256": "0a45f1ddb1412b525f7d9a7cd64bfd10171e30ab8fce0e1b5dc40623ec8fa4c3",
+  "zig_version": "0.16.0",
+  "license": "GPL-2.0-or-later"
+}
